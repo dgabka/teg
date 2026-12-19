@@ -12,6 +12,6 @@ A Plan can hold a hundred small Tasks, far more than an Operation's staffing all
 ## Consequences
 
 - Staffing caps the Agents working at once, not the number of Tasks.
-- Rotation happens before compaction, so every Conversation stays intact for follow-up.
+- No Conversation is ever compacted. An Agent that nears its context limit during a Task writes a handoff note, and a fresh Agent takes the Task over.
 - A follow-up about a Task goes to the Agent that did it. The kernel records which and resumes it.
 - A stopped Agent holds no memory. A running one holds about 200 MiB.

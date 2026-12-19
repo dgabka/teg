@@ -1,6 +1,6 @@
 # The kernel delivers
 
-Delivery must not create duplicate merge requests after a restart, and Agents should hold no credentials that let them push. When the final Milestone passes, the kernel pushes the Operation's branch and opens or updates one merge request per repository through the user's existing forge login. An Agent writes the title and description. The kernel then watches CI and reports failures to the Director.
+Delivery must not create duplicate merge requests after a restart, and Agents should hold no credentials that let them push. When the final Milestone's command and verdict Gates pass, the kernel pushes the Operation's result and opens or updates one merge request per repository through the user's existing forge login. An Agent writes the title and description. The kernel then reads CI ([ADR 0023](0023-draft-until-ci-passes.md)).
 
 ## Considered Options
 
@@ -12,4 +12,5 @@ Delivery must not create duplicate merge requests after a restart, and Agents sh
 
 - The kernel contains forge-specific code for GitHub, Gitea and GitLab.
 - Delivery has one shape: one merge request per Operation and repository.
-- Repeating delivery finds the existing merge request instead of opening another.
+- A merge request is found by its branch name, which is unique to the Operation, so repeating delivery opens no second one.
+- A push states the remote commit the kernel last pushed. If the remote holds something else, delivery stops.

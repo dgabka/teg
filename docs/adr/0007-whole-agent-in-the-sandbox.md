@@ -1,6 +1,6 @@
 # The whole Agent runs inside the sandbox
 
-[ADR 0003](0003-isolation-contains-mistakes.md) requires a mistaken write to fail whichever part of an Agent attempts it. Pi, its tools, its extensions and its MCP servers therefore all start inside one operating-system sandbox. Each Role lists what it needs from the host, such as credentials, extra directories or Docker, and anything unlisted is absent.
+[ADR 0003](0003-isolation-contains-mistakes.md) requires a mistaken write to fail whichever part of an Agent attempts it. Pi, its tools, its extensions and its MCP servers therefore all start inside one operating-system sandbox. Each Role lists what it needs from the host, such as credentials, extra directories or local sockets, and anything unlisted is absent.
 
 ## Considered Options
 
@@ -10,6 +10,6 @@
 
 ## Consequences
 
-- An Agent can read its own model-provider credentials.
+- An Agent can read its own short-lived model access token ([ADR 0024](0024-kernel-issues-model-tokens.md)).
 - Tools that depend on host facilities, such as a browser for frontend checks, must work inside the sandbox.
-- Code inside the sandbox can reach the kernel directly, so the kernel validates every command and never relies on the extension to do so.
+- Code inside the sandbox can write to the Agent's kernel channel directly, so the kernel validates every command and never relies on the extension to do so.

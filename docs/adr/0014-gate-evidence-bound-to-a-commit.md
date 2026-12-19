@@ -4,11 +4,11 @@ A statement that "review passed" says nothing about what was reviewed, and chang
 
 | Kind | Evidence |
 | --- | --- |
-| Verdict | An Agent reports pass or fail with findings for a review or QA Task. The kernel ties the verdict to the commit that Agent examined, and the Agent must not have written any commit in the range. |
-| Command | The kernel runs a command such as tests, lint or a build in a sandbox at that commit. Exit code 0 passes. |
-| Forge | The kernel reads CI status from the forge for the delivered commit. |
+| Verdict | An Agent reports pass or fail with findings for a review or QA Task. The verdict covers the range from the Milestone's base to the commit the Agent examined, and the Agent must not have written any commit in that range. |
+| Command | The kernel runs a command such as tests, lint or a build on a clean copy of the commit, in a sandbox without credentials. Exit code 0 passes. |
+| Forge | The kernel reads CI from the forge. A check counts only if it ran on the delivered commit or on a merge result built from it. |
 
-Any later commit is unverified until the Gate runs on it.
+After any new commit, every Gate of the Milestone must pass again at the new head.
 
 ## Considered Options
 
@@ -18,5 +18,5 @@ Any later commit is unverified until the Gate runs on it.
 
 ## Consequences
 
-- Every fix after a round triggers another round on the fix.
+- Every fix triggers another round. Tests and QA run again in full. The same reviewer can be resumed to check the fix and its earlier findings, and its new verdict covers the whole range.
 - The user can waive a Gate. Nothing else makes unverified commits count as verified.

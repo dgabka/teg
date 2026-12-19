@@ -1,6 +1,6 @@
 # Four actions take effect only on the user's keypress
 
-The kernel cannot tell from Chief's words whether the user agreed to something, and a document Chief reads may claim that the user did. Four actions therefore take effect only through a confirmation that the kernel shows in Chief's pane, naming the exact action, or through a `teg` command the user runs:
+The kernel cannot tell from Chief's words whether the user agreed to something, and a document Chief reads may claim that the user did. Four actions therefore take effect only when the user approves them in the Teg pane ([ADR 0020](0020-teg-pane-for-attention-and-approval.md)) or with a `teg` command:
 
 - accepting a Goal
 - waiving a Gate
@@ -19,4 +19,4 @@ Chief can request these actions but cannot perform them.
 
 - Each of these actions costs one extra keypress.
 - Starting work within the Standing policies needs no confirmation.
-- The confirmation doubles as the signal that Teg is waiting on the user.
+- A pending approval is the signal that Teg is waiting on the user.

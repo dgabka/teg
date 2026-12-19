@@ -1,6 +1,6 @@
 # Gates run at Milestones and later Tasks wait
 
-Checking every small Task separately would mean a hundred reviews of changes that mean little alone, while checking only at the end finds structural defects late. Gates therefore run against the Operation's branch at each Milestone of the Plan, and the end of the Plan is always a Milestone. Tasks that follow a Milestone do not start until its Gates pass. When a Gate fails, the Director adds fix Tasks to the Plan and the Gate runs again.
+Checking every small Task separately would mean a hundred reviews of changes that mean little alone, while checking only at the end finds structural defects late. Milestones therefore cut a Plan into ordered segments, and the end of the Plan is always a Milestone. Gates run against the Operation's result when a segment's Tasks are done, and no Task of the next segment starts until they pass. When a Gate fails, the Director adds fix Tasks to the same segment.
 
 ## Considered Options
 
@@ -12,6 +12,7 @@ Checking every small Task separately would mean a hundred reviews of changes tha
 ## Consequences
 
 - A Plan that defines no Milestone still gets its Gates at the end.
-- Each round checks the changes since the previous Milestone.
-- The review-cycle Limit counts per Milestone.
+- Each round covers the range from the commit where the segment began to the current result.
+- The review-cycle Limit counts per Milestone and is not reset by amending the Plan.
+- During verification only verdict Tasks and fix Tasks run.
 - The Operation pauses new work during each round.

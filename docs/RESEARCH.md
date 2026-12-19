@@ -8,7 +8,7 @@ Evidence covers [Pi 1.10.0](https://github.com/earendil-works/pi/tree/v1.10.0/pa
 
 [Rex](https://www.superlogical.com/rex/docs/reference/api) creates a hidden terminal with `session.new_block`, places it beside another with `session.move_block` and hides it again with `session.detach_block`. `block.close` ends execution. Retrying creation with the same `idempotency_key` deduplicates only briefly.
 
-The Pi PID and unsent text survived reattachment. A detached prompt produced `working`, then `done`, with the answer visible on return. [Program status](https://www.superlogical.com/rex/docs/build/program-status) has no heartbeat. Each interactive Pi process held 190–275 MiB of memory.
+The Pi PID and unsent text survived reattachment. A detached prompt produced `working`, then `done`, with the answer visible on return. [Program status](https://www.superlogical.com/rex/docs/build/program-status) has no heartbeat. Any program can report it: the protocol has no token. Each interactive Pi process held 190–275 MiB of memory.
 
 A `confirm` dialog raised by an extension set the block's program status to `blocked`, with kind `permission` and the dialog title as the message. The dialog was answered from the Rex iPhone app and the extension received the answer. The locked phone showed no notification.
 
@@ -77,11 +77,15 @@ Pi can reuse configured credentials. [Model restoration](https://github.com/eare
 
 [Bubblewrap 0.13.1](https://github.com/containers/bubblewrap/blob/v0.13.1/README.md) ran Pi with `--unshare-all`, a checkout mounted via `--ro-bind`, writable workspace and disposable home. The shell, an extension and a local stdio MCP tool could search source and write to the workspace. Only the unconfined control allowed writes to source and `.git`.
 
+**A Pi credential file with an access token and no refresh token is enough.** For `openai-codex` and `github-copilot`, Pi answered a prompt from such a file in a separate `--agent-dir`. With the entry marked expired, Pi tried to refresh and failed. A running Pi read the file again after it was rewritten, and its next prompt succeeded. Supplying the token only as a request header failed for `openai-codex`, which reads the stored token before sending.
+
 **Read-only does not mean confidential.** All three read a synthetic `.env` inside the checkout until masked. They could not follow a link to an omitted file, but could read synthetic credentials deliberately supplied through the environment and Pi’s `auth.json`. The probe excluded real credentials, remote MCP and external provider access.
 
 [Anthropic Sandbox Runtime 0.0.84](https://github.com/anthropics/sandbox-runtime) applies one policy through `sandbox-exec` on macOS and Bubblewrap on Linux. Reads are allowed unless denied, writes are denied unless allowed, and a host proxy enforces domain allowlists. It is a beta whose configuration format may change. An [independent conformance suite](https://carlostapiacl.github.io/sandbox-conformance/docs/sandboxes/sandbox-runtime/) found its remaining escapes concentrated in Git metadata: gitdir pointers, worktree gitfiles and nested repositories.
 
 Through its library interface, with no `network.allowedDomains` and with `allowAllUnixSockets` set, the runtime confined writes to the allowed directory and denied the listed reads. The network stayed open and Unix sockets stayed reachable. Its command-line tool always restricts the network. An interactive Pi started inside it in a Rex block, reported program status and produced no resume record, and its `!` commands were confined. With the home directory denied and only the checkouts re-allowed, the home listed nothing but the checkouts, a checkout stayed readable and read-only, and Pi ran with a separate `--agent-dir`.
+
+With no network settings at all, the runtime on Linux left the network open and refused every Unix socket connection, including one to the Rex server. With `allowAllUnixSockets`, a sandboxed process connected to the Rex server socket. A descriptor inherited from the launching process stayed usable inside the sandbox: an extension in an interactive Pi exchanged messages with its launcher over it.
 
 Chromium rendered a page inside that sandbox only with `--no-sandbox` and a writable `TMPDIR`. Its own sandbox needs nested user namespaces, which the runtime blocks.
 
@@ -92,6 +96,8 @@ Interactive Pi starts inside the macOS sandbox only with the runtime's `allowPty
 Under a denied home directory, Pi installed there ran only when its whole installation directory was readable, not just the executable.
 
 Chrome did not start inside the macOS sandbox, with or without `--no-sandbox`, even with its home, profile and temporary directories in the workspace. Its crash handler was refused a Mach service registration, and it could not create its socket directory.
+
+On macOS a descriptor inherited from the launcher also carried messages between an extension in a sandboxed Pi and its launcher. With no network settings, local sockets stayed reachable there, and hiding a socket's directory from reads did not stop a connection to it. With an empty domain allowlist and a callback that approves every host, sockets were refused unless their exact path was listed, and the network went through the runtime's proxy. `curl` over HTTP and HTTPS, `git` over HTTPS and an interactive Pi's `!curl` worked through it. Node's `fetch` and plain `ssh` did not: neither uses the proxy, and name resolution fails without it.
 
 A Rex server started with `--restore=false` neither loads nor saves sessions.
 
@@ -107,7 +113,7 @@ A `git clone --shared` of a bare mirror borrows the mirror's objects and keeps i
 
 Linked worktrees stayed usable under Bubblewrap with the shared `hooks`, `config` and the other worktrees' entries under `worktrees/` mounted read-only. Commit, rebase with a conflict, fetch, stash and `gc` succeeded. `git config`, writing a hook and `git worktree add` or `remove` failed. Branch storage stays writable, so one worktree can still move another's branch. A branch named `x` and one named `x/y` cannot coexist.
 
-The sandbox runtime expresses the same protections with one exception. Its deny rules outrank its allow rules, so an agent's own entry cannot be exempted from a denied `worktrees` directory. Denying only the other agents' entries keeps commit and rebase working and blocks removing another worktree, but `git worktree add` succeeds.
+The sandbox runtime expresses the same protections with one exception. Its deny rules outrank its allow rules, so an agent's own entry cannot be exempted from a denied `worktrees` directory. Denying only the other agents' entries keeps commit and rebase working and blocks removing another worktree, but `git worktree add` succeeds. Allowing only `objects`, `refs`, `logs` and the agent's own entry instead breaks rebase and stash, because Git locks `packed-refs` in the top of the Git directory.
 
 GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_requests/#list-merge-request-pipelines) but omits `head_pipeline` without pipeline visibility. [Merged results pipelines](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/) test a synthetic commit, so comparing pipeline SHA to source SHA alone can reject valid evidence. Missing evidence cannot establish green CI.
 
@@ -125,3 +131,4 @@ GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_reque
 - Recall a decision after retiring its agents, then erase it. Which records retain the original or can reintroduce it?
 - Replay stale, downstream and merged-results pipeline records against project policy. Which evidence proves the final revision passed every required check?
 - On macOS, which sandbox permissions does Chrome need to start, and can they be granted to one Role without opening the checkouts to writes?
+- On macOS, do Pi's model requests and Node-based tools work through the sandbox runtime's proxy, for example with `NODE_USE_ENV_PROXY`?

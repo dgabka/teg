@@ -19,11 +19,11 @@ The terms an **Operation** runs under: staffing per **Role**, permissions, limit
 _Avoid_: template, workflow, playbook
 
 **Plan**:
-The set of **Tasks** for an **Operation**, each naming the **Role** that does it and the Tasks it depends on. It takes effect when the **Director** accepts it, and the Director can amend it afterwards.
+The set of **Tasks** for an **Operation**, each naming the **Role** that does it, the repository it changes and the Tasks it depends on. It takes effect when the **Director** accepts it, and the Director can amend it afterwards.
 _Avoid_: backlog, roadmap, todo list
 
 **Milestone**:
-A point in a **Plan**, reached when its **Tasks** are done, at which the **Operation**'s **Gates** run. The end of a Plan is always a Milestone.
+The end of one segment of a **Plan**, reached when that segment's **Tasks** are done, at which the **Operation**'s **Gates** run. The end of a Plan is always a Milestone.
 _Avoid_: phase, stage, checkpoint
 
 **Task**:
@@ -67,7 +67,7 @@ An **Agent** whose **Role** gives it defined expertise, skills, tools and permis
 _Avoid_: crewmate, expert
 
 **Supervisor**:
-The **Agent** that assigned a **Task** and receives its outcome. It is a relationship between two Agents, not a **Role**.
+The **Agent** that a **Task**'s outcome is reported to: the **Director** for Tasks in its **Plan**, **Chief** otherwise. It is a relationship between two Agents, not a **Role**.
 _Avoid_: parent, owner, boss
 
 ### Repositories

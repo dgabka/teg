@@ -8,6 +8,7 @@ How Teg is built to meet [REQUIREMENTS.md](REQUIREMENTS.md). Terms are defined i
 flowchart LR
     user([User])
     subgraph rex[Rex server]
+        pane[Teg pane]
         subgraph block[Block, one per Agent]
             launcher[Launcher]
             subgraph sandbox[Sandbox]
@@ -17,13 +18,14 @@ flowchart LR
     end
     kernel[Kernel]
     record[(Record)]
-    repos[Teg's checkouts and Workspaces]
+    repos[Repositories and Workspaces]
     forge[Forge]
 
-    user -- "Rex client: talks to an Agent" --> pi
-    user -- "teg command" --> kernel
-    launcher -- "starts" --> pi
-    pi -- "its own socket" --> kernel
+    user -- "talks to an Agent" --> pi
+    user -- "approves, inspects" --> pane
+    pane -- "user socket" --> kernel
+    pi -- "inherited channel" --> launcher
+    launcher -- "relays" --> kernel
     kernel -- "creates and closes blocks" --> rex
     kernel --> record
     kernel --> repos
@@ -32,10 +34,10 @@ flowchart LR
 
 | Component | Responsibility | Runs |
 | --- | --- | --- |
-| Kernel | Only writer of the Record. Validates commands, dispatches Tasks, launches Agents, combines commits, runs Gates, delivers, recovers. Never calls a model. | Supervised user service, outside any sandbox |
-| `teg` | The user's command: status, pause, resume, cancel, attach and the four user-only actions. | The user's shell |
-| Launcher | The program of every Agent's Rex block. Asks the kernel for the Agent's launch specification, builds the sandbox and starts Pi inside it. | In the block, outside the sandbox |
-| Teg extension | Gives the Agent its Teg tools, delivers messages, reports events and shows confirmations. | Inside Pi, inside the sandbox |
+| Kernel | Only writer of the Record. Validates commands, dispatches Tasks, launches Agents, accepts commits, runs Gates, delivers, recovers. Never calls a model. | Supervised user service, outside any sandbox |
+| `teg` | The user's command: status, pause, resume, cancel, attach, upgrade and the four user-only actions. It also runs the Teg pane. | Outside any sandbox |
+| Launcher | The program of every Agent's Rex block. Fetches the Agent's launch specification, builds the sandbox, starts Pi inside it and relays Pi's channel to the kernel. | In the block, outside the sandbox |
+| Teg extension | Gives the Agent its Teg tools, delivers messages, journals reports and enforces the Agent's model and Limits. | Inside Pi, inside the sandbox |
 
 The kernel reaches the outside world through four interfaces, each with a fake for tests:
 
@@ -48,7 +50,9 @@ The kernel reaches the outside world through four interfaces, each with a fake f
 
 ## Identity
 
-The kernel listens on one Unix socket per Agent and mounts it into that Agent's sandbox only, so the socket identifies the caller. The user socket is mounted into no sandbox, which is why no Agent can issue a user-only action. The kernel validates every command against the caller's Role, its Task and the current state, whatever the extension did or did not check.
+The launcher connects to the kernel from outside the sandbox, states the Agent and its launch number, and hands Pi one inherited descriptor. The extension talks over that descriptor and the launcher relays it, reconnecting when the kernel restarts. The kernel accepts only the newest launch of an Agent, so a stale launcher is refused before it starts Pi and no Conversation has two writers.
+
+`teg` uses a separate user socket. The kernel validates every command against the caller's Role, its Task attempt and the current state, whatever the extension did or did not check.
 
 ## Record
 
@@ -56,24 +60,35 @@ The kernel listens on one Unix socket per Agent and mounts it into that Agent's 
 | --- | --- |
 | Goal | open, ready, accepted, cancelled |
 | Operation | planning, running, verifying, delivering, ready, closed |
-| Task | pending, ready, assigned, done, failed, cancelled |
+| Task | pending, ready, assigned, stopping, done, failed, cancelled |
 | Agent | starting, working, idle, waiting on user, stopped, retired |
 
-Goals, Operations and Tasks can also be paused. The Record further holds Plans and Milestones, Gate evidence, messages, the commit each Task produced, and every asset Teg created: Workspaces, branches and merge requests. An Operation stores a copy of its Operation definition when it starts, so later edits to the definition do not change it.
+Goals, Operations and Tasks can also be paused. The Record further holds:
 
-Every state change and the event describing it are written in one transaction.
+- Plans, their Milestones, and the review rounds counted against each Milestone
+- every attempt at a Task: the Agent, its outcome and the commits it produced
+- Gate evidence, with the commit range each piece covers
+- each Agent's launch specification and model, fixed at first launch
+- messages, usage, and every asset Teg intends to create or has created
+
+An Operation stores a copy of its Operation definition when it starts. A Task that Chief manages itself is recorded with its own result branch, Limits and delivery state, as an Operation is, but without a Director, a Plan or definition Gates. A Goal is ready when all its work is ready, and returns to open when work is added. Every state change and the event describing it are written in one transaction.
 
 ## Agents
 
-The kernel creates a hidden Rex block whose program is the launcher. The launch specification comes from the Agent's Role and Task: model, tools, skills, instructions, Conversation ID, Workspace and sandbox grants. The model is the first combination the Role lists. The extension checks it before every model request and stops the run if another model is active. The launcher removes Rex's resume token from Pi's environment, so Rex never holds a resume record for an Agent.
+The kernel creates a hidden Rex block whose program is the launcher. The launch specification is computed once and stored: model combination, tools, skills, instructions, Conversation ID, Workspaces and sandbox grants. Grants are the narrowest of what the Role, the Operation definition and the Standing policies allow. A relaunch reuses the stored specification, so later edits to a Role do not change a running Agent.
 
 | Event | What the kernel does |
 | --- | --- |
-| Task available for the Role | Assigns it to an idle Agent, or launches one below the staffing maximum. |
+| Task ready for a Role | Assigns it to any idle Agent of that Role, or launches one below the staffing maximum. |
 | Context passes the rotation threshold | Assigns no further Task to that Agent. |
+| Context nears its limit during a Task | Has the Agent write a handoff note, fails the attempt and gives the Task to a fresh Agent with the note. |
 | Agent has nothing to do | Stops the process and closes the block. The Conversation stays on disk. |
 | Follow-up for a stopped Agent | Launches it again into the same Conversation. |
 | Goal accepted or cancelled | Retires its Agents, archives their Conversations and removes their Workspaces. |
+
+The extension cancels every compaction and blocks switching, forking or branching the Conversation from inside Pi. It checks provider, model and reasoning effort before every model request and stops the run on a mismatch. It also stops the run when the Task's token cap is reached, which holds while the kernel is down.
+
+Agents hold no model login. The kernel keeps each Agent's Pi credential file current with short-lived access tokens taken from the user's own Pi profile, and a running Pi reads the file again when it changes.
 
 Attaching places an Agent's block beside the user's current pane. A block belongs to one Rex session, so when the user is in another session the kernel first puts the block in a window of its own, transfers that window and then places the block. Detaching hides it again. Neither interrupts the Agent.
 
@@ -83,53 +98,93 @@ Agents act only through tools that the extension provides. Each tool is one type
 
 | Role kind | Commands |
 | --- | --- |
-| Chief | Create a Goal, start an Operation, compose an Operation definition, create a Task outside an Operation, request a user-only action, write Memory, query the Record. |
+| Chief | Create a Goal, start an Operation, compose an Operation definition, create a Task outside an Operation, request a user-only action, write and search Memory, query the Record. |
 | Director | Accept or amend a Plan, report the Operation's outcome, escalate. |
 | Specialist | Report a Task outcome, submit a Plan, report a verdict, escalate. |
 
-An outcome names the result (done, failed or blocked), a short summary and, for code, the commit. The kernel stores it and puts a concise notice in the Supervisor's inbox. Details stay in the Record and are read on demand.
+An outcome names the attempt, the result (done, failed or blocked), a short summary and, for code, the commit. The kernel rejects an outcome from a stopped attempt, and one from a Workspace with uncommitted changes. It puts a concise notice in the Supervisor's inbox. Details stay in the Record and are read on demand.
 
-Agents hold no forge login. They read issues, review comments and CI logs through a kernel command, and the kernel fetches them with the user's login.
+Agents hold no forge login. They read issues, review comments and CI logs through a kernel command.
 
-Every message to an Agent is stored before it is sent. The extension injects it as steering when it changes or cancels the current Task, and as a follow-up otherwise. Delivery counts only once the message appears in the Conversation on disk. Until then the kernel sends it again after a reconnect or relaunch, and the extension drops any message ID the Conversation already holds.
+Every message to an Agent carries an ID and is stored before it is sent. The extension injects it as steering when it changes or cancels the current Task, and as a follow-up otherwise. It tracks the ID until the message is in the Conversation on disk, then acknowledges it. The kernel resends unacknowledged messages after a reconnect or relaunch, and the extension drops IDs it already holds. Acknowledgement means the message was persisted, not that the model acted on it.
 
-When the user types into an attached Agent other than Chief, the extension tells the kernel. Before that Agent next goes idle it must report whether the instruction changed scope, dependencies or Gates, and the kernel forwards the report to its Supervisor.
+The extension journals everything it reports in the Conversation, in order, and replays what the kernel has not confirmed. Typed input in an attached Agent other than Chief is journaled when it arrives. The kernel accepts no outcome from that Agent until it has reported whether the instruction changed scope, dependencies or Gates, and forwards that report to the Supervisor.
+
+Pausing, cancelling or reassigning a Task takes effect only once its Agent has stopped: the run is aborted, the queue cleared and no tool process remains. If the Agent does not confirm in time, the kernel ends the process.
 
 ## An Operation from start to finish
 
 1. Chief starts an Operation from an Operation definition. The kernel checks it against the Standing policies and appoints a Director.
-2. A Planner submits a Plan. The kernel validates it, and the Director accepts it or asks for changes.
-3. The kernel dispatches each Task whose dependencies are done to an Agent of its Role.
-4. The Agent reports the Task done at a commit. The kernel adds the commit to the Operation's branch if it applies on top, and otherwise sends the Agent back to update and resolve.
-5. At a Milestone the kernel stops dispatching, runs command Gates itself and creates verdict Tasks for the Roles the Gates name. A failed Gate goes to the Director, who adds fix Tasks. The Gate then runs on the new commits.
-6. After the final Milestone the kernel pushes the branch, opens or updates the merge request and watches CI.
-7. With every Gate passed for the delivered commit, the Goal becomes ready and Chief's pane shows the acceptance confirmation.
+2. A Planner submits a Plan. Each Task names its Role, at most one repository and its dependencies. Milestones cut the Plan into ordered segments. The kernel validates the Plan, and the Director accepts it or asks for changes.
+3. Within the current segment, the kernel dispatches each Task whose dependencies are done, starting the Agent's Workspace at the Operation's current result commit.
+4. The Agent reports the Task done at a commit. If that commit builds directly on the current result commit, the kernel accepts it. Otherwise it sends the Agent back to update and resolve.
+5. When a segment's Tasks are done, its Milestone is reached. The kernel runs the command Gates and creates verdict Tasks. If a Gate fails, the Director adds fix Tasks to the same segment, and then every Gate must pass again at the new commit. The next segment starts only when all Gates pass.
+6. After the final Milestone the kernel pushes the accepted commit and opens a draft merge request. It reads CI for that commit. A failure goes back to step 5.
+7. When every Gate has passed for the delivered commit, the kernel marks the merge request ready, the Goal becomes ready and the Teg pane offers acceptance.
 
-## Workspaces and Git
+## Repositories
 
-Teg keeps its own checkout of each repository and fetches it from the forge. A Workspace is a worktree of that checkout, on the branch `teg/<operation>/<agent>`. The Operation's branch is `teg/<operation>/result` and is checked out nowhere. An Agent verifying a Gate gets a Workspace detached at the commit under test.
+Teg's configuration lists each repository with its forge, whether it is a mirror, and how it may be delivered: as a merge request or as a local branch. A mirror never receives a merge request.
 
-The kernel runs Git with hooks disabled. It records the commit each branch should point to and restores a branch that an Agent moved. It removes any worktree it did not create. It removes a Workspace only when everything in it is committed or listed in the Record as Teg's own. Anything else is kept and reported.
+For each repository Teg keeps two things:
+
+| | Written by | Purpose |
+| --- | --- | --- |
+| Checkout with worktrees | Agents and the kernel | Each Workspace is a worktree on the branch `teg/<operation>/<agent>`. |
+| Kernel repository | The kernel only | Holds every accepted commit. The result of an Operation is a commit recorded here. |
+
+Accepting a Task's commits is one step that can be repeated safely. The kernel records its intent, copies the commits into the kernel repository, checks that they build directly on the current result commit, and records the new result commit together with the Task's completion. A crash at any point leaves either the old result or the new one. Dependent Tasks are released only after that record.
+
+Gates, Workspaces for verification and pushes all use exact commit IDs from the kernel repository. Branches in the checkout are a convenience, and the kernel resets them from the Record. A push states the remote commit the kernel last pushed. If the remote holds something else, delivery stops and the user is told. A merge request is found by its branch name, which is unique to the Operation.
+
+The kernel records its intent before it creates a worktree, a branch or a merge request, and adopts what it finds on restart. It removes a Workspace only when nothing in it is uncommitted or untracked, apart from ignored files. Anything else is kept and reported.
+
+## Gates
+
+A Milestone has a base, the result commit when its segment began, and a head, the current result commit.
+
+| Kind | How it is evaluated |
+| --- | --- |
+| Command | The kernel exports the head from the kernel repository into an empty directory and runs the command there in a sandbox with no credentials. Exit code 0 passes. |
+| Verdict | An Agent examines the range from base to head. It must have written no commit in that range. After a fix the same Agent can be resumed, and its new verdict covers the whole range. |
+| Forge | After delivery, the forge adapter reports each required check with the commit it ran on. A check counts only if it ran on the delivered commit or on a merge result built from it. Missing, pending or older results do not pass. |
+
+Every Gate must hold at the same head. A waiver from the user is the only alternative.
 
 ## Isolation
 
 | Access | What |
 | --- | --- |
-| Read and write | The Agent's Workspace, its own worktree entry, the checkout's object and branch storage, a private home directory |
-| Read only | The system, the user's checkouts, the rest of Teg's checkout including hooks and configuration |
-| Hidden | The user's home directory apart from the checkouts and whatever the Role grants, files marked as secret, other Agents' sockets |
+| Read and write | The Agent's Workspaces, the checkout's Git directory except as listed below, and a private directory holding its home, Conversation and temporary files |
+| Read only | The system, the user's checkouts, and the checkout's hooks, configuration and other Agents' worktree entries |
+| Hidden | The user's home directory apart from the checkouts and whatever the Role grants, and other Agents' private directories |
+| Local sockets | None, unless the Role grants them. An Agent with the grant can reach Rex and Docker and is trusted accordingly. |
 | Environment | Built from the Role. Nothing is inherited from the user. |
 
-The launcher builds the sandbox with the library interface of Anthropic Sandbox Runtime on both platforms. It is configured without a network section so that the network stays open, with Unix sockets allowed so that the Agent reaches its kernel socket, and on macOS with terminal access allowed so that Pi's interface can start. A Role whose tools are installed under the user's home directory must grant read access to the whole installation directory. On Linux a browser inside the sandbox runs with `--no-sandbox` and a temporary directory inside the Workspace.
+The sandbox is built with the library interface of Anthropic Sandbox Runtime at a pinned version, on both platforms. At start the kernel runs a probe inside the sandbox that attempts each forbidden action. If the probe fails, the kernel launches no Agent. A Role names the capabilities it needs, such as a browser, and is unavailable on a host where the probe for that capability has not passed.
+
+A worktree entry created after an Agent launched is not protected from that Agent. The kernel repairs a damaged entry, and the commits are safe in the kernel repository.
 
 ## Recovery
 
-The kernel treats the Record as intent and the machine as fact. At start, and whenever its connection to Rex returns, it compares the two: Rex blocks, processes, worktrees, branches and merge requests. It then repairs by the ladder in [ADR 0016](adr/0016-recovery-ladder.md). A block that Rex restored as a shell is replaced by a fresh launch in the same position.
+The kernel treats the Record as intent and the machine as fact. At start, and whenever its connection to Rex returns, it compares the two: Rex blocks, processes, worktrees, branches and merge requests. It then repairs by the ladder in [ADR 0016](adr/0016-recovery-ladder.md). Before it replaces an Agent's process it confirms that the old one is gone.
+
+An Agent is working while a model request, a tool or a stream is active. It is waiting on the user while Pi shows a dialog or Rex reports the block as blocked. It is stalled when it is alive, none of these hold and nothing has happened for the stall threshold. A long quiet command is bounded by the Task's time Limit, not by the stall threshold. Retry counts are kept in the Record.
+
+The kernel sums the usage every Agent reports and stops an Operation's Agents when an Operation Limit is reached. While the kernel is down, each Agent is bounded by its Task's own cap.
 
 ## Chief and the user
 
-Chief is an Agent like any other, with a Role that grants no Workspace. Each Chief Conversation opens with a brief the kernel builds from the Record: open Goals, their state and pending decisions. When one of the five attention triggers occurs, the extension shows a dialog in Chief's pane, which Rex reports as waiting on the user. A user-only action uses the same dialog and names the exact action.
+The kernel keeps one Chief running in a visible tab, with the Teg pane beside it. Chief has no Workspace. Each Chief Conversation opens with a brief the kernel builds from the Record: open Goals, their state and pending decisions.
+
+The Teg pane is run by `teg`, outside any sandbox. It lists what needs the user and reports itself to Rex as waiting. A user-only action is approved there, or with a `teg` command. Each approval names one exact action and the commits it applies to, works once, and is void if the Goal has changed since. Chief stays free to talk throughout.
+
+## Upgrades
+
+The kernel is replaced only by `teg upgrade`. The kernel supports the extension protocol of the current and the previous release. `teg upgrade` refuses while a running Agent speaks an older one, and offers to stop idle Agents so that they relaunch with the new extension.
 
 ## Configuration and Memory
 
-Roles, Operation definitions and Standing policies are declarative files in Teg's configuration directory. The kernel validates them when it loads them. Memory is a folder of Markdown files that Chief searches with ripgrep and writes through the kernel.
+Roles, Operation definitions, Standing policies and repositories are declarative files in Teg's configuration directory. The kernel validates them when it loads them.
+
+Memory is a folder of Markdown files outside every sandbox. Chief writes and searches it through the kernel, which reads the files afresh for every search and leaves out suppressed ones. Archived Conversations sit outside every sandbox as well, and a timer in the Record deletes each one when its retention period ends.
