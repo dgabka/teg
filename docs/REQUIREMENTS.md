@@ -139,6 +139,16 @@ Rationale: [ADR 0020](adr/0020-teg-pane-for-attention-and-approval.md).
 | ATT-3 | Everything else is available on demand through `teg status` or by asking Chief. |
 | ATT-4 | Chief is always running in a visible tab, and pending attention never blocks talking to it. |
 
+## Chief
+
+Rationale: [ADR 0004](adr/0004-chief-is-a-replaceable-conversation.md), [ADR 0005](adr/0005-chief-changes-no-repository.md).
+
+| ID | Requirement |
+| --- | --- |
+| CHF-1 | Exactly one Chief Conversation exists at a time. |
+| CHF-2 | A fresh Chief Conversation reports the same open Goals and pending decisions as the one it replaced. |
+| CHF-3 | Chief cannot change any repository. |
+
 ## Memory and retention
 
 Rationale: [ADR 0018](adr/0018-memory-is-markdown-files.md).

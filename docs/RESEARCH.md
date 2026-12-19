@@ -125,10 +125,8 @@ GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_reque
 
 ## Remaining decisions and experiments
 
-- How should Teg detect material changes in free-form instructions and reconcile interrupted delivery?
 - Test abrupt host loss separately from orderly restart. Can recovery verify the same restrictions on each supported platform?
-- Which files and credentials may each role read? Test provider authentication and remote MCP without exposing unrelated credentials.
-- Recall a decision after retiring its agents, then erase it. Which records retain the original or can reintroduce it?
-- Replay stale, downstream and merged-results pipeline records against project policy. Which evidence proves the final revision passed every required check?
+- Does a remote MCP server work inside the sandbox without exposing unrelated credentials?
+- For each forge, which API results prove that the required checks ran on the delivered commit? Replay stale, downstream and merged-results pipeline records.
 - On macOS, which sandbox permissions does Chrome need to start, and can they be granted to one Role without opening the checkouts to writes?
 - On macOS, do Pi's model requests and Node-based tools work through the sandbox runtime's proxy, for example with `NODE_USE_ENV_PROXY`?
