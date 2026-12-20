@@ -1,29 +1,45 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openRecord } from "../record/index.ts";
-import { fakeClock } from "../testkit/index.ts";
+import { fakeClock, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
 
 const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
 const launchIds = ["agent-1", conversation, "effect-1"];
 
-function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"]) {
+function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"], probed = true) {
   const record = openRecord(":memory:");
   t.after(() => record.close());
   const roles = new Map([["engineer", { env: { PATH: "/bin" } }]]);
+  const startupIds = ["probe-1", ...ids];
   const kernel = createKernel(record, {
-    roles, clock: fakeClock(42), newId: () => ids.shift()!, agentDirectory: () => "/agents/agent-1",
+    roles, clock: fakeClock(42), newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
     rexSession: "session:test", workspaceDirectory: () => "/workspaces/agent-1",
     home: "/home/user", agentsDirectory: "/agents",
   });
+  if (probed) passStartupProbe(kernel);
   return { record, roles, kernel };
 }
+
+test("a failed startup probe is recorded and prevents a launch", t => {
+  const { kernel, record } = setup(t, undefined, false);
+  assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+  const intent = kernel.requestSandboxProbe();
+  assert.ok(intent.ok);
+  assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+  const result = { runtimeVersion: "0.0.84", failures: ["write user Checkout"] };
+  assert.ok(kernel.sandboxProbeFinished(intent.value, result).ok);
+  assert.deepEqual(record.sandboxProbe()?.result, result);
+  assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.equal(record.agent("agent-1"), undefined);
+});
 
 const commit = "1".repeat(40);
 const taskInput = { role: "engineer", instructions: "Make a change", startCommit: commit };
 
 test("a Task naming two repositories leaves nothing in the Record", t => {
-  const { kernel, record } = setup(t);
+  const { kernel, record } = setup(t, undefined, false);
   assert.deepEqual(kernel.createTask({ ...taskInput, repositories: ["/first", "/second"] }),
     { ok: false, reason: "invalid-message" });
   assert.equal(record.task("agent-1"), undefined);
@@ -109,7 +125,7 @@ test("launch records an Agent and its intent before the block exists", t => {
   });
   assert.deepEqual(record.pendingEffects(), [{ id: "effect-1", kind: "create-block", agentId: "agent-1",
     launchNumber: 1, sessionId: "session:test" }]);
-  assert.deepEqual(record.events(), [{ kind: "agent-launch", agentId: "agent-1", launchNumber: 1, at: 42 }]);
+  assert.deepEqual(record.events().at(-1), { kind: "agent-launch", agentId: "agent-1", launchNumber: 1, at: 42 });
   assert.equal(kernel.blockCreated("effect-1", "block:test").ok, true);
   assert.equal(record.agent("agent-1")?.blockId, "block:test");
   assert.deepEqual(record.pendingEffects(), []);

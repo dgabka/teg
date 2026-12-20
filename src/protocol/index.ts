@@ -34,7 +34,7 @@ export const messages = {
   helloReply: Type.Object(launch("hello-reply"), exact),
   rejection: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("reject"),
-    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch")]),
+    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"), Type.Literal("sandbox-probe-failed")]),
   }, exact),
 };
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
@@ -42,6 +42,12 @@ export const helloResponse = Type.Union([messages.helloReply, messages.rejection
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];
+export type SandboxProbeResult = { runtimeVersion: string | null; failures: string[] };
+export const sandboxProbeCheck = Type.Object({
+  name: Type.String({ minLength: 1 }),
+  status: Type.Union([Type.Literal("pass"), Type.Literal("fail"), Type.Literal("masked")]),
+  detail: Type.Optional(Type.String()),
+}, exact);
 
 export const rexResults = {
   session: Type.Object({ session_id: Type.String({ minLength: 1 }) }),

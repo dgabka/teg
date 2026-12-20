@@ -1,3 +1,10 @@
+import type { LaunchSpec } from "../protocol/index.ts";
+
+export interface Sandbox {
+  runtimeVersion(): string | null;
+  probe(spec: LaunchSpec, argv: string[], expectedChecks: string[]): Promise<string[]>;
+}
+
 export interface Host {
   createBlock(request: { id: string; sessionId: string; command: string[] }): Promise<string>;
 }

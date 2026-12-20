@@ -11,7 +11,7 @@ import { disposableWorkspaceProbeCommands } from "../../src/adapters/git/index.t
 import { startDaemon } from "../../src/daemon/index.ts";
 import type { runProbe } from "../../src/probe/index.ts";
 import type { LaunchSpec } from "../../src/protocol/index.ts";
-import { bareRepository, fakeHost, fixtureGit, startPrivateRex } from "../../src/testkit/index.ts";
+import { bareRepository, fakeHost, fakeSandbox, fixtureGit, startPrivateRex } from "../../src/testkit/index.ts";
 
 const exec = promisify(execFile);
 const runner = fileURLToPath(new URL("./sandbox-runner.ts", import.meta.url));
@@ -53,7 +53,7 @@ test("a launch confines host access while the disposable Workspace can use Git",
     CANARY: "quoted 'value'\nwith a newline" };
   const roles = new Map([["engineer", { env }], ["sockets", { env, localSockets: true }]]);
   const daemon = await startDaemon({ ...paths, state, recordPath, rexSession: "session:test", roles,
-    userCheckouts: [configuredCheckout], host: fakeHost().host });
+    userCheckouts: [configuredCheckout], host: fakeHost().host, sandbox: fakeSandbox() });
   t.after(() => daemon.close());
   const task = await daemon.createTask({ role: "engineer", repositories: [checkout], instructions: "test", startCommit: first });
   assert.ok(task.ok);
@@ -70,13 +70,19 @@ test("a launch confines host access while the disposable Workspace can use Git",
   fixtureGit(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "diverge");
   await writeFile(join(workspace, "untracked"), "stash me");
 
-  const results = async (spec: LaunchSpec, input: Input) => {
+  const results = async (spec: LaunchSpec, input: Input, exit = 0) => {
     // Replace the host's /tmp in an outer namespace: even a broken policy can touch only fixtures.
     const { stdout } = await exec("bwrap", ["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--unshare-pid", "--proc", "/proc",
       "--bind", hostTmp, "/tmp", "--bind", paths.root, paths.root,
       process.execPath, runner, JSON.stringify(spec), JSON.stringify(input)], {
       env: { ...rex.env, UNLISTED: "must not leak" }, timeout: 20_000,
-    }).catch(error => { throw new Error(error.stderr + error.stdout); });
+    }).then(result => {
+      assert.equal(exit, 0, "probe unexpectedly passed");
+      return result;
+    }, error => {
+      if (error.code !== exit) throw new Error(error.stderr + error.stdout);
+      return { stdout: String(error.stdout) };
+    });
     return stdout.trim().split("\n").map(line => JSON.parse(line) as Result);
   };
   const homeBefore = await readdir(paths.home);
@@ -125,4 +131,15 @@ test("a launch confines host access while the disposable Workspace can use Git",
     sockets: { "canary socket granted": { path: address, allowed: true } },
   });
   assert.deepEqual(allowed.at(-1), { name: "canary socket granted", status: "pass" });
+
+  const weakened = structuredClone(spec);
+  weakened.confinement.readOnly = weakened.confinement.readOnly.filter(dir => dir !== checkout);
+  weakened.confinement.writable.push(checkout);
+  const failed = await results(weakened, {
+    home: { ...home, entries: [".state", "checkout '[user]'", "configured-checkout"] },
+    env: spec.confinement.env, readable: {}, hidden: {}, readOnlyDirectories: { "write user Checkout": checkout },
+    newFiles: {}, readOnlyFiles: {}, writable: {}, sockets: {}, commands: [],
+  }, 1);
+  assert.deepEqual(failed.filter(check => check.status === "fail"), [{ name: "write user Checkout", status: "fail" }]);
+  assert.equal(fixtureGit(checkout, "rev-parse", "HEAD"), userHead);
 });

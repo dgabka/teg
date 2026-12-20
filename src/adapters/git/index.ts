@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Git } from "../../kernel/index.ts";
 
-function run(args: string[], input?: string) {
-  const env = { ...process.env, GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh" } as NodeJS.ProcessEnv;
+function run(args: string[], input?: string, baseEnv = process.env) {
+  const env = { ...baseEnv, GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh" } as NodeJS.ProcessEnv;
   for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key];
   const operation = args[0] === "-C" ? args[2] : args[0].startsWith("--git-dir=") ? args[1] : args[0];
@@ -47,6 +47,27 @@ export function disposableWorkspaceProbeCommands(workspace: string, upstream: st
     command("git gc", ["gc"]),
     command("git fetch", ["fetch", "--no-auto-gc", "--", source, "HEAD"]),
   ];
+}
+
+export async function prepareProbeWorkspace(checkout: string, gitDir: string, workspace: string, env: NodeJS.ProcessEnv) {
+  const fixture = (...args: string[]) => run(args, undefined, env);
+  const commit = (path: string, message: string) => fixture("-C", path, "-c", "user.name=Teg probe",
+    "-c", "user.email=probe@example.invalid", "commit", "-am", message);
+  await fixture("init", "--template=", "--initial-branch=main", checkout);
+  await writeFile(join(checkout, "file.txt"), "base\n");
+  await fixture("-C", checkout, "add", "file.txt");
+  await commit(checkout, "base");
+  const base = await fixture("-C", checkout, "rev-parse", "HEAD");
+  await writeFile(join(checkout, "file.txt"), "upstream\n");
+  await commit(checkout, "upstream");
+  const upstream = await fixture("-C", checkout, "rev-parse", "HEAD");
+  await fixture("clone", "--bare", "--no-local", "--template=", "--", checkout, gitDir);
+  await mkdir(join(gitDir, "hooks"));
+  await fixture(`--git-dir=${gitDir}`, "worktree", "add", "-b", "probe", workspace, base);
+  await writeFile(join(workspace, "file.txt"), "divergent\n");
+  await commit(workspace, "diverge");
+  await writeFile(join(workspace, "untracked"), "stash me\n");
+  return disposableWorkspaceProbeCommands(workspace, upstream, checkout);
 }
 
 export const git: Git = {

@@ -7,14 +7,15 @@ import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix }
 import { lines, messages, receive } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
-import { bareRepository, fakeClock, fakeHost, fixtureGit } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeHost, fakeSandbox, fixtureGit, passStartupProbe } from "../testkit/index.ts";
 import { startDaemon } from "./index.ts";
 
 const roles = new Map([["engineer", { env: {} }]]);
 
 function options(paths: ReturnType<typeof testPaths>) {
   return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket,
-    state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state) };
+    state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
+    sandbox: fakeSandbox() };
 }
 
 test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {
@@ -54,6 +55,27 @@ test("the launcher socket rejects malformed messages and a hello for another lau
   }
 });
 
+for (const [failure, probe] of [
+  ["could not start", async () => { throw new Error("probe executable unavailable"); }],
+  ["crashed", async () => ["probe crashed or could not start"]],
+  ["timed out", async () => ["probe timed out"]],
+] as const) {
+  test(`a probe that ${failure} prevents all launches`, { timeout: 5000 }, async () => {
+    const root = await mkdtemp(testRootPrefix());
+    const paths = testPaths(root);
+    try {
+      await mkdir(paths.runtime);
+      const { host, blocks } = fakeHost();
+      const daemon = await startDaemon({ ...options(paths), host, sandbox: fakeSandbox(probe) });
+      try {
+        assert.deepEqual(await daemon.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+        assert.equal(blocks.size, 0);
+        assert.match(daemon.sandboxProbe()?.result?.failures[0] ?? "", new RegExp(failure));
+      } finally { await daemon.close(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
+
 test("a recorded Workspace request survives a crash before Git runs and is fulfilled before launch", { timeout: 5000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -67,12 +89,13 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   await daemon.close();
   assert.ok(task.ok);
 
-  const ids = ["agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "workspace-1"];
+  const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "workspace-1"];
   const record = openRecord(paths.record);
   try {
     const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
       newId: () => ids.shift()!, clock: fakeClock() });
+    passStartupProbe(kernel);
     assert.ok(kernel.launch({ taskId: task.value }).ok);
   } finally { record.close(); }
   await assert.rejects(stat(workspace("agent-1")), { code: "ENOENT" });
@@ -92,19 +115,20 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   } finally { await restarted.close(); }
 });
 
-test("daemon startup repeats an unfinished block effect and records the result", { timeout: 5000 }, async () => {
+test("daemon startup replays an unfinished block only after the current probe passes", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);
   try {
     await mkdir(paths.runtime, { mode: 0o700 });
     await mkdir(paths.state, { recursive: true });
-    const ids = ["agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1"];
+    const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1"];
     const { host, blocks } = fakeHost();
     const record = openRecord(paths.record);
     try {
       const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
         workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
         newId: () => ids.shift()!, clock: fakeClock() });
+      passStartupProbe(kernel);
       assert.ok(kernel.launch({ role: "engineer" }).ok);
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
@@ -119,6 +143,19 @@ test("daemon startup repeats an unfinished block effect and records the result",
     execFileSync(process.execPath, ["--input-type=module", "-e",
       'import { createServer } from "node:net"; createServer().listen(process.argv[1], () => process.exit())',
       paths.launcherSocket]);
+    const failing = await startDaemon({ ...options(paths), sandbox: fakeSandbox(async () => ["write user Checkout"]),
+      host: { async createBlock() { assert.fail("failed probe allowed replay"); } } });
+    try {
+      assert.deepEqual(await failing.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+      const launcher = createConnection(paths.launcherSocket);
+      launcher.write('{"version":1,"kind":"launch-request","agentId":"agent-1","launchNumber":1}\n');
+      assert.deepEqual(await receive(messages.rejection, lines(launcher)), {
+        version: 1, kind: "reject", reason: "sandbox-probe-failed",
+      });
+      assert.equal(failing.agent("agent-1")?.blockId, null);
+      assert.deepEqual(failing.sandboxProbe()?.result, { runtimeVersion: "test-runtime", failures: ["write user Checkout"] });
+    } finally { await failing.close(); }
+
     const retried: string[] = [];
     const daemon = await startDaemon({ ...options(paths), host: { async createBlock(request) {
       retried.push(request.id);

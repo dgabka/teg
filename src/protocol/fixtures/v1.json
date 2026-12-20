@@ -7,6 +7,7 @@
   { "schema": "hello", "line": "{\"version\":1,\"kind\":\"hello\",\"agentId\":\"agent-1\",\"launchNumber\":7}", "valid": true },
   { "schema": "helloReply", "line": "{\"version\":1,\"kind\":\"hello-reply\",\"agentId\":\"agent-1\",\"launchNumber\":7}", "valid": true },
   { "schema": "rejection", "line": "{\"version\":1,\"kind\":\"reject\",\"reason\":\"launch-mismatch\"}", "valid": true },
+  { "schema": "rejection", "line": "{\"version\":1,\"kind\":\"reject\",\"reason\":\"sandbox-probe-failed\"}", "valid": true },
   { "schema": "rejection", "line": "{\"version\":1,\"kind\":\"reject\",\"reason\":\"invalid-message\"}", "valid": true },
   { "schema": "launchRequest", "line": "{\"version\":1,\"kind\":\"launch-request\",\"agentId\":\"agent-1\",\"launchNumber\":0}", "valid": false },
   { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"not-a-uuid\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{},\"hidden\":[],\"readOnly\":[],\"writable\":[],\"writeProtected\":[],\"localSockets\":false}}", "valid": false },

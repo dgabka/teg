@@ -5,10 +5,20 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSession, listBlocks, rexHost } from "../adapters/host-rex/index.ts";
-import type { Clock, Host } from "../kernel/index.ts";
+import type { Clock, Host, Kernel, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
 export const fakeClock = (at = 0): Clock => ({ now: () => at });
+
+export const fakeSandbox = (probe: Sandbox["probe"] = async () => []): Sandbox => ({
+  runtimeVersion: () => "test-runtime", probe,
+});
+
+export function passStartupProbe(kernel: Kernel) {
+  const intent = kernel.requestSandboxProbe();
+  const result = kernel.sandboxProbeFinished(intent.value, { runtimeVersion: "test-runtime", failures: [] });
+  if (!result.ok) throw new Error(result.reason);
+}
 
 export function fakeHost() {
   const blocks = new Map<string, Parameters<Host["createBlock"]>[0]>();

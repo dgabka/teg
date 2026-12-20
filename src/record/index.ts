@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
-import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
+import type { LaunchIdentity, LaunchSpec, SandboxProbeResult } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
+import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
 
 export type Agent = LaunchIdentity & {
   role: string;
@@ -27,6 +28,7 @@ type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" })
   | { kind: "task-created" | "checkout-fetched"; taskId: string }
   | { kind: "workspace-requested" | "workspace-created"; taskId: string; agentId: string }
+  | { kind: "sandbox-probe-requested" | "sandbox-probe-finished"; probeId: string }
 );
 
 export function openRecord(path: string) {
@@ -64,9 +66,20 @@ export function openRecord(path: string) {
   function waitingForWorkspace(agentId: string) {
     return !!db.prepare("SELECT 1 FROM git_effects WHERE agent_id = ? AND result IS NULL").get(agentId);
   }
+  function sandboxProbe() {
+    const row = db.prepare("SELECT id, result FROM sandbox_probes ORDER BY rowid DESC LIMIT 1").get() as
+      { id: string; result: string | null } | undefined;
+    if (row) return { id: row.id, result: row.result === null ? null : JSON.parse(row.result) as SandboxProbeResult };
+  }
   const effectColumns = "id, kind, agent_id AS agentId, launch_number AS launchNumber, session_id AS sessionId";
   const tx = {
-    agent, task, workspaceIntent, waitingForWorkspace,
+    agent, task, workspaceIntent, waitingForWorkspace, sandboxProbe,
+    requestSandboxProbe(id: string) {
+      db.prepare("INSERT INTO sandbox_probes (id) VALUES (?)").run(id);
+    },
+    finishSandboxProbe(id: string, result: SandboxProbeResult) {
+      db.prepare("UPDATE sandbox_probes SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
+    },
     insertTask(task: Task) {
       db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit)
         VALUES (?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit);
@@ -113,9 +126,9 @@ export function openRecord(path: string) {
       db.prepare("UPDATE agents SET state = 'idle' WHERE id = ?").run(agentId);
     },
     appendEvent(event: Event) {
-      db.prepare("INSERT INTO events (agent_id, task_id, launch_number, kind, at) VALUES (?, ?, ?, ?, ?)")
+      db.prepare("INSERT INTO events (agent_id, task_id, launch_number, probe_id, kind, at) VALUES (?, ?, ?, ?, ?, ?)")
         .run("agentId" in event ? event.agentId : null, "taskId" in event ? event.taskId : null,
-          "launchNumber" in event ? event.launchNumber : null, event.kind, event.at);
+          "launchNumber" in event ? event.launchNumber : null, "probeId" in event ? event.probeId : null, event.kind, event.at);
     },
   };
   type Tx = typeof tx;
@@ -123,8 +136,9 @@ export function openRecord(path: string) {
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
       if (version === 0) db.exec(initial);
-      if (version === 0 || version === 1) db.exec(`${workspaces}\nPRAGMA user_version = 2;`);
-      else if (version !== 2) throw new Error(`Unsupported Record schema: ${version}`);
+      if (version === 0 || version === 1) db.exec(workspaces);
+      if (version === 0 || version === 1 || version === 2) db.exec(`${sandboxProbes}\nPRAGMA user_version = 3;`);
+      else if (version !== 3) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -132,7 +146,7 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, transaction, waitingForWorkspace,
+    agent, task, transaction, waitingForWorkspace, sandboxProbe,
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     pendingEffects: () => [
       ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL ORDER BY rowid`)
@@ -141,7 +155,7 @@ export function openRecord(path: string) {
         .all().map(row => JSON.parse(row.request as string) as GitEffect),
     ],
     events: () => db.prepare(`SELECT kind, agent_id AS agentId, task_id AS taskId,
-      launch_number AS launchNumber, at FROM events ORDER BY sequence`)
+      launch_number AS launchNumber, probe_id AS probeId, at FROM events ORDER BY sequence`)
       .all().map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as Event),
     close: () => db.close(),
   };

@@ -10,7 +10,7 @@ import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { fakeClock, startPrivateRex } from "../../src/testkit/index.ts";
+import { fakeClock, passStartupProbe, startPrivateRex } from "../../src/testkit/index.ts";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
 
@@ -40,6 +40,7 @@ exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
     },
   } });
   try {
+    assert.deepEqual(daemon.sandboxProbe()?.result?.failures, []);
     const launch = await daemon.launch({ role: "engineer" });
     assert.ok(launch.ok);
     const { agentId, launchNumber } = launch.value;
@@ -79,7 +80,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
   const rexSession = await rex.createSession("teg-test");
   await writeFile(join(paths.piProfile, "pi"), '#!/bin/sh\n: > "$HOME/pi-started"\n', { mode: 0o700 });
   const roles = new Map([["engineer", { env: { PATH: `${paths.piProfile}:${rex.env.PATH}` } }]]);
-  const ids = ["agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1", "effect-2"];
+  const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1", "effect-2"];
   // Seed the Record with the newest launch but no connected process to mask a stale-launch check.
   await mkdir(paths.state, { recursive: true });
   const record = openRecord(paths.record);
@@ -89,6 +90,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
       home: paths.home, agentsDirectory: agentsDirectory(paths.state),
       agentDirectory: id => agentDirectory(paths.state, id),
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent) });
+    passStartupProbe(kernel);
     assert.ok(kernel.launch({ role: "engineer" }).ok);
     assert.ok(kernel.blockCreated("effect-1", "block:first").ok);
     assert.ok(kernel.launch({ agentId: "agent-1" }).ok);

@@ -40,6 +40,25 @@ export const programs = {
   probe: fileURLToPath(new URL("./probe/index.ts", import.meta.url)),
 };
 
+export const startupProbePrefix = () => join(tmpdir(), "teg-probe-");
+
+export function startupProbePaths(root: string) {
+  const home = join(root, "home");
+  const state = join(home, ".state");
+  const checkout = join(home, "checkout");
+  const agents = agentsDirectory(state);
+  const sessionId = "00000000-0000-0000-0000-000000000000";
+  return {
+    home, state, checkout, agents, sessionId, socket: join(root, "canary.sock"),
+    agentDir: agentDirectory(state, sessionId), otherAgent: agentDirectory(state, "other"),
+    readCheckout: join(checkout, "file.txt"), checkoutGit: join(checkout, ".git"),
+    secret: join(home, "secret"), profile: join(home, ".pi", "settings.json"),
+    otherSecret: join(agents, "other", "secret"), record: join(state, "record.sqlite"),
+    workspace: { path: join(state, "workspace"), gitDir: join(state, "checkout.git") },
+    hostTmp: tmpdir(),
+  };
+}
+
 export function testRootPrefix(directory = tmpdir()): string {
   return join(directory, "teg-");
 }

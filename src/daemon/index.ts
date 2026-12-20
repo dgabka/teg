@@ -5,14 +5,16 @@ import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute } from "node:path";
 import { git } from "../adapters/git/index.ts";
+import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel } from "../kernel/index.ts";
-import type { CreateTask, Host, Kernel, KernelOptions, Launch } from "../kernel/index.ts";
+import type { CreateTask, Host, Kernel, KernelOptions, Launch, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   encode, lines, messages, ProtocolError, receive, sameLaunch, version,
 } from "../protocol/index.ts";
 import type { Hello, LaunchIdentity, RejectionReason } from "../protocol/index.ts";
+import { runStartupProbe } from "./sandbox-probe.ts";
 
 function crash(error: unknown): never {
   console.error("Teg daemon:", error);
@@ -114,6 +116,7 @@ type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "user
   recordPath: string;
   launcherSocket: string;
   host: Host;
+  sandbox?: Sandbox;
 };
 
 export async function startDaemon(options: DaemonOptions) {
@@ -128,7 +131,10 @@ export async function startDaemon(options: DaemonOptions) {
   let effects = Promise.resolve();
   function runEffects() {
     effects = effects.then(async () => {
-      let pending = record.pendingEffects();
+      // Leave launch effects pending for the next start if this sandbox failed.
+      const runnableEffects = () => record.pendingEffects().filter(effect =>
+        effect.kind === "fetch-checkout" || kernel.launchesAllowed());
+      let pending = runnableEffects();
       while (pending.length) {
         for (const effect of pending) {
           let result;
@@ -155,14 +161,19 @@ export async function startDaemon(options: DaemonOptions) {
           }
           if (!result.ok) throw new Error(`${effect.kind} result rejected: ${result.reason}`);
         }
-        pending = record.pendingEffects();
+        pending = runnableEffects();
       }
     });
     return effects;
   }
   try {
     const listener = await listenForLauncher(options.launcherSocket, kernel);
-    try { await runEffects(); } catch (error) {
+    try {
+      const intent = kernel.requestSandboxProbe();
+      const outcome = await runStartupProbe(options.sandbox ?? sandbox, options.launcherSocket);
+      if (!kernel.sandboxProbeFinished(intent.value, outcome).ok) throw new Error("Startup probe result rejected");
+      await runEffects();
+    } catch (error) {
       await listener.close();
       throw error;
     }
@@ -179,6 +190,7 @@ export async function startDaemon(options: DaemonOptions) {
       agent: record.agent,
       task: record.task,
       workspace: record.workspace,
+      sandboxProbe: record.sandboxProbe,
       createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),
       launch: (input: Launch) => execute(() => kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId))),
       async close() {
