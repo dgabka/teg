@@ -21,6 +21,11 @@ export const messages = {
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
     sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
     agentDir: absolutePath,
+    extensions: Type.Optional(Type.Array(absolutePath)),
+    mcpServers: Type.Optional(Type.Record(Type.String({ pattern: "^[A-Za-z0-9_-]+$" }), Type.Object({
+      command: Type.String({ pattern: "^[^\\u0000]+$" }),
+      args: Type.Optional(Type.Array(Type.String({ pattern: "^[^\\u0000]*$" }))),
+    }, exact), exact)),
     workspace: Type.Optional(Type.Object({ path: absolutePath, gitDir: absolutePath }, exact)),
     confinement: Type.Object({
       hidden: Type.Array(absolutePath),

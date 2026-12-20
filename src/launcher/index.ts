@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
@@ -15,8 +16,19 @@ import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
 
 async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
   await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
-  const sandbox = await buildSandbox(spec, ["pi", "--agent-dir", spec.agentDir, "--session-id", spec.sessionId,
-    "-ne", "-e", programs.extension], { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
+  const argv = ["pi", "--agent-dir", spec.agentDir, "--session-id", spec.sessionId, "-ne", "-e", programs.extension];
+  for (const extension of spec.extensions ?? []) argv.push("-e", extension);
+  const servers = Object.entries(spec.mcpServers ?? {});
+  if (servers.length) {
+    const mcpServers = Object.fromEntries(servers.map(([name, config]) => [name, { ...config, type: "stdio", exposure: "direct" }]));
+    const temp = join(spec.agentDir, `.mcp-${randomUUID()}.tmp`);
+    // Replace rather than follow a config file left by an earlier launch.
+    await writeFile(temp, JSON.stringify({ mcpServers }), { flag: "wx", mode: 0o600 });
+    try { await rename(temp, join(spec.agentDir, "mcp.json")); }
+    finally { await rm(temp, { force: true }); }
+    argv.push("-e", "builtin:mcp");
+  }
+  const sandbox = await buildSandbox(spec, argv, { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
   if (socket.destroyed) {
     sandbox.cleanup();
     throw new Error("Kernel channel closed before Pi started");

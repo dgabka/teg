@@ -24,16 +24,10 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
   const { paths } = rex;
   const rexSession = await rex.createSession("teg-test");
   const extension = fileURLToPath(new URL("./agent-sandbox.ts", import.meta.url));
-  const testBin = join(paths.root, "bin");
-  await mkdir(testBin);
-  const roles = new Map([["engineer", { env: {
-    PATH: `${testBin}:${rex.env.PATH}`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
-    TEG_TEST_EXTENSION: extension, TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.runtime,
+  const roles = new Map([["engineer", { extensions: [extension], env: {
+    PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.runtime,
   } }]]);
-  // Add a test extension to real Pi without changing the launcher's production extension list.
-  await writeFile(join(testBin, "pi"), `#!/bin/sh
-exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
-`, { mode: 0o700 });
   const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles,
     modelLogin: fakeModelLogin().modelLogin, host: {
       async createBlock(request) {

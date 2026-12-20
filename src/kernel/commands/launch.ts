@@ -8,7 +8,9 @@ import { ok, reject } from "./result.ts";
 import { planWorkspace, requestWorkspace } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
-type Role = { env: Record<string, string>; localSockets?: boolean; provider?: string };
+type Role = Pick<LaunchSpec, "extensions" | "mcpServers"> & {
+  env: Record<string, string>; localSockets?: boolean; provider?: string;
+};
 export type KernelOptions = {
   roles: ReadonlyMap<string, Role>;
   home: string;
@@ -67,7 +69,11 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
       workspaceSpec = { path: workspace.path, gitDir: workspace.gitDir };
     }
     const confinement = agentConfinement(options, role, agentDir, workspaceSpec, task?.checkout?.userCheckout);
-    const spec: LaunchSpec = { sessionId, agentDir, confinement, ...(workspaceSpec ? { workspace: workspaceSpec } : {}) };
+    const spec: LaunchSpec = { sessionId, agentDir, confinement,
+      ...(role.extensions && { extensions: role.extensions }),
+      ...(role.mcpServers && { mcpServers: role.mcpServers }),
+      ...(workspaceSpec && { workspace: workspaceSpec }),
+    };
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
     tx.insertAgent({ ...identity, role: roleName, provider, modelExpires: null, spec, state: "starting", blockId: null });
   }

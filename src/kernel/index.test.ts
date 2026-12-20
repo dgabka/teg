@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { openRecord } from "../record/index.ts";
 import { fakeClock, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
+import type { KernelOptions } from "./index.ts";
 
 const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
 const launchIds = ["agent-1", conversation, "effect-1"];
@@ -10,7 +11,9 @@ const launchIds = ["agent-1", conversation, "effect-1"];
 function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"], probed = true) {
   const record = openRecord(":memory:");
   t.after(() => record.close());
-  const roles = new Map([["engineer", { env: { PATH: "/bin" }, provider: "openai-codex" }]]);
+  const roles = new Map<string, KernelOptions["roles"] extends ReadonlyMap<string, infer Role> ? Role : never>([
+    ["engineer", { env: { PATH: "/bin" }, provider: "openai-codex" }],
+  ]);
   const startupIds = ["probe-1", ...ids];
   const kernel = createKernel(record, {
     roles, clock: fakeClock(42), newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
@@ -215,9 +218,14 @@ test("launch records an Agent and its intent before the block exists", t => {
 
 test("a later launch keeps the stored spec and accepts only its own hello", t => {
   const { kernel, record, roles } = setup(t);
-  kernel.launch({ role: "engineer" });
+  const extensions = ["/role/probe.ts"];
+  const mcpServers = { probe: { command: "node", args: ["/role/server.ts"] } };
+  roles.set("engineer", { env: { PATH: "/bin" }, extensions, mcpServers });
+  assert.ok(kernel.launch({ role: "engineer" }).ok);
   assert.ok(kernel.modelTokenFinished("effect-1", { expires: 3_600_042 }).ok);
   const first = record.agent("agent-1")!;
+  assert.deepEqual(first.spec.extensions, extensions);
+  assert.deepEqual(first.spec.mcpServers, mcpServers);
   roles.set("engineer", { env: { PATH: "/changed" }, provider: "github-copilot" });
   const newest = { agentId: "agent-1", launchNumber: 2 };
   assert.deepEqual(kernel.launch({ agentId: "agent-1" }), { ok: true, value: newest });
