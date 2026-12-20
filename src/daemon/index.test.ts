@@ -110,7 +110,8 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     const { stdout: submitted } = await submit("engineer");
     const taskId = /^Task (\S+) created\n$/.exec(submitted)?.[1];
     assert.ok(taskId);
-    assert.match((await status(paths)).stdout, new RegExp(`${taskId}: open \\| Role: engineer \\| Agent: —`));
+    await daemon.renewModelTokens(); // Drain the Checkout effect queued by submission.
+    assert.match((await status(paths)).stdout, new RegExp(`${taskId}: ready \\| Role: engineer \\| Agent: —`));
     const client = createConnection(paths.userSocket);
     try {
       client.write(encode({ version, kind: "launch-request", agentId: "agent-1", launchNumber: 1 }));
@@ -286,6 +287,7 @@ test("the daemon sends a Task to the already connected idle Specialist", { timeo
     assert.equal(blocks.size, 1);
     assert.equal(daemon.attempt(message.attemptId)?.agentId, launch.value.agentId);
     assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
+    assert.ok((await status(paths)).stdout.includes(`${task.value}: assigned | Role: engineer | Agent: ${launch.value.agentId}`));
     const record = openRecord(paths.record);
     try { assert.notEqual(record.message(message.id)?.acknowledgedAt ?? null, null); }
     finally { record.close(); }
@@ -490,7 +492,7 @@ for (const copyBeforeRestart of [false, true]) {
         fixtureGit(gitDir, "gc", "--prune=now");
         assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", report.commit));
       }
-      assert.equal(record.task(taskId)?.state, "open");
+      assert.equal(record.task(taskId)?.state, "assigned");
       assert.equal(record.task(taskId)?.resultCommit, first);
       assert.equal(record.attempt(report.attemptId)?.outcome, null);
     } finally { record.close(); }

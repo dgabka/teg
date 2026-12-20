@@ -9,7 +9,7 @@ import { planWorkspace } from "./task.ts";
 
 export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions) {
   const task = tx.task(taskId);
-  if (task?.state !== "open" || task.attemptId !== null || (task.source !== null && !task.checkout)) return reject("invalid-message");
+  if (task?.state !== "ready") return reject("invalid-message");
   // The launch specification is immutable, including the Task's Workspace grant.
   const idle = tx.idleAgents(task.role).find(agent => {
     if (!connected.includes(agent.agentId)) return false;

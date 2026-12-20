@@ -15,7 +15,8 @@ export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
     (source === null ? startCommit !== null : !source || source.includes("\0") ||
       startCommit === null || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit))) return reject("invalid-message");
   const id = options.newId();
-  tx.insertTask({ id, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null });
+  tx.insertTask({ id, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
+    state: source === null ? "ready" : "pending" });
   tx.appendEvent({ kind: "task-created", taskId: id, at: options.clock.now() });
   if (source !== null) tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId: id, source });
   return ok(id);
@@ -26,6 +27,7 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
   if (effect?.request.kind !== "fetch-checkout") return reject("invalid-message");
   const { taskId } = effect.request;
   const previous = effect.result;
+  if (!previous && tx.task(taskId)?.state !== "pending") return reject("invalid-message");
   const at = options.clock.now();
   if ("error" in result) {
     if (previous) return "error" in previous && previous.error === result.error ? ok(undefined) : reject("invalid-message");

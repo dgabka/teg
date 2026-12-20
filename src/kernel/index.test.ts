@@ -48,7 +48,7 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
   const events = record.events();
   const effects = record.pendingEffects();
   assert.deepEqual(kernel.status(), {
-    tasks: [{ id: "task-1", state: "open", role: "engineer", agentId: null, attemptId: null, resultCommit: null }],
+    tasks: [{ id: "task-1", state: "ready", role: "engineer", agentId: null, attemptId: null, resultCommit: null }],
     agents: [{ agentId: "agent-1", state: "starting", launchNumber: 1 }],
     probe: result,
   });
@@ -66,7 +66,7 @@ test("startup settles an assignment left open by a previously recorded launch fa
     tx.appendEvent({ kind: "model-token-failed", modelEffectId: effect.id, error: "login unavailable", at: 41 });
     return { ok: true };
   });
-  assert.equal(record.task("task-1")?.state, "open");
+  assert.equal(record.task("task-1")?.state, "assigned");
   assert.ok(kernel.recoverFailedLaunches().ok);
   assert.ok(kernel.recoverFailedLaunches().ok);
   assert.equal(record.task("task-1")?.state, "failed");
@@ -102,7 +102,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
     "task-2", "fetch-2"]);
   const task = kernel.createTask({ ...taskInput, repositories: ["/source"] });
   assert.ok(task.ok);
-  assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null, attemptId: null, state: "open" });
+  assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null, attemptId: null, state: "pending" });
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
   const checkout = { repository: "/source", gitDir: "/checkouts/source.git", userCheckout: "/source" };
@@ -185,12 +185,20 @@ test("dispatch assigns a ready Task to an idle Agent and records its message int
   assert.equal(kernel.dispatch(task.value, [launch.value.agentId]).ok, false);
 });
 
-test("reporting done records copy intent; only acceptance completes the Task", t => {
+test("a repository Task becomes pending, ready, assigned and done in order", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
     "workspace-1", "attempt-1", "message-1", "copy-1"]);
+  const state = () => kernel.status().tasks[0]?.state;
   assert.ok(kernel.createTask({ ...taskInput, repositories: ["/source"] }).ok);
+  assert.equal(state(), "pending");
+  assert.deepEqual(record.readyTasks(), []);
+  assert.equal(kernel.dispatch("task-1", []).ok, false);
   assert.ok(kernel.checkoutFinished("fetch-1", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
+  assert.equal(state(), "ready");
+  assert.deepEqual(record.readyTasks(), ["task-1"]);
   assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.equal(state(), "assigned");
+  assert.deepEqual(record.readyTasks(), []);
   const identity = { agentId: "agent-1", launchNumber: 1 };
   const report = { attemptId: "attempt-1", result: "done" as const, commit: "2".repeat(40), summary: "Changed the file" };
   assert.equal(kernel.reportOutcome({ ...identity, launchNumber: 2 }, report).ok, false);
@@ -201,7 +209,7 @@ test("reporting done records copy intent; only acceptance completes the Task", t
   assert.deepEqual(record.attempt(report.attemptId)?.reported,
     { result: "done", commit: report.commit, summary: report.summary });
   assert.equal(record.attempt(report.attemptId)?.outcome, null);
-  assert.equal(record.task("task-1")?.state, "open");
+  assert.equal(state(), "assigned");
   assert.equal(record.task("task-1")?.resultCommit, commit);
   assert.ok(kernel.applyReport(identity, entry).ok);
   assert.equal(kernel.applyReport(identity, { ...entry, commit }).ok, false);
@@ -209,7 +217,7 @@ test("reporting done records copy intent; only acceptance completes the Task", t
   assert.equal(copies.length, 1);
   assert.ok(kernel.copyCommitFinished(copies[0].id, { status: "accepted" }).ok);
   assert.equal(record.attempt(report.attemptId)?.outcome, "done");
-  assert.equal(record.task("task-1")?.state, "done");
+  assert.equal(state(), "done");
   assert.equal(record.task("task-1")?.resultCommit, report.commit);
   const events = record.events();
   assert.ok(kernel.applyReport(identity, entry).ok);
@@ -239,7 +247,7 @@ test("only a Specialist may report its own current attempt, and blocked is recor
   assert.ok(kernel.applyReport(engineer, { ...report, attemptId: "attempt-1" }).ok);
   assert.equal(record.attempt("attempt-1")?.outcome, "blocked");
   assert.deepEqual(record.attempt("attempt-1")?.reported, { result: "blocked", summary: "Need input" });
-  assert.equal(record.task("task-1")?.state, "open");
+  assert.equal(record.task("task-1")?.state, "assigned");
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit"));
 });
 

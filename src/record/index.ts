@@ -1,5 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
-import type { CheckoutError, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status, TaskMessage } from "../protocol/index.ts";
+import type {
+  CheckoutError, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status, TaskMessage, TaskState,
+} from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
 import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
@@ -10,6 +12,7 @@ import { reportJournal } from "./migrations/007-report-journal.ts";
 import { rexSessionLabel } from "./migrations/008-rex-session-label.ts";
 import { checkoutFailures } from "./migrations/009-checkout-failures.ts";
 import { cancelledDelivery } from "./migrations/010-cancelled-delivery.ts";
+import { taskStates } from "./migrations/011-task-states.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -34,7 +37,7 @@ export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;
   startCommit: string | null; resultCommit: string | null; checkout: Checkout | null; attemptId: string | null;
-  state: "open" | "done" | "failed";
+  state: TaskState;
 };
 type OutcomeReport = Omit<ReportOutcome, "attemptId">;
 type CopyRejection = "missing-commit" | "not-descendant";
@@ -77,7 +80,7 @@ export function openRecord(path: string) {
       throw error;
     }
   }
-  const assigned = `EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.id = t.attempt_id WHERE a.agent_id = agents.id AND t.state = 'open')`;
+  const assigned = `EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.id = t.attempt_id WHERE a.agent_id = agents.id AND t.state = 'assigned')`;
   const failedLaunch = `EXISTS (SELECT 1 FROM effects b JOIN model_effects m ON m.block_effect_id = b.id
     WHERE b.agent_id = agents.id AND b.launch_number = agents.launch_number
     AND b.block_id IS NULL AND json_extract(m.result, '$.error') IS NOT NULL)`;
@@ -148,12 +151,12 @@ export function openRecord(path: string) {
     },
     unreportedAssignment(agentId: string) {
       return db.prepare(`SELECT a.id, a.task_id AS taskId FROM attempts a JOIN tasks t ON t.attempt_id = a.id
-        WHERE a.agent_id = ? AND t.state = 'open' AND a.reported IS NULL AND a.outcome IS NULL`).get(agentId) as
+        WHERE a.agent_id = ? AND t.state = 'assigned' AND a.reported IS NULL AND a.outcome IS NULL`).get(agentId) as
         Pick<Assignment, "id" | "taskId"> | undefined;
     },
     assignTask(attempt: Assignment) {
       db.prepare("INSERT INTO attempts (id, task_id, agent_id) VALUES (?, ?, ?)").run(attempt.id, attempt.taskId, attempt.agentId);
-      db.prepare("UPDATE tasks SET attempt_id = ? WHERE id = ?").run(attempt.id, attempt.taskId);
+      db.prepare("UPDATE tasks SET attempt_id = ?, state = 'assigned' WHERE id = ?").run(attempt.id, attempt.taskId);
     },
     lastAppliedReport(agentId: string) {
       return db.prepare("SELECT sequence FROM applied_reports WHERE agent_id = ? ORDER BY sequence DESC LIMIT 1")
@@ -222,12 +225,12 @@ export function openRecord(path: string) {
     finishSandboxProbe(id: string, result: SandboxProbeResult) {
       db.prepare("UPDATE sandbox_probes SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
-    insertTask(task: Omit<Task, "attemptId" | "state">) {
-      db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit);
+    insertTask(task: Omit<Task, "attemptId">) {
+      db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit, state)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit, task.state);
     },
     setCheckout(taskId: string, checkout: Checkout) {
-      db.prepare("UPDATE tasks SET checkout = ? WHERE id = ?").run(JSON.stringify(checkout), taskId);
+      db.prepare("UPDATE tasks SET checkout = ?, state = 'ready' WHERE id = ?").run(JSON.stringify(checkout), taskId);
     },
     requestGit(effect: GitEffect) {
       db.prepare("INSERT INTO git_effects (id, task_id, agent_id, repository, request) VALUES (?, ?, ?, ?, ?)")
@@ -290,7 +293,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 7) db.exec(rexSessionLabel);
       if (typeof version === "number" && version >= 0 && version <= 8) db.exec(checkoutFailures);
       if (typeof version === "number" && version >= 0 && version <= 9) db.exec(cancelledDelivery);
-      else if (version !== 10) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 10) db.exec(taskStates);
+      else if (version !== 11) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -306,8 +310,8 @@ export function openRecord(path: string) {
       .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
     agentStatuses: () => db.prepare(`SELECT ${agentStatus} FROM agents ORDER BY rowid`).all()
       .map(row => row.state === "failed" ? { ...row, launchError: "model-login-failed" } : { ...row }) as Status["agents"],
-    readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE state = 'open' AND attempt_id IS NULL AND (source IS NULL OR checkout IS NOT NULL)
-      ORDER BY rowid`).all() as { id: string }[]).map(({ id }) => id),
+    readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' ORDER BY rowid")
+      .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     pendingEffects: () => [
       ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)

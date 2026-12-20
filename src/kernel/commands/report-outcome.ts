@@ -44,7 +44,7 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (!task || task.attemptId !== attemptId) return reject("invalid-message");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
     ? ok(undefined) : reject("invalid-message");
-  if (task.state !== "open" || (commit !== undefined && !task.checkout) ||
+  if (task.state !== "assigned" || (commit !== undefined && !task.checkout) ||
     (result === "done" && task.source !== null && (!commit || !task.checkout || !task.resultCommit))) {
     return reject("invalid-message");
   }
@@ -69,7 +69,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const { attemptId, taskId, commit, base } = effect.request;
   const task = tx.task(taskId);
   const attempt = tx.attempt(attemptId);
-  if (task?.attemptId !== attemptId || task.state !== "open" || task.resultCommit !== base ||
+  if (task?.attemptId !== attemptId || task.state !== "assigned" || task.resultCommit !== base ||
     attempt?.reported?.result !== "done" || attempt.reported.commit !== commit || attempt.outcome !== null) {
     return reject("invalid-message");
   }

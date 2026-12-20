@@ -138,8 +138,13 @@ test("a failed foreground startup probe leaves the development Task unassigned a
   await withKernel(checkout, { ...env, PATH: `${bin}${delimiter}${env.PATH}` },
     [daemonEntry, "--rex-socket", paths.rexSocket], async () => {
       const taskId = await submit();
-      const status = await cli("status");
-      assert.match(status, new RegExp(`${taskId}: open \\| Role: engineer \\| Agent: — \\| Attempt: —`));
+      const deadline = Date.now() + 5000;
+      let status = await cli("status");
+      while (status.includes(`${taskId}: pending`) && Date.now() < deadline) {
+        await delay(50);
+        status = await cli("status");
+      }
+      assert.match(status, new RegExp(`${taskId}: ready \\| Role: engineer \\| Agent: — \\| Attempt: —`));
       assert.match(status, /Startup probe: failed/);
       assert.match(status, /^- probe crashed or could not start$/m);
     });

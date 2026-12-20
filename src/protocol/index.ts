@@ -25,6 +25,9 @@ export const reportOutcome = Type.Object({
 }, exact);
 const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit")]);
 export type CheckoutError = Static<typeof checkoutError>;
+const taskState = Type.Union([Type.Literal("pending"), Type.Literal("ready"), Type.Literal("assigned"),
+  Type.Literal("done"), Type.Literal("failed")]);
+export type TaskState = Static<typeof taskState>;
 const sandboxProbeResult = Type.Object({
   runtimeVersion: Type.Union([Type.String(), Type.Null()]), failures: Type.Array(Type.String()),
 }, exact);
@@ -43,7 +46,7 @@ export const messages = {
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
     tasks: Type.Array(Type.Object({
-      id, role: Type.String(), state: Type.Union([Type.Literal("open"), Type.Literal("done"), Type.Literal("failed")]),
+      id, role: Type.String(), state: taskState,
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
     }, exact)),
