@@ -19,6 +19,9 @@ export const messages = {
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
     sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
     agentDir: Type.String({ pattern: "^/[^\\u0000]+$" }),
+    confinement: Type.Object({
+      env: Type.Record(Type.String({ pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }), Type.String({ pattern: "^[^\\u0000]*$" }), exact),
+    }, exact),
   }, exact),
   hello: Type.Object(launch("hello"), exact),
   helloReply: Type.Object(launch("hello-reply"), exact),

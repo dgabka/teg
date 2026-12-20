@@ -12,7 +12,7 @@ test("the launcher socket rejects malformed messages and a hello for another lau
   try {
     await mkdir(runtime, { mode: 0o700 });
     const daemon = await listenForLauncher(launcherSocket, { agentId: "daemon-test", launchNumber: 2 }, {
-      agentDir: piProfile, sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303",
+      agentDir: piProfile, sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303", confinement: { env: {} },
     }, () => assert.fail("An invalid hello reached the kernel"));
     try {
       const malformed = createConnection(launcherSocket);

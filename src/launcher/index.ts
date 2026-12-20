@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import type { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import { Duplex } from "node:stream";
+import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
 import {
   channelEnv, channelFd, encode, helloResponse, identitySchema, launchEnv, launchResponse,
@@ -14,12 +15,15 @@ import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
 
 async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
   await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
-  if (socket.destroyed) throw new Error("Kernel channel closed before Pi started");
+  const sandbox = await buildSandbox(spec, ["pi", "--agent-dir", spec.agentDir, "--session-id", spec.sessionId,
+    "-ne", "-e", programs.extension], { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
+  if (socket.destroyed) {
+    sandbox.cleanup();
+    throw new Error("Kernel channel closed before Pi started");
+  }
   // Node's extra stdio pipe is a full-duplex socket pair on Unix.
-  const pi = spawn("pi", ["--agent-dir", spec.agentDir, "--session-id", spec.sessionId,
-    "-ne", "-e", programs.extension], {
-    stdio: ["inherit", "inherit", "inherit", "pipe"],
-    env: { ...process.env, [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) },
+  const pi = spawn("sh", ["-c", `exec ${sandbox.command}`], {
+    stdio: ["inherit", "inherit", "inherit", "pipe"], env: sandbox.env,
   });
   const exit = once(pi, "exit");
   const channel = pi.stdio[channelFd];
@@ -50,6 +54,7 @@ async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: La
     channel?.destroy();
     if (pi.exitCode === null && pi.signalCode === null) pi.kill();
     await exit.catch(() => {});
+    sandbox.cleanup();
   }
 }
 
