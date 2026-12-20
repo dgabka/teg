@@ -39,6 +39,10 @@ export type RejectionReason = Static<typeof messages.rejection>["reason"];
 export const rexResults = {
   session: Type.Object({ session_id: Type.String({ minLength: 1 }) }),
   block: Type.Object({ block_id: Type.String({ minLength: 1 }) }),
+  blocks: Type.Object({ blocks: Type.Union([Type.Null(), Type.Array(Type.Object({
+    block_id: Type.String({ minLength: 1 }), label: Type.String(), placement: Type.String(),
+    window_id: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+  }))]) }),
 };
 export const channelFd = 3;
 export const channelEnv = "TEG_CHANNEL_FD";

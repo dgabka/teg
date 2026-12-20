@@ -6,12 +6,17 @@ export function tegPaths(root?: string) {
   const home = root ?? homedir();
   const runtime = root ? join(root, "run") : process.env.XDG_RUNTIME_DIR;
   if (!runtime || !isAbsolute(runtime)) throw new Error("An absolute runtime directory is required");
+  const state = join(home, ".local", "state", "teg");
   return {
     config: join(home, ".config", "teg"),
-    state: join(home, ".local", "state", "teg"),
+    state, record: join(state, "record.sqlite"),
     memory: join(home, ".local", "share", "teg"),
     launcherSocket: join(runtime, "teg.sock"),
   };
+}
+
+export function agentDirectory(state: string, conversationId: string): string {
+  return join(state, "agents", conversationId);
 }
 
 export const programs = {

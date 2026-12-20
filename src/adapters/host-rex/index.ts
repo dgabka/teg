@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
+import type { Host } from "../../kernel/index.ts";
 import { decode, rexResults } from "../../protocol/index.ts";
 
 export type RexServer = { socket: string; env: NodeJS.ProcessEnv };
@@ -16,9 +17,22 @@ export async function createSession(server: RexServer, label: string): Promise<s
   return decode(rexResults.session, await call(server, "session.create", { label })).session_id;
 }
 
-export async function createHiddenBlock(server: RexServer, sessionId: string, command: string[], cwd: string): Promise<string> {
-  return decode(rexResults.block, await call(server, "session.new_block", {
-    session_id: sessionId, flavor: "com.superlogical.terminal.shell",
-    options: { shell: "none", command, cwd, env: server.env },
-  })).block_id;
+export async function listBlocks(server: RexServer, sessionId: string) {
+  return decode(rexResults.blocks, await call(server, "session.list_blocks", { session_id: sessionId })).blocks ?? [];
+}
+
+export function rexHost(server: RexServer, cwd: string): Host {
+  return {
+    async createBlock({ id, sessionId, command }) {
+      // Rex's idempotency key expires; the label lets a later daemon adopt the block.
+      const label = `teg:${id}`;
+      const existing = (await listBlocks(server, sessionId)).filter(block => block.label === label);
+      if (existing.length > 1) throw new Error(`Multiple Rex blocks for effect ${id}`);
+      if (existing.length === 1) return existing[0].block_id;
+      return decode(rexResults.block, await call(server, "session.new_block", {
+        session_id: sessionId, flavor: "com.superlogical.terminal.shell", label, idempotency_key: label,
+        options: { shell: "none", command, cwd, env: server.env },
+      })).block_id;
+    },
+  };
 }

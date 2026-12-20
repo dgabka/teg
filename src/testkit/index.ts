@@ -3,8 +3,22 @@ import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { createHiddenBlock, createSession } from "../adapters/host-rex/index.ts";
+import { createSession, listBlocks, rexHost } from "../adapters/host-rex/index.ts";
+import type { Clock, Host } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
+
+export const fakeClock = (at = 0): Clock => ({ now: () => at });
+
+export function fakeHost() {
+  const blocks = new Map<string, Parameters<Host["createBlock"]>[0]>();
+  const host: Host = {
+    async createBlock(request) {
+      if (!blocks.has(request.id)) blocks.set(request.id, request);
+      return `block:${request.id}`;
+    },
+  };
+  return { host, blocks };
+}
 
 export async function startPrivateRex() {
   const temp = await realpath(tmpdir());
@@ -51,11 +65,9 @@ export async function startPrivateRex() {
       });
       if (socket?.isSocket()) {
         const server = { socket: paths.rexSocket, env };
-        return {
-          paths, close,
-          createSession: (label: string) => createSession(server, label),
-          createHiddenBlock: (sessionId: string, command: string[]) => createHiddenBlock(server, sessionId,
-            ["sh", "-c", `
+        const adapter = rexHost(server, paths.home);
+        const host: Host = {
+          createBlock: request => adapter.createBlock({ ...request, command: ["sh", "-c", `
               if [ "$HOME" != "$1" ] || [ "$PWD" != "$1" ] || [ "$XDG_RUNTIME_DIR" != "$2" ] || [ "$PI_CODING_AGENT_DIR" != "$3" ]; then
                 echo 'Refusing to launch outside the private Rex and Pi environment' >&2
                 exit 1
@@ -64,7 +76,12 @@ export async function startPrivateRex() {
               export PATH="$4"
               shift 4
               exec "$@"
-            `, "sh", paths.home, paths.runtime, paths.piProfile, env.PATH, ...command], paths.home),
+            `, "sh", paths.home, paths.runtime, paths.piProfile, env.PATH, ...request.command] }),
+        };
+        return {
+          paths, env, host, close,
+          createSession: (label: string) => createSession(server, label),
+          listBlocks: (sessionId: string) => listBlocks(server, sessionId),
         };
       }
       await delay(50);
