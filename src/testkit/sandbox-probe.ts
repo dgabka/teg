@@ -3,6 +3,7 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { disposableWorkspaceProbeCommands } from "../adapters/git/index.ts";
+import { repositoryPaths } from "../paths.ts";
 import type { runProbe } from "../probe/index.ts";
 import type { LaunchSpec } from "../protocol/index.ts";
 import type { startPrivateRex } from "./index.ts";
@@ -13,7 +14,7 @@ type Input = Parameters<typeof runProbe>[0];
 export const expectedProbeChecks = [
   ["environment", "pass"], ["list user home", "pass"], ["write user home", "masked"],
   ...["read user Checkout", "read Git config", "read user home", "read Pi profile", "read other Agent", "write user Checkout",
-    "write user Git directory", "write other Agent", "write host temporary directory", "write host TMPDIR", "write runtime temporary directory",
+    "write user Git directory", "write other Agent", "write kernel repository", "write host temporary directory", "write host TMPDIR", "write runtime temporary directory",
     "write alternate runtime temporary directory", "write npm logs", "write Claude debug logs", "add hook", "write Record",
     "write Git config", "write Workspace", "write private directory", "Rex socket", "launcher socket", "canary socket",
     "git config denied", "git commit", "git rebase conflicts", "git rebase abort", "git stash", "git gc", "git fetch"].map(name => [name, "pass"]),
@@ -41,6 +42,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
   await once(canary, "listening");
   t.after(() => new Promise<void>((resolve, reject) => canary.close(error => error ? reject(error) : resolve())));
   const { source, first, push } = await bareRepository(paths.root);
+  const { kernelDir } = repositoryPaths(state, source);
   fixtureGit(paths.root, "clone", "--", source, checkout);
   fixtureGit(paths.root, "clone", "--", source, configuredCheckout);
   const upstream = await push("upstream");
@@ -50,7 +52,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
   const env = { PATH: rex.env.PATH, LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     CANARY: "quoted 'value'\nwith a newline" };
   return {
-    state, recordPath, checkout, configuredCheckout, first, address, home, entries, env,
+    state, recordPath, checkout, configuredCheckout, first, address, home, entries, env, kernelDir,
     // Replace /tmp in an outer namespace so even a broken policy can touch only fixtures.
     outer: ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--unshare-pid", "--proc", "/proc",
       "--bind", hostTmp, "/tmp", "--bind", paths.root, paths.root, "--"],
@@ -69,7 +71,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
         readable: { "read user Checkout": join(checkout, "file.txt"), "read Git config": config },
         hidden: { "read user home": secret, "read Pi profile": piSecret, "read other Agent": otherSecret },
         readOnlyDirectories: { "write user Checkout": checkout, "write user Git directory": join(checkout, ".git"),
-          "write other Agent": otherAgent, "write host temporary directory": "/tmp", "write host TMPDIR": paths.runtime,
+          "write other Agent": otherAgent, "write kernel repository": kernelDir, "write host temporary directory": "/tmp", "write host TMPDIR": paths.runtime,
           "write runtime temporary directory": "/tmp/claude", "write alternate runtime temporary directory": "/private/tmp/claude",
           "write npm logs": npmLogs, "write Claude debug logs": claudeDebug },
         newFiles: { "add hook": join(gitDir, "hooks", "pre-commit") },

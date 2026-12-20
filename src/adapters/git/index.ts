@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Git } from "../../kernel/index.ts";
 
 function run(args: string[], input?: string, baseEnv = process.env) {
@@ -49,7 +49,8 @@ export function disposableWorkspaceProbeCommands(workspace: string, upstream: st
   ];
 }
 
-export async function prepareProbeWorkspace(checkout: string, gitDir: string, workspace: string, env: NodeJS.ProcessEnv) {
+export async function prepareProbeWorkspace(checkout: string, gitDir: string, kernelDir: string, workspace: string,
+  env: NodeJS.ProcessEnv) {
   const fixture = (...args: string[]) => run(args, undefined, env);
   const commit = (path: string, message: string) => fixture("-C", path, "-c", "user.name=Teg probe",
     "-c", "user.email=probe@example.invalid", "commit", "-am", message);
@@ -63,11 +64,19 @@ export async function prepareProbeWorkspace(checkout: string, gitDir: string, wo
   const upstream = await fixture("-C", checkout, "rev-parse", "HEAD");
   await fixture("clone", "--bare", "--no-local", "--template=", "--", checkout, gitDir);
   await mkdir(join(gitDir, "hooks"));
+  const copied = await git.copyCommit({ id: "probe", gitDir, kernelDir, commit: base, base });
+  if (copied.status !== "accepted") throw new Error("Could not seed the probe's kernel repository");
   await fixture(`--git-dir=${gitDir}`, "worktree", "add", "-b", "probe", workspace, base);
   await writeFile(join(workspace, "file.txt"), "divergent\n");
   await commit(workspace, "diverge");
   await writeFile(join(workspace, "untracked"), "stash me\n");
   return disposableWorkspaceProbeCommands(workspace, upstream, checkout);
+}
+
+const copyGit = (args: string[], input?: string) => run(args, input, { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" });
+
+async function hasCommit(inRepository: string, commit: string) {
+  return await copyGit([inRepository, "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${commit}\n`) === `${commit} commit`;
 }
 
 export const git: Git = {
@@ -126,5 +135,50 @@ export const git: Git = {
       await run([...inCheckout, "worktree", "add", "--no-guess-remote", "-b", branch, "--", path, commit]);
     }
     return { path, gitDir, branch };
+  },
+  async copyCommit({ gitDir, kernelDir, id, commit, base }) {
+    if (![commit, base].every(oid => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid))) {
+      throw new Error("Copy requires exact commit IDs");
+    }
+    const checkout = `--git-dir=${gitDir}`;
+    const destination = `--git-dir=${kernelDir}`;
+    const ref = `refs/teg/copies/${Buffer.from(id).toString("hex")}`;
+    if (await exists(kernelDir)) {
+      const copied = await copyGit([destination, "rev-parse", "--verify", "--quiet", ref]).catch(error => {
+        if (error.code !== 1) throw error;
+      });
+      // A completed copy survives checkout damage or garbage collection before the Record catches up.
+      if (copied === commit) return { status: "accepted" };
+      if (copied !== undefined) throw new Error("Copy ref does not match the requested commit");
+    }
+    if (!await hasCommit(checkout, commit)) return { status: "missing-commit" };
+    if (!await exists(kernelDir)) {
+      const temporary = await mkdtemp(join(dirname(kernelDir), ".kernel-"));
+      try {
+        const format = await copyGit([checkout, "rev-parse", "--show-object-format"]);
+        await copyGit(["init", "--bare", "--template=", `--object-format=${format}`, temporary]);
+        await rename(temporary, kernelDir);
+      } finally { await rm(temporary, { recursive: true, force: true }); }
+    }
+    const allow = "uploadpack.allowAnySHA1InWant";
+    const configured = await copyGit([checkout, "config", "--local", "--bool", "--get", allow]).catch(error => {
+      if (error.code !== 1) throw error;
+    });
+    if (configured !== "true") await copyGit([checkout, "config", "--local", allow, "true"]);
+    try {
+      await copyGit([destination, "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
+        "--no-write-fetch-head", "--", pathToFileURL(gitDir).href, commit]);
+    } catch (error) {
+      if (!await hasCommit(checkout, commit)) return { status: "missing-commit" };
+      throw error;
+    }
+    if (!await hasCommit(destination, base)) return { status: "not-descendant" };
+    const descends = await copyGit([destination, "merge-base", "--is-ancestor", base, commit]).then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
+    });
+    if (!descends) return { status: "not-descendant" };
+    await copyGit([destination, "update-ref", ref, commit]);
+    return { status: "accepted" };
   },
 };

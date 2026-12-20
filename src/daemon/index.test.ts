@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { test } from "node:test";
+import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
 import { encode, lines, messages, receive, version } from "../protocol/index.ts";
@@ -202,6 +204,91 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
     assert.ok(agent?.blockId);
     assert.deepEqual(agent.spec.workspace, { path: workspace("agent-1"), gitDir });
   } finally { await restarted.close(); }
+});
+
+for (const copyBeforeRestart of [false, true]) {
+  test(`acceptance restarts ${copyBeforeRestart ? "after the copy" : "before the copy"} and records the result once`, async t => {
+    const root = await realpath(await mkdtemp(testRootPrefix()));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const paths = testPaths(root);
+    await mkdir(paths.runtime);
+    const { source, first } = await bareRepository(root);
+    const daemonOptions = { ...options(paths), host: fakeHost().host };
+    const { kernelDir, gitDir, workspace } = repositoryPaths(paths.state, source);
+    const daemon = await startDaemon(daemonOptions);
+    const { taskId, identity, report } = await (async () => {
+      try {
+        const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: first });
+        assert.ok(task.ok);
+        assert.equal(fixtureGit(kernelDir, "cat-file", "-t", first), "commit");
+        const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!)!;
+        const { agentId, launchNumber } = daemon.agent(attempt.agentId)!;
+        const path = workspace(agentId);
+        fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+        const commit = fixtureGit(path, "rev-parse", "HEAD");
+        fixtureGit(path, "reset", "--hard", first);
+        return { taskId: task.value, identity: { agentId, launchNumber },
+          report: { attemptId: attempt.id, result: "done" as const, summary: "Changed", commit } };
+      } finally { await daemon.close(); }
+    })();
+    const record = openRecord(paths.record);
+    try {
+      const kernel = createKernel(record, { ...daemonOptions, agentDirectory: () => paths.piProfile,
+        workspaceDirectory: () => workspace(identity.agentId), newId: randomUUID, clock: fakeClock() });
+      assert.ok(kernel.reportOutcome(identity, report).ok);
+      if (copyBeforeRestart) {
+        const effect = record.pendingEffects().find(effect => effect.kind === "copy-commit")!;
+        assert.deepEqual(await git.copyCommit({ ...effect, kernelDir }), { status: "accepted" });
+        fixtureGit(gitDir, "reflog", "expire", "--expire=now", "--all");
+        fixtureGit(gitDir, "gc", "--prune=now");
+        assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", report.commit));
+      }
+      assert.equal(record.task(taskId)?.state, "open");
+      assert.equal(record.task(taskId)?.resultCommit, first);
+      assert.equal(record.attempt(report.attemptId)?.outcome, null);
+    } finally { record.close(); }
+
+    const restarted = await startDaemon(daemonOptions);
+    try {
+      assert.equal(restarted.task(taskId)?.state, "done");
+      assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
+      assert.equal(restarted.attempt(report.attemptId)?.outcome, "done");
+      assert.equal(fixtureGit(kernelDir, "rev-list", report.commit), `${report.commit}\n${first}`);
+      fixtureGit(workspace(identity.agentId), "switch", "--detach");
+      fixtureGit(gitDir, "update-ref", "-d", `refs/heads/teg/${taskId}/${identity.agentId}`);
+      assert.ok((await restarted.reportOutcome(identity, report)).ok);
+      assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
+      const observed = openRecord(paths.record);
+      try {
+        assert.equal(observed.events().filter(event => event.kind === "outcome-reported").length, 1);
+        assert.equal(observed.events().filter(event => event.kind === "outcome-accepted").length, 1);
+        assert.ok(!observed.pendingEffects().some(effect => effect.kind === "copy-commit"));
+      } finally { observed.close(); }
+    } finally { await restarted.close(); }
+  });
+}
+
+test("a non-descendant or missing commit does not change the Task or its result", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, first, push } = await bareRepository(root);
+  const base = await push("second");
+  const daemon = await startDaemon({ ...options(paths), host: fakeHost().host });
+  try {
+    for (const [commit, rejection] of [[first, "not-descendant"], ["f".repeat(40), "missing-commit"]]) {
+      const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: base });
+      assert.ok(task.ok);
+      const before = daemon.task(task.value)!;
+      const attempt = daemon.attempt(before.attemptId!)!;
+      const { agentId, launchNumber } = daemon.agent(attempt.agentId)!;
+      const report = { attemptId: attempt.id, result: "done" as const, summary: "Changed", commit };
+      assert.ok((await daemon.reportOutcome({ agentId, launchNumber }, report)).ok);
+      assert.equal(daemon.attempt(attempt.id)?.outcome, rejection);
+      assert.deepEqual(daemon.task(task.value), before);
+    }
+  } finally { await daemon.close(); }
 });
 
 test("daemon startup replays an unfinished block only after the current probe passes", { timeout: 5000 }, async () => {

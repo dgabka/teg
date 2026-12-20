@@ -57,3 +57,24 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   await git.fetchCheckout({ source: local.source, gitDir });
   assert.deepEqual(await files(author), manual);
 });
+
+test("the kernel repository copies an unreferenced commit by ID and retains it for replay", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, first } = await bareRepository(root);
+  const gitDir = join(root, "state", "checkout.git");
+  const kernelDir = join(root, "state", "kernel.git");
+  const path = join(root, "workspace");
+  await git.fetchCheckout({ source, gitDir });
+  await git.createWorkspace({ gitDir, path, branch: "agent", commit: first });
+  fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+  const commit = fixtureGit(path, "rev-parse", "HEAD");
+  fixtureGit(path, "reset", "--hard", first);
+  assert.equal(fixtureGit(gitDir, "for-each-ref", "--contains", commit), "");
+
+  const request = { gitDir, kernelDir, id: "copy-1", commit, base: first };
+  assert.deepEqual(await git.copyCommit(request), { status: "accepted" });
+  assert.equal(fixtureGit(kernelDir, "rev-list", commit), `${commit}\n${first}`);
+  await rm(gitDir, { recursive: true });
+  assert.deepEqual(await git.copyCommit(request), { status: "accepted" });
+});

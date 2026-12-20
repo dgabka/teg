@@ -38,6 +38,7 @@ export function repositoryPaths(state: string, repository: string) {
   const directory = join(state, "repositories", key);
   return {
     gitDir: join(directory, "checkout.git"),
+    kernelDir: join(directory, "kernel.git"),
     workspace: (agentId: string) => join(directory, "workspaces", agentId),
   };
 }
@@ -63,6 +64,7 @@ export function startupProbePaths(root: string) {
     secret: join(home, "secret"), profile: join(home, ".pi", "settings.json"),
     otherSecret: join(agents, "other", "secret"), record: join(state, "record.sqlite"),
     workspace: { path: join(state, "workspace"), gitDir: join(state, "checkout.git") },
+    kernelDir: join(state, "kernel.git"),
     hostTmp: tmpdir(),
   };
 }

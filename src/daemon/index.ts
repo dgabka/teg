@@ -8,7 +8,7 @@ import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
-import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
+import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, ReportOutcome, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
@@ -171,7 +171,7 @@ export async function startDaemon(options: DaemonOptions) {
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
         }
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
-        const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" ||
+        const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           (kernel.launchesAllowed() && (effect.kind !== "send-message" || listener.deliveryChannel(effect.agentId))));
         if (!pending.length) return;
         for (const effect of pending) {
@@ -195,8 +195,12 @@ export async function startDaemon(options: DaemonOptions) {
             }
             case "fetch-checkout": {
               const { repository, source } = await git.identify(effect.source);
-              const { gitDir } = repositoryPaths(options.state, repository);
+              const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
               await git.fetchCheckout({ source, gitDir });
+              const base = record.task(effect.taskId)?.startCommit;
+              if (!base) throw new Error("Checkout effect has no Task start commit");
+              const copied = await git.copyCommit({ id: effect.id, gitDir, kernelDir, commit: base, base });
+              if (copied.status !== "accepted") throw new Error("Could not copy the Task's start commit");
               result = kernel.checkoutFetched(effect.id, { repository, gitDir,
                 ...(isAbsolute(source) ? { userCheckout: source } : {}) });
               break;
@@ -204,6 +208,11 @@ export async function startDaemon(options: DaemonOptions) {
             case "create-workspace":
               result = kernel.workspaceCreated(effect.id, await git.createWorkspace(effect));
               break;
+            case "copy-commit": {
+              const { kernelDir } = repositoryPaths(options.state, effect.repository);
+              result = kernel.copyCommitFinished(effect.id, await git.copyCommit({ ...effect, kernelDir }));
+              break;
+            }
             case "send-message": {
               const connection = listener.deliveryChannel(effect.agentId);
               if (!connection) continue;
@@ -261,6 +270,7 @@ export async function startDaemon(options: DaemonOptions) {
       workspace: record.workspace,
       sandboxProbe: record.sandboxProbe,
       createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),
+      reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) => execute(() => kernel.reportOutcome(identity, input)),
       renewModelTokens,
       async launch(input: Launch) {
         const result = await execute(() => kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId)));

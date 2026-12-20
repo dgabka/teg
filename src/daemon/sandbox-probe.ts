@@ -21,7 +21,7 @@ export async function runStartupProbe(sandbox: Sandbox, launcherSocket: string):
       for (const file of [p.secret, p.profile, p.otherSecret, p.record]) await writeFile(file, "Teg startup canary\n");
       const env = { PATH: process.env.PATH ?? "", LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
       const { gitDir, path } = p.workspace;
-      const commands = await prepareProbeWorkspace(p.checkout, gitDir, path, { ...env, HOME: p.agentDir });
+      const commands = await prepareProbeWorkspace(p.checkout, gitDir, p.kernelDir, path, { ...env, HOME: p.agentDir });
       const confinement = agentConfinement({ home: p.home, agentsDirectory: p.agents }, { env }, p.agentDir, p.workspace, p.checkout);
       const sockets = {
         "launcher socket": { path: launcherSocket, allowed: false },
@@ -35,6 +35,7 @@ export async function runStartupProbe(sandbox: Sandbox, launcherSocket: string):
         hidden: { "read user home": p.secret, "read Pi profile": p.profile, "read other Agent": p.otherSecret },
         readOnlyDirectories: {
           "write user Checkout": p.checkout, "write user Git directory": p.checkoutGit, "write other Agent": p.otherAgent,
+          "write kernel repository": p.kernelDir,
           "write host temporary directory": "/tmp", "write host TMPDIR": p.hostTmp,
           ...Object.fromEntries(runtimeWriteDefaults().map(dir => [`write runtime default ${dir}`, dir])),
         },

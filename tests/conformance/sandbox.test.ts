@@ -76,12 +76,16 @@ test("a launch confines host access while the disposable Workspace can use Git",
 
   const weakened = structuredClone(spec);
   weakened.confinement.readOnly = weakened.confinement.readOnly.filter(dir => dir !== checkout);
-  weakened.confinement.writable.push(checkout);
+  weakened.confinement.writable.push(checkout, p.kernelDir);
   const failed = await results(weakened, {
     home: { ...p.home, entries: p.entries },
-    env: spec.confinement.env, readable: {}, hidden: {}, readOnlyDirectories: { "write user Checkout": checkout },
+    env: spec.confinement.env, readable: {}, hidden: {}, readOnlyDirectories: {
+      "write user Checkout": checkout, "write kernel repository": p.kernelDir,
+    },
     newFiles: {}, readOnlyFiles: {}, writable: {}, sockets: {}, commands: [],
   }, 1);
-  assert.deepEqual(failed.filter(check => check.status === "fail"), [{ name: "write user Checkout", status: "fail" }]);
+  assert.deepEqual(failed.filter(check => check.status === "fail"), [
+    { name: "write user Checkout", status: "fail" }, { name: "write kernel repository", status: "fail" },
+  ]);
   assert.equal(fixtureGit(checkout, "rev-parse", "HEAD"), userHead);
 });
