@@ -26,6 +26,12 @@ export const reportOutcome = Type.Object({
 const sandboxProbeResult = Type.Object({
   runtimeVersion: Type.Union([Type.String(), Type.Null()]), failures: Type.Array(Type.String()),
 }, exact);
+export const modelCombination = Type.Object({
+  provider: Type.Union([Type.Literal("openai-codex"), Type.Literal("github-copilot")]),
+  id: Type.String({ pattern: "^[^\\u0000\\s]+$" }),
+  thinking: Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"),
+    Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")]),
+}, exact);
 export const messages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   statusReply: Type.Object({
@@ -45,6 +51,8 @@ export const messages = {
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
     sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
     agentDir: absolutePath,
+    model: Type.Optional(modelCombination),
+    instructions: Type.Optional(Type.String()),
     extensions: Type.Optional(Type.Array(absolutePath)),
     mcpServers: Type.Optional(Type.Record(Type.String({ pattern: "^[A-Za-z0-9_-]+$" }), Type.Object({
       command: Type.String({ pattern: "^[^\\u0000]+$" }),
@@ -129,27 +137,30 @@ export function encode(message: object): string {
 }
 
 export const maxFrameBytes = 16 * 1024;
+export const maxLaunchFrameBytes = 1024 * 1024;
 
-export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameBytes): AsyncGenerator<string> {
+export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameBytes, firstFrameLimit = limit): AsyncGenerator<string> {
   const utf8 = new TextDecoder("utf-8", { fatal: true });
+  let frameLimit = firstFrameLimit;
   let pending: Buffer[] = [];
   let size = 0;
   for await (const chunk of chunks) {
     let start = 0;
     for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
       const tail = chunk.subarray(start, end);
-      if (size + tail.length > limit) throw new ProtocolError("Message too large");
+      if (size + tail.length > frameLimit) throw new ProtocolError("Message too large");
       let line: string;
       try { line = utf8.decode(size ? Buffer.concat([...pending, tail], size + tail.length) : tail); }
       catch { throw new ProtocolError("Invalid UTF-8"); }
       pending = [];
       size = 0;
+      frameLimit = limit;
       yield line;
       start = end + 1;
     }
     if (start < chunk.length) {
       size += chunk.length - start;
-      if (size > limit) throw new ProtocolError("Message too large");
+      if (size > frameLimit) throw new ProtocolError("Message too large");
       pending.push(chunk.subarray(start));
     }
   }

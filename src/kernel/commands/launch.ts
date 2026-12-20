@@ -8,7 +8,7 @@ import { ok, reject } from "./result.ts";
 import { planWorkspace, requestWorkspace } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
-type Role = Pick<LaunchSpec, "extensions" | "mcpServers"> & {
+type Role = Pick<LaunchSpec, "extensions" | "mcpServers" | "model" | "instructions"> & {
   env: Record<string, string>; kind?: RoleKind; localSockets?: boolean; provider?: string;
 };
 export type KernelOptions = {
@@ -57,7 +57,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     if (!roleName) return reject("invalid-message");
     const role = options.roles.get(roleName);
     if (!role) return reject("invalid-message");
-    const provider = role.provider ?? "openai-codex";
+    const provider = role.model?.provider ?? role.provider ?? "openai-codex";
     if (provider !== "openai-codex" && provider !== "github-copilot") return reject("invalid-message");
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
     const sessionId = options.newId();
@@ -70,6 +70,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     }
     const confinement = agentConfinement(options, role, agentDir, workspaceSpec, task?.checkout?.userCheckout);
     const spec: LaunchSpec = { sessionId, agentDir, confinement,
+      ...(role.model && { model: role.model }),
+      ...(role.instructions !== undefined && { instructions: role.instructions }),
       ...(role.extensions && { extensions: role.extensions }),
       ...(role.mcpServers && { mcpServers: role.mcpServers }),
       ...(workspaceSpec && { workspace: workspaceSpec }),

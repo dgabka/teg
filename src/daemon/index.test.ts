@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { git } from "../adapters/git/index.ts";
@@ -25,6 +26,68 @@ function options(paths: ReturnType<typeof testPaths>) {
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() };
 }
+
+test("startup loads the configured Specialist and Checkout into the launch specification", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  const checkout = join(root, "checkout");
+  await Promise.all([paths.runtime, paths.config, checkout].map(path => mkdir(path, { recursive: true })));
+  const instructions = "# Engineer\nReview before editing.\n";
+  await writeFile(join(paths.config, "engineer.md"), instructions);
+  const model = { provider: "github-copilot", id: "gpt-5.4", thinking: "high" };
+  const extensions = [join(checkout, "extension.ts")];
+  const mcpServers = { tools: { command: "node", args: [join(checkout, "server.ts")] } };
+  await writeFile(join(paths.config, "config.json"), JSON.stringify({ checkouts: [checkout], roles: [
+    { name: "reviewer", kind: "specialist", model, instructions: "engineer.md", extensions, mcpServers, localSockets: true },
+  ] }));
+  const { roles: _roles, ...wiring } = options(paths);
+  const { modelLogin, requests } = fakeModelLogin();
+  const daemon = await startDaemon({ ...wiring, root, modelLogin, host: fakeHost().host });
+  try {
+    const launch = await daemon.launch({ role: "reviewer" });
+    assert.ok(launch.ok);
+    const agent = daemon.agent(launch.value.agentId)!;
+    assert.equal(agent.roleKind, "specialist");
+    assert.equal(requests[0].provider, "github-copilot");
+    assert.deepEqual(agent.spec.model, model);
+    assert.equal(agent.spec.instructions, instructions);
+    assert.deepEqual(agent.spec.extensions, extensions);
+    assert.deepEqual(agent.spec.mcpServers, mcpServers);
+    assert.deepEqual(agent.spec.confinement.readOnly, [checkout]);
+    assert.equal(agent.spec.confinement.localSockets, true);
+  } finally { await daemon.close(); }
+});
+
+test("invalid configuration prevents startup and identifies the field", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
+  await writeFile(join(paths.config, "role.md"), "# Specialist\n");
+  await writeFile(join(paths.config, "oversize.md"), "x".repeat(1024 * 1024));
+  const role = { name: "reviewer", kind: "specialist", instructions: "role.md",
+    model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" } };
+  const { roles: _roles, ...wiring } = options(paths);
+  const startup = { ...wiring, root, host: fakeHost().host };
+  await assert.rejects(startDaemon(startup), /config\.json.*ENOENT/);
+  for (const [json, diagnostic] of [
+    ["{", /Invalid JSON/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, kind: "unknown" }] }), /\/roles\/0\/kind/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, model: undefined }] }), /\/roles\/0\/model/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "missing.md" }] }), /\/roles\/0\/instructions/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "oversize.md" }] }), /\/roles\/0.*Too large/],
+    [JSON.stringify({ checkouts: ["missing-checkout"], roles: [role] }), /\/checkouts\/0/],
+    [JSON.stringify({ checkouts: ["role.md"], roles: [role] }), /\/checkouts\/0/],
+    [JSON.stringify({ checkouts: [], roles: [role, role] }), /\/roles\/1\/name/],
+  ] as const) {
+    await writeFile(paths.configFile, json);
+    await assert.rejects(startDaemon(startup), diagnostic);
+    for (const path of [paths.record, paths.userSocket, paths.launcherSocket]) {
+      await assert.rejects(stat(path), { code: "ENOENT" });
+    }
+  }
+});
 
 test("status shows failing probe checks and requires the kernel", { timeout: 10_000 }, async t => {
   const root = await mkdtemp(testRootPrefix());

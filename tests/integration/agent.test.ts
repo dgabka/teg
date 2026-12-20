@@ -141,6 +141,53 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   } finally { await daemon.close(); }
 });
 
+test("the configured Specialist's Markdown reaches the model as system instructions", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const endpoint = await startScriptedModel(["Ready"]);
+  t.after(() => endpoint.close());
+  const { paths } = rex;
+  const rexSession = await rex.createSession("teg-test");
+  const instructions = "# Specialist instructions\n" + "Review the blue ledger before answering.\n".repeat(420) + "End of instructions.";
+  await mkdir(paths.config, { recursive: true });
+  await writeFile(join(paths.config, "specialist.md"), instructions);
+  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], roles: [{
+    name: "reviewer", kind: "specialist", instructions: "specialist.md",
+    model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" },
+  }] }));
+  const { modelLogin } = fakeModelLogin(async ({ agentDirs: [dir] }) => {
+    const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+    const expires = Date.now() + 3_600_000;
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
+      type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
+    } }), { mode: 0o600 });
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl: endpoint.url } } }));
+    await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
+    return { expires };
+  });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, modelLogin, host: {
+    createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
+      'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),
+  } });
+  try {
+    // Launch from the startup snapshot, not from the source file inside the sandbox.
+    await writeFile(join(paths.config, "specialist.md"), "Changed after startup.");
+    assert.ok((await daemon.createTask({ role: "reviewer", instructions: "Check the ledger." })).ok);
+    const deadline = Date.now() + 8000;
+    while (!endpoint.requests[0]?.body && Date.now() < deadline) await delay(25);
+    assert.ok(endpoint.requests[0]?.body, await readFile(paths.agentLog, "utf8"));
+    const request = JSON.parse(endpoint.requests[0].body);
+    const developerMessages = request.input.filter((item: { role?: string }) => item.role === "developer");
+    const escapedInstructions = JSON.stringify(instructions).slice(1, -1);
+    assert.ok(developerMessages.some((item: unknown) => JSON.stringify(item).includes(escapedInstructions)));
+    assert.equal(request.model, "gpt-6.2-sol");
+    assert.equal(request.reasoning.effort, "high");
+  } finally { await daemon.close(); }
+});
+
 test("a hidden Specialist receives a Task, journals its report and delivers a Workspace commit", {
   timeout: 20_000, skip: linux,
 }, async t => {

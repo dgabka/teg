@@ -9,12 +9,13 @@ import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
-import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths } from "../paths.ts";
+import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, version,
 } from "../protocol/index.ts";
 import type { Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
+import { loadConfiguration } from "./configuration.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
 
 function crash(error: unknown): never {
@@ -161,8 +162,9 @@ function listenForUser(path: string, kernel: Kernel) {
   });
 }
 
-type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "userCheckouts"> &
-  Partial<Pick<KernelOptions, "clock" | "newId">> & {
+type DaemonOptions = Pick<KernelOptions, "rexSession" | "home"> &
+  Partial<Pick<KernelOptions, "clock" | "newId">> &
+  (Pick<KernelOptions, "roles" | "userCheckouts"> | { roles?: never; userCheckouts?: never; root?: string }) & {
   state: string;
   recordPath: string;
   launcherSocket: string;
@@ -174,6 +176,7 @@ type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "user
 };
 
 export async function startDaemon(options: DaemonOptions) {
+  const { roles, userCheckouts } = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile);
   const profile = options.piProfile ?? (options.modelLogin ? undefined : piProfileDirectory(options.home));
   const piProfile = profile ? await realpath(profile).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -183,7 +186,7 @@ export async function startDaemon(options: DaemonOptions) {
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
-    ...options, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
+    ...options, roles, userCheckouts, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
     agentsDirectory: agentsDirectory(options.state),
     agentDirectory: id => agentDirectory(options.state, id),
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),

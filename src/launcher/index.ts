@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
@@ -10,22 +10,35 @@ import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
 import {
   agentCommand, agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
-  lines, messages, receive, sameLaunch, validate, version,
+  lines, maxFrameBytes, maxLaunchFrameBytes, messages, receive, sameLaunch, validate, version,
 } from "../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
 
+async function writeLaunchFile(directory: string, name: string, contents: string) {
+  const path = join(directory, name);
+  const temp = join(directory, `.launch-${randomUUID()}.tmp`);
+  // Replace rather than follow a file left by an earlier launch.
+  await writeFile(temp, contents, { flag: "wx", mode: 0o600 });
+  try { await rename(temp, path); }
+  finally { await rm(temp, { force: true }); }
+  return path;
+}
+
 async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
   await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
-  const argv = ["pi", "--agent-dir", spec.agentDir, "--session-id", spec.sessionId, "-ne", "-e", programs.extension];
+  // Locate the installed Pi without passing the launcher's PATH into confinement.
+  const executable = spec.confinement.env.PATH === undefined
+    ? await realpath(execFileSync("sh", ["-c", "command -v pi"], { encoding: "utf8" }).trimEnd()) : "pi";
+  const argv = [executable, "--agent-dir", spec.agentDir, "--session-id", spec.sessionId, "-ne", "-e", programs.extension];
+  if (spec.model) argv.push("--provider", spec.model.provider, "--model", spec.model.id, "--thinking", spec.model.thinking);
+  if (spec.instructions !== undefined) {
+    argv.push("--append-system-prompt", await writeLaunchFile(spec.agentDir, "role-instructions.md", spec.instructions));
+  }
   for (const extension of spec.extensions ?? []) argv.push("-e", extension);
   const servers = Object.entries(spec.mcpServers ?? {});
   if (servers.length) {
     const mcpServers = Object.fromEntries(servers.map(([name, config]) => [name, { ...config, type: "stdio", exposure: "direct" }]));
-    const temp = join(spec.agentDir, `.mcp-${randomUUID()}.tmp`);
-    // Replace rather than follow a config file left by an earlier launch.
-    await writeFile(temp, JSON.stringify({ mcpServers }), { flag: "wx", mode: 0o600 });
-    try { await rename(temp, join(spec.agentDir, "mcp.json")); }
-    finally { await rm(temp, { force: true }); }
+    await writeLaunchFile(spec.agentDir, "mcp.json", JSON.stringify({ mcpServers }));
     argv.push("-e", "builtin:mcp");
   }
   const sandbox = await buildSandbox(spec, argv, { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
@@ -93,7 +106,7 @@ export async function launch(path: string, identity: LaunchIdentity) {
   socket.setTimeout(10_000, () => socket.destroy(new Error("Kernel handshake timed out")));
   try {
     await once(socket, "connect");
-    const kernel = lines(socket);
+    const kernel = lines(socket, maxFrameBytes, maxLaunchFrameBytes);
     socket.write(encode({ ...identity, kind: "launch-request", version }));
     const response = await receive(launchResponse, kernel);
     if (response.kind === "reject") throw new Error(`Launch rejected: ${response.reason}`);

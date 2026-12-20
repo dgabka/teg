@@ -10,6 +10,7 @@ import { checkoutFetched, createTask, requestWorkspace, workspaceCreated } from 
 import type { CreateTask } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
 
+export { parseConfiguration } from "./configuration.ts";
 export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";

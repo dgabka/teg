@@ -38,6 +38,14 @@ test("large frames need an explicit limit override", async () => {
   assert.equal((await lines(chunks(), Infinity).next()).value, data);
 });
 
+test("a larger launch frame does not raise the limit for following messages", async () => {
+  const data = "x".repeat(maxFrameBytes + 1);
+  async function* chunks() { yield Buffer.from(`${data}\n${data}\n`); }
+  const reader = lines(chunks(), maxFrameBytes, maxFrameBytes + 1);
+  assert.equal((await reader.next()).value, data);
+  await assert.rejects(reader.next(), /Message too large/);
+});
+
 test("an incomplete final frame is rejected", async () => {
   async function* chunks() { yield Buffer.from("{}"); }
   await assert.rejects(lines(chunks()).next(), ProtocolError);

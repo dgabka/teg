@@ -8,9 +8,10 @@ export function tegPaths(root?: string) {
   const runtime = root ? join(root, "run") : process.env.XDG_RUNTIME_DIR;
   if (!runtime || !isAbsolute(runtime)) throw new Error("An absolute runtime directory is required");
   const state = join(home, ".local", "state", "teg");
+  const config = join(home, ".config", "teg");
   return {
     home,
-    config: join(home, ".config", "teg"),
+    config, configFile: join(config, "config.json"),
     state, record: join(state, "record.sqlite"),
     memory: join(home, ".local", "share", "teg"),
     launcherSocket: join(runtime, "teg.sock"),
