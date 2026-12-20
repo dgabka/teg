@@ -3,7 +3,7 @@ import type { CopyCommitResult, ModelProvider, ModelTokenResult } from "../recor
 
 export interface Sandbox {
   runtimeVersion(): string | null;
-  probe(spec: LaunchSpec, argv: string[], expectedChecks: string[]): Promise<string[]>;
+  probe(spec: LaunchSpec, argv: string[], expectedChecks: readonly string[]): Promise<string[]>;
 }
 
 export interface Host {

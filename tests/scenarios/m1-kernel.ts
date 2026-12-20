@@ -22,7 +22,7 @@ const { modelLogin } = fakeModelLogin(async ({ agentDirs }) => {
   }
   return { expires };
 });
-const daemon = await startDaemon({ ...paths, recordPath: paths.record,
+const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSocket: socket,
   host: rexHost({ socket, env: process.env }, paths.home), modelLogin,
 });
 process.once("SIGTERM", () => { void daemon.close(); });

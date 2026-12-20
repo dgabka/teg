@@ -111,6 +111,14 @@ export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];
 export type SandboxProbeResult = Static<typeof sandboxProbeResult>;
 export type Status = Omit<Static<typeof messages.statusReply>, "kind" | "version">;
+export const requiredSandboxProbeChecks = [
+  "environment", "list user home", "write user home", "read user Checkout", "read Git config", "read user home",
+  "read Pi profile", "read other Agent", "write user Checkout", "write user Git directory", "write other Agent",
+  "write kernel repository", "write host temporary directory", "write host TMPDIR", "write runtime temporary directory",
+  "write alternate runtime temporary directory", "write npm logs", "write Claude debug logs", "add hook", "write Record",
+  "write Git config", "write Workspace", "write private directory", "Rex socket", "launcher socket", "user socket", "canary socket",
+  "git config denied", "git commit", "git rebase conflicts", "git rebase abort", "git stash", "git gc", "git fetch",
+] as const;
 export const sandboxProbeCheck = Type.Object({
   name: Type.String({ minLength: 1 }),
   status: Type.Union([Type.Literal("pass"), Type.Literal("fail"), Type.Literal("masked")]),

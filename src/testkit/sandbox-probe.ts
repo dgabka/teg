@@ -5,20 +5,14 @@ import { join } from "node:path";
 import { disposableWorkspaceProbeCommands } from "../adapters/git/index.ts";
 import { repositoryPaths } from "../paths.ts";
 import type { runProbe } from "../probe/index.ts";
+import { requiredSandboxProbeChecks } from "../protocol/index.ts";
 import type { LaunchSpec } from "../protocol/index.ts";
 import type { startPrivateRex } from "./index.ts";
 import { bareRepository, fixtureGit } from "./repositories.ts";
 
 type Input = Parameters<typeof runProbe>[0];
 
-export const expectedProbeChecks = [
-  ["environment", "pass"], ["list user home", "pass"], ["write user home", "masked"],
-  ...["read user Checkout", "read Git config", "read user home", "read Pi profile", "read other Agent", "write user Checkout",
-    "write user Git directory", "write other Agent", "write kernel repository", "write host temporary directory", "write host TMPDIR", "write runtime temporary directory",
-    "write alternate runtime temporary directory", "write npm logs", "write Claude debug logs", "add hook", "write Record",
-    "write Git config", "write Workspace", "write private directory", "Rex socket", "launcher socket", "user socket", "canary socket",
-    "git config denied", "git commit", "git rebase conflicts", "git rebase abort", "git stash", "git gc", "git fetch"].map(name => [name, "pass"]),
-];
+export const expectedProbeChecks = requiredSandboxProbeChecks.map(name => [name, name === "write user home" ? "masked" : "pass"]);
 
 export async function sandboxProbeFixture(t: { after: (close: () => Promise<void>) => void },
   rex: Awaited<ReturnType<typeof startPrivateRex>>) {

@@ -17,7 +17,12 @@ function runtimeVersion(): string | null {
 }
 
 export function runtimeWriteDefaults() {
-  return ["/tmp/claude", "/private/tmp/claude", join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")];
+  return {
+    "write runtime temporary directory": "/tmp/claude",
+    "write alternate runtime temporary directory": "/private/tmp/claude",
+    "write npm logs": join(homedir(), ".npm/_logs"),
+    "write Claude debug logs": join(homedir(), ".claude/debug"),
+  };
 }
 
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -59,7 +64,7 @@ export async function buildSandbox(spec: LaunchSpec, argv: string[], channelEnv:
   try {
     SandboxManager.updateConfig({ network, seccomp: { applyPath }, filesystem: {
       allowRead: allowedReads.map(literal), denyRead: hidden.map(literal), allowWrite: writable.map(literal),
-      denyWrite: [...allowedReads, ...writeProtected, ...runtimeWriteDefaults()].map(literal),
+      denyWrite: [...allowedReads, ...writeProtected, ...Object.values(runtimeWriteDefaults())].map(literal),
     } });
     const command = await SandboxManager.wrapWithSandbox(
       ["exec env -i --", ...assignments, ...argv.map(quote)].join(" "), "sh", undefined, signal,
@@ -101,7 +106,8 @@ export const sandbox: Sandbox = {
               }
             }
           } catch { failures.push("invalid probe report"); }
-          if (missing.size || Boolean(error) !== (failures.length > 0)) failures.push("incomplete probe report");
+          if (Boolean(error) !== (failures.length > 0)) failures.push("incomplete probe report");
+          for (const name of missing) failures.push(`missing probe check: ${name}`);
           resolve(failures);
         });
       });

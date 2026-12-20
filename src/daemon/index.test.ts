@@ -22,7 +22,7 @@ const status = (paths: ReturnType<typeof testPaths>) => exec(process.execPath, [
 });
 
 function options(paths: ReturnType<typeof testPaths>) {
-  return { roles, launcherSocket: paths.launcherSocket, userSocket: paths.userSocket,
+  return { roles, launcherSocket: paths.launcherSocket, userSocket: paths.userSocket, rexSocket: paths.rexSocket,
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() };
 }

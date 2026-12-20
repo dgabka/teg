@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
+import { sandbox } from "../../src/adapters/sandbox/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import type { runProbe } from "../../src/probe/index.ts";
 import type { LaunchSpec } from "../../src/protocol/index.ts";
@@ -16,6 +17,32 @@ const exec = promisify(execFile);
 const runner = fileURLToPath(new URL("./sandbox-runner.ts", import.meta.url));
 type Input = Parameters<typeof runProbe>[0];
 type Result = Awaited<ReturnType<typeof runProbe>>[number];
+
+for (const missing of [true, false]) {
+  test(`startup refuses launch when the Rex socket check is ${missing ? "omitted" : "failed"}`, {
+    skip: process.platform !== "linux", timeout: 20_000,
+  }, async t => {
+    const rex = await startPrivateRex();
+    t.after(() => rex.close());
+    const { paths } = rex;
+    const { host, blocks } = fakeHost();
+    const daemon = await startDaemon({ ...paths, recordPath: paths.record, host,
+      roles: new Map([["engineer", { env: {} }]]), modelLogin: fakeModelLogin().modelLogin,
+      sandbox: { ...sandbox, probe(spec, argv, expected) {
+        const input: Input = JSON.parse(argv[2]);
+        assert.deepEqual(input.sockets["Rex socket"], { path: paths.rexSocket, allowed: false });
+        if (missing) delete input.sockets["Rex socket"];
+        else input.sockets["Rex socket"].allowed = true;
+        return sandbox.probe(spec, [argv[0], argv[1], JSON.stringify(input)], expected);
+      } },
+    });
+    try {
+      assert.deepEqual(daemon.sandboxProbe()?.result?.failures, [missing ? "missing probe check: Rex socket" : "Rex socket"]);
+      assert.deepEqual(await daemon.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+      assert.equal(blocks.size, 0);
+    } finally { await daemon.close(); }
+  });
+}
 
 test("a launch confines host access while the disposable Workspace can use Git", {
   skip: process.platform !== "linux", timeout: 30_000,

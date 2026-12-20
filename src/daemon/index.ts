@@ -182,6 +182,7 @@ type DaemonOptions = Pick<KernelOptions, "home"> &
   recordPath: string;
   launcherSocket: string;
   userSocket: string;
+  rexSocket: string;
   host: Host;
   sandbox?: Sandbox;
   modelLogin?: ModelLogin;
@@ -364,7 +365,7 @@ if (import.meta.main) {
     process.umask(0o077);
     const paths = tegPaths();
     const { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } = process.env;
-    const daemon = await startDaemon({ ...paths, recordPath: paths.record,
+    const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSocket: socket,
       host: rexHost({ socket, env: { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } }, paths.home),
     });
     console.log(`Teg kernel listening on ${paths.userSocket}`);

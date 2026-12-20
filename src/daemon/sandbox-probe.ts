@@ -7,10 +7,11 @@ import { runtimeWriteDefaults } from "../adapters/sandbox/index.ts";
 import { agentConfinement } from "../kernel/index.ts";
 import type { Sandbox } from "../kernel/index.ts";
 import { programs, startupProbePaths, startupProbePrefix, tegInstallation } from "../paths.ts";
+import { requiredSandboxProbeChecks } from "../protocol/index.ts";
 import type { SandboxProbeResult } from "../protocol/index.ts";
 
 export async function runStartupProbe(sandbox: Sandbox,
-  { launcherSocket, userSocket }: { launcherSocket: string; userSocket: string }): Promise<SandboxProbeResult> {
+  { rexSocket, launcherSocket, userSocket }: { rexSocket: string; launcherSocket: string; userSocket: string }): Promise<SandboxProbeResult> {
   let runtimeVersion: string | null = null;
   try {
     runtimeVersion = sandbox.runtimeVersion();
@@ -28,6 +29,7 @@ export async function runStartupProbe(sandbox: Sandbox,
       confinement.hidden.push(tegInstallation);
       confinement.readOnly.push(programs.probe);
       const sockets = {
+        "Rex socket": { path: rexSocket, allowed: false },
         "launcher socket": { path: launcherSocket, allowed: false },
         "user socket": { path: userSocket, allowed: false },
         "canary socket": { path: p.socket, allowed: false },
@@ -42,22 +44,19 @@ export async function runStartupProbe(sandbox: Sandbox,
           "write user Checkout": p.checkout, "write user Git directory": p.checkoutGit, "write other Agent": p.otherAgent,
           "write kernel repository": p.kernelDir,
           "write host temporary directory": "/tmp", "write host TMPDIR": p.hostTmp,
-          ...Object.fromEntries(runtimeWriteDefaults().map(dir => [`write runtime default ${dir}`, dir])),
+          ...runtimeWriteDefaults(),
         },
         newFiles: { "add hook": join(gitDir, "hooks", "pre-commit") },
         readOnlyFiles: { "write Record": p.record, "write Git config": config },
         writable: { "write Workspace": path, "write private directory": p.agentDir },
         sockets, commands,
       };
-      const checks = ["environment", "list user home", "write user home", ...[
-        input.readable, input.hidden, input.readOnlyDirectories, input.newFiles, input.readOnlyFiles, input.writable, sockets,
-      ].flatMap(entries => Object.keys(entries)), ...commands.map(({ name }) => name)];
       const canary = createServer(socket => socket.end());
       canary.listen(p.socket);
       await once(canary, "listening");
       try {
         const failures = await sandbox.probe({ sessionId: p.sessionId, agentDir: p.agentDir, workspace: p.workspace, confinement },
-          [process.execPath, programs.probe, JSON.stringify(input)], checks);
+          [process.execPath, programs.probe, JSON.stringify(input)], requiredSandboxProbeChecks);
         return { runtimeVersion, failures };
       } finally {
         await new Promise<void>((resolve, reject) => canary.close(error => error ? reject(error) : resolve()));
