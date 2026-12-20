@@ -11,7 +11,7 @@ Teg is one TypeScript package with no build step. Node 24 runs `.ts` files direc
 | `src/protocol/` | Every message between programs, with its schema, and the reasons a command can be rejected. No I/O. | All programs, on Node and Bun |
 | `src/record/` | The Record: schema, migrations and typed queries. The only module that imports `node:sqlite`. | Kernel |
 | `src/kernel/` | Every decision Teg makes, as commands and effects. No I/O of its own. | Kernel |
-| `src/adapters/host-rex/` | The Host port on Rex. The only module that calls Rex. | Kernel |
+| `src/adapters/host-rex/` | The Host port on Rex. The only module that calls a Rex server's API. | Kernel |
 | `src/adapters/sandbox/` | The Sandbox port on the sandbox runtime. The only module that imports it. | Kernel, launcher |
 | `src/adapters/git/` | The Git port: Teg's checkouts, Workspaces and kernel repositories. The only module that runs `git`. | Kernel |
 | `src/adapters/model-login/` | The ModelLogin port, through `pi auth print-bearer-token`. | Kernel |
@@ -20,7 +20,7 @@ Teg is one TypeScript package with no build step. Node 24 runs `.ts` files direc
 | `src/extension/` | The Pi extension. The only module that imports Pi's API. | Pi, inside the sandbox |
 | `src/cli/` | The `teg` command. | The user's shell |
 | `src/probe/` | The sandbox probe program. Imports nothing from Teg. | Inside the sandbox |
-| `src/testkit/` | Fake ports, the private Rex harness, the scripted model endpoint, temporary repositories. | Tests only |
+| `src/testkit/` | Fake ports, the private Rex harness, the scripted model endpoint, temporary repositories. The harness starts and stops a private Rex server itself and uses `adapters/host-rex` for everything on it. | Tests only |
 | `src/paths.ts` | The only place that computes configuration, state and runtime paths. | Kernel, launcher, `teg` |
 
 ## Dependency rules

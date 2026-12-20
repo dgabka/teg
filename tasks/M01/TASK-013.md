@@ -1,4 +1,4 @@
-# TASK-013: The kernel loads repositories and Roles from configuration
+# TASK-013: The kernel loads the user's checkouts and Roles from configuration
 
 Status: ready
 Dependencies: TASK-004, TASK-006, TASK-009
@@ -17,7 +17,6 @@ ARCHITECTURE "Configuration and Memory": one JSON file in `~/.config/teg/`; each
 
 The fields M1 uses:
 
-- each repository's identity and source;
 - the user's checkouts, as a list of directories;
 - the Specialist Role: name, kind, one model combination, its instructions file, extensions, MCP servers and the local-socket grant.
 
@@ -28,7 +27,7 @@ Excluded: Operation definitions, Standing policies, Limits, forge and delivery s
 ## Acceptance criteria
 
 - A valid file gives the kernel the same inputs the earlier tests built in process.
-- Invalid JSON, an unknown Role kind, a Role without a model combination, a missing instructions file, a repository without a source, or a checkout directory that does not exist stops the kernel at start, naming the field or position.
+- Invalid JSON, an unknown Role kind, a Role without a model combination, a missing instructions file, or a checkout directory that does not exist stops the kernel at start, naming the field or position.
 - Agent integration: the Role's instructions reach the scripted endpoint in the Agent's system prompt.
 
 ## Validation

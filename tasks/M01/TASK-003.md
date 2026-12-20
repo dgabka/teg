@@ -13,7 +13,7 @@ Implements: EXE-5; the contract that the kernel records intent before it creates
 
 Modules: `protocol`, `record`, `kernel`, `adapters/git`, `daemon`, `testkit`.
 
-ARCHITECTURE "Repositories" and "Record"; RESEARCH "Workspace ownership and delivery". Workspace branches are `teg/<operation>/<agent>`. A Task outside an Operation is recorded as an Operation is, so its ID takes the Operation's place. Configuration files arrive in TASK-013; here repositories are kernel inputs.
+ARCHITECTURE "Repositories" and "Record"; RESEARCH "Workspace ownership and delivery". Workspace branches are `teg/<operation>/<agent>`. A Task outside an Operation is recorded as an Operation is, so its ID takes the Operation's place. No repository is configured (PLAT-7): a Task names its repository by the address of its remote or by a path. Configuration files arrive in TASK-013; here repositories are kernel inputs.
 
 ## Scope
 

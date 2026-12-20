@@ -117,6 +117,70 @@ The sandbox runtime expresses the same protections with one exception. Its deny 
 
 GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_requests/#list-merge-request-pipelines) but omits `head_pipeline` without pipeline visibility. [Merged results pipelines](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/) test a synthetic commit, so comparing pipeline SHA to source SHA alone can reject valid evidence. Missing evidence cannot establish green CI.
 
+### GitHub check results
+
+**The SHA that owns a check is not necessarily the SHA the job tested.** In a private GitHub Free repository, both `push` and `pull_request` (`opened`, then `synchronize`) ran while the PR was a draft. Both workflows' run records and check runs reported the PR head as `head_sha`. The jobs read the test file at `$GITHUB_SHA` and logged that SHA and `$GITHUB_REF`: `push` tested the head at `refs/heads/probe`, and `pull_request` tested GitHub's synthetic commit at `refs/pull/<number>/merge`. GitHub returned no check or workflow runs indexed under the synthetic SHA. The synthetic commit's second parent was the delivered head.
+
+In these calls, `$R` is `OWNER/REPO`, `$N` is the PR number, `$B` is its base branch, `$SHA` is an exact head or synthetic SHA, and `$ID` is a check-run ID (also the Actions job ID in this probe). REST calls used `X-GitHub-Api-Version: 2022-11-28`.
+
+| Call | Evidence |
+| --- | --- |
+| `gh api "repos/$R/pulls/$N"` | `draft`, `head.sha`, `base.sha`, `merge_commit_sha`, `mergeable`, `node_id`. `merge_commit_sha` was initially null and briefly retained the previous synthetic SHA after the head moved, while `mergeable` was null. |
+| `gh api "repos/$R/git/commits/$SHA"` | `sha` and `parents[].sha` identify a synthetic commit and the base and head that went into it. |
+| `gh api "repos/$R/commits/$SHA/check-runs?filter=latest&per_page=100"` | `check_runs[]`: `id`, `name`, `app.id`, `head_sha`, `status`, `conclusion`, `check_suite.id`. The jobs that ran and passed reported `completed` and `success`. |
+| `gh api "repos/$R/actions/runs?head_sha=$SHA&per_page=100"` | `workflow_runs[]`: `id`, `event`, `head_sha`, `status`, `conclusion`, `check_suite_id`. The suite ID matched `check_suite.id` on the jobs. |
+| `gh api --allow-escape-sequences "repos/$R/actions/jobs/$ID/logs"` | The probe's log tied the job to the revision it actually tested. Neither run's `head_sha` distinguished what the two jobs tested. |
+| `gh api "repos/$R/commits/$SHA/status?per_page=100"` | `sha`, `state`, `total_count`, `statuses[]`. This is the legacy commit-status API, separate from Checks. It returned `pending` with `total_count: 0` and `statuses: []` even when both Actions jobs passed. |
+
+Immediately after a push, the PR read could still show the previous head. Its old results stayed `completed/success` on the old `head_sha` even after their nested `pull_requests[].head.sha` began showing the **new** head. The jobs on the second head reported `in_progress` with `conclusion: null`, then `completed/failure`. The fix had no check records at first, then `queued` and `in_progress` with a null conclusion, then `completed/success` on the fixed SHA. The head's GraphQL `statusCheckRollup.state` moved from `PENDING` to `FAILURE` for the failing head and from `PENDING` to `SUCCESS` for the fix.
+
+Before either workflow existed, `gh api "repos/$R/actions/workflows"` returned `total_count: 0, workflows: []`. The head and synthetic commit each had `total_count: 0` with empty `check_runs` and `workflow_runs`; legacy status was `pending` with no entries, and the head's `statusCheckRollup` was null. A lack of results also occurred just after a push with CI, so the empty result by itself did not distinguish those cases.
+
+### GitHub required checks
+
+Requiredness is separate from results. GitHub documents two sources for the base branch:
+
+| Call | Required-check fields |
+| --- | --- |
+| `gh api "repos/$R/branches/$B/protection"` or `gh api "repos/$R/branches/$B/protection/required_status_checks"` | [Classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-status-checks-protection): `required_status_checks.checks[]` (or `checks[]` in the dedicated response), with `context` and `app_id`; `contexts[]` lists the names. The dedicated endpoint documents `404`, not an empty success response, when the resource is not found. |
+| `gh api "repos/$R/rules/branches/$B"` | [Active ruleset rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch), including inherited rules, as an array. A `type: required_status_checks` rule lists `parameters.required_status_checks[]` with `context` and `integration_id`. No such rule in a successful response means no active ruleset requires a status check; it says nothing about classic branch protection. |
+
+The unprotected scratch branch returned `protected: false` and empty `protection.required_status_checks.contexts` and `checks` from `gh api "repos/$R/branches/$B"`. The owner got `403` with “Upgrade to GitHub Pro or make this repository public to enable this feature” on all three policy reads, on `PUT /repos/$R/branches/$B/protection` and on `POST /repos/$R/rulesets`. The workflow's `contents: read` token got `403` with “Resource not accessible by integration” on both classic protection reads and the same plan error on the rules read. Neither denial returned a list of required checks.
+
+The GraphQL rollup only returned contexts that already had results. `CheckRun.isRequired(pullRequestNumber:)` was `false` for both jobs; this did not enumerate any checks that had not reported. The query also exposes the synthetic commit with its parents:
+
+```sh
+gh api graphql -f owner="${R%%/*}" -f repo="${R#*/}" -F n="$N" -f sha="$SHA" -f query='
+query($owner:String!,$repo:String!,$n:Int!,$sha:GitObjectID!) {
+  repository(owner:$owner,name:$repo) {
+    pullRequest(number:$n) {
+      isDraft headRefOid potentialMergeCommit { oid parents(first:2) { nodes { oid } } }
+    }
+    object(oid:$sha) {
+      ... on Commit {
+        oid statusCheckRollup {
+          state contexts(first:100) {
+            nodes {
+              __typename
+              ... on CheckRun {
+                name status conclusion isRequired(pullRequestNumber:$n)
+                checkSuite { app { databaseId slug } }
+              }
+              ... on StatusContext { context state isRequired(pullRequestNumber:$n) }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    }
+  }
+}'
+```
+
+[GitHub's merge requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) also accept `skipped` and `neutral` and require both a check run and a legacy commit status to pass if they share a required name. Merge eligibility alone is not evidence that a job ran and succeeded.
+
+GitHub exposes `markPullRequestReadyForReview` with the PR's `node_id`; the CLI equivalent is `gh pr ready -R "$R" "$N"`. The [documented defaults](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) for `pull_request` are `opened`, `synchronize` and `reopened`. `ready_for_review` is a separate, opt-in activity type.
+
 ## Relevant precedents
 
 [Firstmate](https://github.com/august-agent/firstmate/blob/f13d61b059eea8209691e00f9dde8bbb50fcd5ae/bin/fm-branch-report.sh#L120-L153) records an outcome before notifying its supervisor. [Subagentura](https://github.com/lmn451/pi-subagentura/blob/db2b6bfe762af29bf313f34bcf6cac83aa8f5e1c/src/artifact-poller.ts#L1099-L1106) persists pending deliveries with the event cursor before dispatch. [Interactive Subagents](https://github.com/HazAT/pi-interactive-subagents/blob/ab70bc892e73a4cd4e120ab2baf8495c415a94ac/pi-extension/subagents/status.ts#L278-L329) distinguishes missing activity evidence from waiting. [pi-rex](https://github.com/mavam/pi-rex/blob/d2ff9032f8a6377029e96d0150b6ae3bdf012f87/bin/rex-resume.lua#L140-L152) reopens conversations by session ID. None of these mechanisms alone guarantees exactly-once delivery.
@@ -127,6 +191,7 @@ GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_reque
 
 - Test abrupt host loss separately from orderly restart. Can recovery verify the same restrictions on each supported platform?
 - Does a remote MCP server work inside the sandbox without exposing unrelated credentials?
-- For each forge, which API results prove that the required checks ran on the delivered commit? Replay stale, downstream and merged-results pipeline records.
+- On GitHub, verify whether marking a draft ready starts new runs with default workflow triggers.
+- On Gitea and GitLab, which API results prove that the required checks ran on the delivered commit? Replay stale, downstream and merged-results pipeline records.
 - On macOS, which sandbox permissions does Chrome need to start, and can they be granted to one Role without opening the checkouts to writes?
 - On macOS, do Pi's model requests and Node-based tools work through the sandbox runtime's proxy, for example with `NODE_USE_ENV_PROXY`?

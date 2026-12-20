@@ -9,9 +9,10 @@ Testable requirements for the behaviour described in [VISION.md](VISION.md). Ter
 | PLAT-1 | Each machine runs its own Teg installation. Installations share no state. |
 | PLAT-2 | Teg runs on Linux and macOS. Linux is delivered first. |
 | PLAT-3 | Teg delivers through GitHub, Gitea and GitLab, in that order of delivery. |
-| PLAT-4 | A repository configured as a mirror receives no merge requests from Teg. |
+| PLAT-4 | A repository on a host configured as mirror-only receives no merge requests from Teg. |
 | PLAT-5 | Rex is the only interface. Every interaction works from any Rex client, including a phone. |
 | PLAT-6 | A Role that needs a capability the host has not proven, such as a browser, is unavailable there. The kernel refuses an Operation that needs it. |
+| PLAT-7 | Teg works on a repository the user points it at without any configuration for that repository. Only forge hosts are configured. |
 
 ## Agent hosting
 
@@ -91,7 +92,8 @@ Rationale: [ADR 0013](adr/0013-gates-run-at-milestones.md), [ADR 0014](adr/0014-
 | GATE-4 | A Gate passes only on evidence the kernel recorded against an exact commit. |
 | GATE-5 | A verdict covers the range from the Milestone's base to its head, and counts only from an Agent that wrote no commit in that range. |
 | GATE-6 | The kernel runs command Gates itself, on a clean copy of the commit, in a sandbox without credentials. |
-| GATE-7 | A forge Gate passes only on checks that ran on the delivered commit or on a merge result built from it. Missing, pending and older results do not pass. |
+| GATE-7 | A forge Gate passes only when every CI result attached to the merge request for the delivered commit, or for a merge result built from it, is a success. Pending, skipped and older results do not pass, and no check names are configured. |
+| GATE-11 | A repository whose delivered commit contains no CI definition has no forge Gate. When a CI definition exists and nothing reports within a time limit, the Gate fails and the user is told. |
 | GATE-8 | After any new commit, every Gate of the Milestone must pass again at the new head. |
 | GATE-9 | The review-cycle Limit counts per Milestone and is not reset by amending the Plan. |
 | GATE-10 | The kernel verifies and delivers exact commits from a repository that no Agent can write. |
@@ -107,8 +109,8 @@ Rationale: [ADR 0015](adr/0015-kernel-delivers.md), [ADR 0023](adr/0023-draft-un
 | DLV-3 | Repeating delivery, for example after a restart, creates no second merge request. |
 | DLV-4 | The kernel reads CI for the delivered commit. On failure it reports to the Director. On success it marks the merge request ready. |
 | DLV-5 | Agents read issues, review comments and CI logs through the kernel. |
-| DLV-6 | Every merge request waits for CI, including one from a Task that Chief manages itself. |
-| DLV-7 | Where configuration allows local delivery, the result stays as a branch in Teg's checkout and no merge request is opened. |
+| DLV-6 | Every merge request for a repository with a CI definition waits for CI, including one from a Task that Chief manages itself. |
+| DLV-7 | For a repository on a mirror-only or unknown host, and for work the user asked to keep local, the result stays as a branch in Teg's checkout and no merge request is opened. |
 | DLV-8 | If the remote branch holds a commit the kernel did not push, delivery stops and the user is told. |
 | DLV-9 | A Goal is ready only when all its work is ready, and returns to open when work is added. |
 

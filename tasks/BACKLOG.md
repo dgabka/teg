@@ -41,7 +41,7 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 | [TASK-010](M01/TASK-010.md) | The kernel accepts a Task's commit into the kernel repository | ready | TASK-003 | | |
 | [TASK-011](M01/TASK-011.md) | The Agent reports its outcome over the channel | ready | TASK-007, TASK-010 | | |
 | [TASK-012](M01/TASK-012.md) | `teg status` shows Tasks, Agents and accepted commits | ready | TASK-005, TASK-010 | | |
-| [TASK-013](M01/TASK-013.md) | The kernel loads repositories and Roles from configuration | ready | TASK-004, TASK-006, TASK-009 | | |
+| [TASK-013](M01/TASK-013.md) | The kernel loads the user's checkouts and Roles from configuration | ready | TASK-004, TASK-006, TASK-009 | | |
 | [TASK-014](M01/TASK-014.md) | Give the kernel a Task and run M1 end to end | ready | TASK-005, TASK-008, TASK-011, TASK-012, TASK-013 | | |
 
 ## Coverage

@@ -124,7 +124,7 @@ Pausing, cancelling or reassigning a Task takes effect only once its Agent has s
 
 ## Repositories
 
-Teg's configuration lists each repository with its forge, whether it is a mirror, and how it may be delivered: as a merge request or as a local branch. A mirror never receives a merge request.
+Teg works on any repository the user points it at, by one of their checkouts or by its address. No repository is configured. The kernel identifies a repository by the address of its remote and takes the forge from that address's host. Configuration lists forge hosts with their kind, and can mark a host as mirror-only. A repository on a known forge host is delivered as a merge request where the Standing policies allow it. A repository on a mirror-only or unknown host is delivered as a local branch and never receives a merge request.
 
 For each repository Teg keeps two things:
 
@@ -147,7 +147,7 @@ A Milestone has a base, the result commit when its segment began, and a head, th
 | --- | --- |
 | Command | The kernel exports the head from the kernel repository into an empty directory and runs the command there in a sandbox with no credentials. Exit code 0 passes. |
 | Verdict | An Agent examines the range from base to head. It must have written no commit in that range. After a fix the same Agent can be resumed, and its new verdict covers the whole range. |
-| Forge | After delivery, the forge adapter reports each required check with the commit it ran on. A check counts only if it ran on the delivered commit or on a merge result built from it. Missing, pending or older results do not pass. |
+| Forge | Applies only when the delivered commit contains a CI definition. After the draft merge request is open, the forge adapter reports the CI results attached to it. A result counts only if it belongs to the delivered commit or to a merge result built from it, and every such result must be a success. No check names are configured. If nothing reports within a time limit, the Gate fails and the user is told. |
 
 Every Gate must hold at the same head. A waiver from the user is the only alternative.
 
@@ -185,6 +185,6 @@ The kernel is replaced only by `teg upgrade`. The kernel supports the extension 
 
 ## Configuration and Memory
 
-Roles, Operation definitions, Standing policies and repositories are declared in one JSON file in Teg's configuration directory, `~/.config/teg/`. Each Role's instructions are a Markdown file that the JSON names. The user's checkouts are given as a list of directories. The kernel validates the configuration when it loads it and refuses to start on an invalid file.
+Roles, Operation definitions, Standing policies and forge hosts are declared in one JSON file in Teg's configuration directory, `~/.config/teg/`. Each Role's instructions are a Markdown file that the JSON names. The user's checkouts are given as a list of directories. The kernel validates the configuration when it loads it and refuses to start on an invalid file.
 
 Memory is a folder of Markdown files outside every sandbox. Chief writes and searches it through the kernel, which reads the files afresh for every search and leaves out suppressed ones. Archived Conversations sit outside every sandbox as well, and a timer in the Record deletes each one when its retention period ends.

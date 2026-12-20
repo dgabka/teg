@@ -12,5 +12,7 @@ CI runs only once a branch is published, and some CI starts only when a merge re
 ## Consequences
 
 - Forge Gates apply only after the final Milestone.
-- Every merge request waits for CI, including one from a Task that Chief manages itself.
+- Every merge request for a repository with a CI definition waits for CI, including one from a Task that Chief manages itself. Without a CI definition it is marked ready at once.
+- CI that runs only for merge requests is covered, because the draft exists before Teg reads CI.
+- CI that is skipped for the branch, waits on a manual job or never reports ends with the user, who can waive the Gate or write a Standing policy.
 - A draft is visible on the forge before the Goal is ready.

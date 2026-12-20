@@ -25,7 +25,7 @@ Dispositions for the findings in [design-review.md](design-review.md). All 35 ar
 | DR-19 | A Role names the capabilities it needs and is unavailable where they are unproven. | PLAT-6 |
 | DR-20 | Forge checks count only for the delivered commit or a merge result built from it. | GATE-7 |
 | DR-21 | A merge request is identified by its branch name. A push states the expected remote commit. | ADR 0015, DLV-3, DLV-8 |
-| DR-22 | Configuration names mirrors and the delivery each repository allows. | PLAT-4, DLV-7 |
+| DR-22 | Configuration names forge hosts and marks mirror-only ones. No repository is configured. | PLAT-4, PLAT-7, DLV-7 |
 | DR-23 | The kernel sums reported usage. Each Task's token cap is enforced inside its Agent. | LIM-4 |
 | DR-24 | No Conversation is compacted. An Agent near its limit hands its Task over. | EXE-3, ADR 0009 |
 | DR-25 | Provider, model and effort are checked before every request, and the combination in use is stored. | MOD-1, MOD-3, ADR 0019 |

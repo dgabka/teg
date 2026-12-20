@@ -12,7 +12,7 @@ A launcher in a hidden block of a private Rex server fetches its launch specific
 
 Implements: the kernel–extension channel of ARCHITECTURE "Identity", which ISO-9 relies on, and the versioned protocol of ADR 0001. ADRs 0002, 0008, 0021.
 
-Modules: creates every module in CODEBASE "Programs and modules"; implements `protocol`, `paths`, `daemon`, `launcher`, `extension` and `testkit`.
+Modules: creates every module in CODEBASE "Programs and modules"; implements `protocol`, `paths`, `daemon`, `launcher`, `extension`, `testkit` and the Rex calls in `adapters/host-rex` that the harness needs.
 
 Tested facts:
 
@@ -31,7 +31,8 @@ No code exists.
 - `daemon`: a launcher socket that accepts a launcher stating an Agent ID and launch number, returns a given launch specification, and talks to the extension through the launcher's relay.
 - `launcher`: starts Pi with a private `--agent-dir`, `--session-id` and only the Teg extension, hands it one inherited descriptor and relays it.
 - `extension`: sends a hello with protocol version, Agent ID and launch number, and receives the reply.
-- `testkit`: the private Rex harness, a temporary home and Pi profile.
+- `adapters/host-rex`: the calls this ticket needs on a given Rex server, creating a session and a hidden block, as plain functions. The Host port and its fake arrive in TASK-002.
+- `testkit`: the private Rex harness, a temporary home and Pi profile. The harness starts and stops the private Rex server itself and uses `adapters/host-rex` for sessions and blocks.
 
 Excluded: the sandbox (TASK-015), the Record and launching from the kernel (TASK-002), reconnecting after a kernel restart (M6).
 
