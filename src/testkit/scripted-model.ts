@@ -4,7 +4,8 @@ import type { IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { zstdDecompressSync } from "node:zlib";
 
-type Reply = string | { tool: string; args: Record<string, unknown> };
+type Reply = string | { text: string; inputTokens: number } | { error: "context_length_exceeded" }
+  | { tool: string; args: Record<string, unknown> };
 
 export async function startScriptedModel(replies: readonly Reply[]) {
   const requests: { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }[] = [];
@@ -21,18 +22,28 @@ export async function startScriptedModel(replies: readonly Reply[]) {
         res.writeHead(400).end("Unexpected request to the scripted model");
         return;
       }
+      if (typeof reply === "object" && "error" in reply) {
+        res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: {
+          code: reply.error, type: "invalid_request_error", message: "Your input exceeds the context window of this model.",
+        } }));
+        return;
+      }
+      const response = typeof reply === "string" ? { text: reply, inputTokens: 1 } : reply;
+      const inputTokens = "text" in response ? response.inputTokens : 1;
       const id = `fixture_${index}`;
-      const item = typeof reply === "string"
-        ? { type: "message", id, role: "assistant", content: [{ type: "output_text", text: reply }] }
-        : { type: "function_call", id, call_id: id, name: reply.tool, arguments: JSON.stringify(reply.args) };
+      const item = "text" in response
+        ? { type: "message", id, role: "assistant", content: [{ type: "output_text", text: response.text }] }
+        : { type: "function_call", id, call_id: id, name: response.tool, arguments: JSON.stringify(response.args) };
       const events = [
         { type: "response.output_item.added", item: { ...item, arguments: "", content: [], status: "in_progress" } },
-        ...(typeof reply === "string" ? [
+        ...("text" in response ? [
           { type: "response.content_part.added", part: { type: "output_text", text: "" } },
-          { type: "response.output_text.delta", delta: reply },
+          { type: "response.output_text.delta", delta: response.text },
         ] : [{ type: "response.function_call_arguments.delta", delta: item.arguments }]),
         { type: "response.output_item.done", item: { ...item, status: "completed" } },
-        { type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+        { type: "response.completed", response: { status: "completed", usage: {
+          input_tokens: inputTokens, output_tokens: 1, total_tokens: inputTokens + 1,
+        } } },
       ];
       res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
     } catch {

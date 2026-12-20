@@ -12,6 +12,7 @@ const customType = "teg-task";
 type Pi = {
   on(event: "session_start", handler: (event: unknown, ctx: { sessionManager: { getSessionFile(): string | undefined } }) => void): void;
   on(event: "session_shutdown", handler: () => void): void;
+  on(event: "session_before_compact", handler: () => { cancel: true }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
     options: { deliverAs: "followUp"; triggerTurn: true }): void;
 };
@@ -78,6 +79,7 @@ export default async function teg(pi: Pi) {
     if (reply.kind === "reject") throw new Error(`Hello rejected: ${reply.reason}`);
     if (!sameLaunch(identity, reply)) throw new Error("Wrong launch in hello reply");
     console.error(`Teg: kernel acknowledged ${reply.agentId} launch ${reply.launchNumber}`);
+    pi.on("session_before_compact", () => ({ cancel: true }));
     pi.on("session_shutdown", () => stop.abort());
     pi.on("session_start", (_event, { sessionManager }) => {
       async function deliver() {
