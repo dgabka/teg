@@ -17,7 +17,7 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   const startupIds = ["probe-1", ...ids];
   const kernel = createKernel(record, {
     roles, clock: fakeClock(42), newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
-    rexSession: "session:test", workspaceDirectory: () => "/workspaces/agent-1",
+    workspaceDirectory: () => "/workspaces/agent-1",
     home: "/home/user", agentsDirectory: "/agents",
   });
   if (probed) passStartupProbe(kernel);
@@ -107,7 +107,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   assert.equal(record.pendingEffects()[0]?.kind, "model-token");
   assert.ok(kernel.modelTokenFinished("effect-1", { expires: 3_600_042 }).ok);
   assert.deepEqual(record.pendingEffects(), [{ kind: "create-block", id: "effect-1", agentId: "agent-1",
-    launchNumber: 1, sessionId: "session:test" }]);
+    launchNumber: 1, sessionLabel: "teg" }]);
   const spec = kernel.launchSpec(launch.value);
   assert.ok(spec.ok);
   assert.deepEqual(spec.value.workspace, { path: workspace.path, gitDir: workspace.gitDir });

@@ -17,6 +17,10 @@ export async function createSession(server: RexServer, label: string): Promise<s
   return decode(rexResults.session, await call(server, "session.create", { label })).session_id;
 }
 
+export async function listSessions(server: RexServer) {
+  return decode(rexResults.sessions, await call(server, "session.list", {})).sessions ?? [];
+}
+
 export async function listBlocks(server: RexServer, sessionId: string) {
   return decode(rexResults.blocks, await call(server, "session.list_blocks", { session_id: sessionId })).blocks ?? [];
 }
@@ -29,6 +33,11 @@ export async function submitPrompt(server: RexServer, sessionId: string, blockId
 
 export function rexHost(server: RexServer, cwd: string): Host {
   return {
+    async ensureSession(label) {
+      const existing = (await listSessions(server)).filter(session => session.label === label);
+      if (existing.length > 1) throw new Error(`Multiple Rex sessions named ${label}`);
+      return existing[0]?.session_id ?? await createSession(server, label);
+    },
     async createBlock({ id, sessionId, command }) {
       // Rex's idempotency key expires; the label lets a later daemon adopt the block.
       const label = `teg:${id}`;

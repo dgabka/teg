@@ -1,15 +1,16 @@
 import { createConnection } from "node:net";
+import { resolve } from "node:path";
+import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { encode, lines, messages, receive, version } from "../protocol/index.ts";
+import { createTaskResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
-async function status(): Promise<Status> {
+async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
   const socket = createConnection(tegPaths().userSocket);
-  socket.setTimeout(5000, () => socket.destroy(new Error("Status query timed out")));
+  socket.setTimeout(5000, () => socket.destroy(new Error("Teg request timed out")));
   try {
-    socket.write(encode({ version, kind: "status-request" }));
-    // The local kernel's snapshot can contain more than one Agent frame's worth of data.
-    return await receive(messages.statusReply, lines(socket, Infinity));
+    socket.write(encode(command));
+    return await receive(schema, lines(socket, limit));
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code === "ENOENT" || code === "ECONNREFUSED") throw new Error("Teg kernel is not running (user socket unavailable)");
@@ -35,8 +36,23 @@ function printStatus({ tasks, agents, probe }: Status) {
 
 if (import.meta.main) {
   try {
-    if (process.argv.length !== 3 || process.argv[2] !== "status") throw new Error("Usage: teg status");
-    printStatus(await status());
+    const [command, ...args] = process.argv.slice(2);
+    if (command === "status" && args.length === 0) {
+      // A full status snapshot can be larger than an Agent frame.
+      const reply = await request({ version, kind: "status-request" }, statusResponse, Infinity);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      printStatus(reply);
+    } else if (command === "dev-create-task" && args.length === 4) {
+      const [role, address, startCommit, instructions] = args;
+      // Resolve local paths in the caller's shell, not the kernel's working directory.
+      const repository = address && !/^[^/]+:/.test(address) ? resolve(address) : address;
+      const task = validate(messages.createTask, { version, kind: "create-task", role, repository, startCommit, instructions });
+      const reply = await request(task, createTaskResponse);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      console.log(`Task ${reply.taskId} created`);
+    } else {
+      throw new Error("Usage: teg status | teg dev-create-task ROLE REPOSITORY START_COMMIT INSTRUCTIONS");
+    }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;

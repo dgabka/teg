@@ -5,6 +5,7 @@ import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute } from "node:path";
 import { git } from "../adapters/git/index.ts";
+import { rexHost } from "../adapters/host-rex/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
@@ -12,7 +13,7 @@ import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandb
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
-  agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, version,
+  agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
 import type { Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { loadConfiguration } from "./configuration.ts";
@@ -149,20 +150,32 @@ async function listenForLauncher(path: string, kernel: Kernel, runEffects: () =>
   };
 }
 
-function listenForUser(path: string, kernel: Kernel) {
+function listenForUser(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
   return listen(path, async socket => {
+    let command;
     try {
-      await receive(messages.statusRequest, lines(socket.iterator({ destroyOnReturn: false })));
+      command = await receive(userCommand, lines(socket.iterator({ destroyOnReturn: false })));
     } catch (error) {
       if (!(error instanceof ProtocolError)) throw error;
       if (socket.writable) socket.end(encode({ version, kind: "reject", reason: "invalid-message" }));
       return;
     }
-    socket.end(encode({ version, kind: "status-reply", ...kernel.status() }));
+    if (command.kind === "status-request") {
+      socket.end(encode({ version, kind: "status-reply", ...kernel.status() }));
+      return;
+    }
+    const { role, repository, instructions, startCommit } = command;
+    const result = kernel.createTask({ role, repositories: [repository], instructions, startCommit });
+    if (!result.ok) {
+      socket.end(encode({ version, kind: "reject", reason: result.reason }));
+      return;
+    }
+    socket.end(encode({ version, kind: "task-created", taskId: result.value }));
+    void runEffects().catch(crash);
   });
 }
 
-type DaemonOptions = Pick<KernelOptions, "rexSession" | "home"> &
+type DaemonOptions = Pick<KernelOptions, "home"> &
   Partial<Pick<KernelOptions, "clock" | "newId">> &
   (Pick<KernelOptions, "roles" | "userCheckouts"> | { roles?: never; userCheckouts?: never; root?: string }) & {
   state: string;
@@ -217,8 +230,10 @@ export async function startDaemon(options: DaemonOptions) {
             case "create-block": {
               result = kernel.prepareAuthenticatedBlock(effect.id);
               if (!result.ok || !result.value) break;
+              // The block intent also names the session to provision if absent.
+              const sessionId = await options.host.ensureSession(effect.sessionLabel);
               const blockId = await options.host.createBlock({
-                id: effect.id, sessionId: effect.sessionId,
+                id: effect.id, sessionId,
                 command: [process.execPath, programs.launcher, options.launcherSocket, effect.agentId, String(effect.launchNumber)],
               });
               result = kernel.blockCreated(effect.id, blockId);
@@ -272,7 +287,7 @@ export async function startDaemon(options: DaemonOptions) {
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
     try {
-      closeUser = await listenForUser(options.userSocket, kernel);
+      closeUser = await listenForUser(options.userSocket, kernel, runEffects);
       const intent = kernel.requestSandboxProbe();
       const outcome = await runStartupProbe(options.sandbox ?? sandbox, options);
       if (!kernel.sandboxProbeFinished(intent.value, outcome).ok) throw new Error("Startup probe result rejected");
@@ -326,5 +341,27 @@ export async function startDaemon(options: DaemonOptions) {
   } catch (error) {
     record.close();
     throw error;
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const [flag, socket, ...extra] = process.argv.slice(2);
+    if (flag !== "--rex-socket" || !socket || !isAbsolute(socket) || extra.length) {
+      throw new Error("Usage: node src/daemon/index.ts --rex-socket /absolute/path/to/rex.sock");
+    }
+    // The local command sockets and foreground kernel's artifacts are user-only.
+    process.umask(0o077);
+    const paths = tegPaths();
+    const { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } = process.env;
+    const daemon = await startDaemon({ ...paths, recordPath: paths.record,
+      host: rexHost({ socket, env: { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } }, paths.home),
+    });
+    console.log(`Teg kernel listening on ${paths.userSocket}`);
+    const stop = () => { void daemon.close().catch(crash); };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  } catch (error) {
+    crash(error instanceof Error ? error.message : error);
   }
 }

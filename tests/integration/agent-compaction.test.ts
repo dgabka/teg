@@ -34,7 +34,7 @@ for (const reason of ["manual", "threshold", "overflow"] as const) test(`Pi canc
   const endpoint = await startScriptedModel(replies);
   t.after(() => endpoint.close());
   const { paths } = rex;
-  const rexSession = await rex.createSession("teg-test");
+  const rexSession = await rex.createSession("teg");
   const testBin = join(paths.root, "bin");
   await mkdir(testBin);
   await writeFile(join(testBin, "pi"), `#!/bin/sh
@@ -62,7 +62,7 @@ exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
     }
     return { expires };
   });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, host: rex.host, modelLogin });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, host: rex.host, modelLogin });
   try {
     const launch = await daemon.launch({ role: "engineer" });
     assert.ok(launch.ok);

@@ -8,4 +8,42 @@ For example, ask Teg to implement an issue. Specialists work in isolated Git wor
 
 Teg uses Pi to run agents and Rex to interact with them. It keeps a **Record** of execution separate from agent conversations, so it can recover after interruptions and show what changed, what stalled, and what needs your attention. Chief also retains decisions and their rationale for later recall.
 
-Start with the [walkthrough](docs/WALKTHROUGH.md) to see a Goal from request to acceptance. See the [vision](docs/VISION.md) for authority and delivery rules, or the [architecture](docs/ARCHITECTURE.md) for the system design.
+Start with the [walkthrough](docs/WALKTHROUGH.md) to see the intended Goal workflow. See the [vision](docs/VISION.md) for authority and delivery rules, or the [architecture](docs/ARCHITECTURE.md) for the system design.
+
+## Run one Task on Linux
+
+Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi profile logged into the configured provider. Run `nix develop` and `npm ci` from the Teg Checkout.
+
+1. Save `~/.config/teg/config.json` with one Specialist Role. Set `model` to a combination available in your Pi profile. Put the Role's instructions in `engineer.md` beside `config.json`, for example: “Work only in the Workspace and report the exact commit with `report_task_outcome`.”
+
+   ```json
+   {
+     "checkouts": [],
+     "roles": [{
+       "name": "engineer",
+       "kind": "specialist",
+       "model": { "provider": "openai-codex", "id": "gpt-6.2-sol", "thinking": "low" },
+       "instructions": "engineer.md"
+     }]
+   }
+   ```
+
+2. Start the kernel in the foreground. Set `REX_SOCKET` to the absolute Unix socket path of your running local Rex server. Teg creates the `teg` session when it needs to launch the first Agent; leave that name for Teg.
+
+   ```sh
+   node src/daemon/index.ts --rex-socket "$REX_SOCKET"
+   ```
+
+3. In a second shell from the Teg Checkout, define `teg` and submit a Task against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. The example passes Git's absolute path because the Agent does not inherit your shell's `PATH` or Git identity.
+
+   ```sh
+   teg() { node src/cli/index.ts "$@"; }
+   repo=/absolute/path/to/scratch-checkout
+   git_bin=$(command -v git)
+   start=$(git -C "$repo" rev-parse HEAD)
+   teg dev-create-task engineer "$repo" "$start" \
+     "Create hello.txt containing 'hello'. Stage it and commit using $git_bin with -c user.name=Teg -c user.email=teg@example.invalid. Report the exact commit."
+   teg status
+   ```
+
+4. Repeat `teg status` until the Task is `done` and shows its accepted result commit. If the startup probe failed, status lists the failed checks and the Task remains unassigned. Stop the foreground kernel with Ctrl+C.

@@ -13,8 +13,8 @@ function request(tx: Tx, effect: ModelTokenEffect, at: number) {
   tx.appendEvent({ kind: "model-token-requested", modelEffectId: effect.id, at });
 }
 
-export function requestAuthenticatedBlock(tx: Tx, block: CreateBlockEffect, provider: ModelProvider, at: number) {
-  tx.requestBlock(block);
+export function requestAuthenticatedBlock(tx: Tx, block: Omit<CreateBlockEffect, "sessionLabel">, provider: ModelProvider, at: number) {
+  tx.requestBlock({ ...block, sessionLabel: "teg" });
   const { agentId, launchNumber, id } = block;
   request(tx, { id, kind: "model-token", provider, targets: [{ agentId, launchNumber }], blockEffectId: id }, at);
 }

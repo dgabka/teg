@@ -20,7 +20,6 @@ export type KernelOptions = {
   clock: Clock;
   newId: () => string;
   agentDirectory: (conversationId: string) => string;
-  rexSession: string;
   workspaceDirectory: (repository: string, agentId: string) => string;
 };
 
@@ -86,7 +85,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
       { launchNumber: identity.launchNumber, workspace: initial.workspace });
     if (!result.ok) return result;
   } else {
-    requestAuthenticatedBlock(tx, { ...identity, id: options.newId(), kind: "create-block", sessionId: options.rexSession },
+    requestAuthenticatedBlock(tx, { ...identity, id: options.newId(), kind: "create-block" },
       tx.agent(identity.agentId)!.provider, options.clock.now());
   }
   return ok(identity);

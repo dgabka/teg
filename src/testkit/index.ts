@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import { createSession, listBlocks, rexHost, submitPrompt } from "../adapters/host-rex/index.ts";
+import { createSession, listBlocks, listSessions, rexHost, submitPrompt } from "../adapters/host-rex/index.ts";
 import type { Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
@@ -30,14 +30,19 @@ export function passStartupProbe(kernel: Kernel) {
 }
 
 export function fakeHost() {
+  const sessions = new Map<string, string>();
   const blocks = new Map<string, Parameters<Host["createBlock"]>[0]>();
   const host: Host = {
+    async ensureSession(label) {
+      if (!sessions.has(label)) sessions.set(label, `session:${sessions.size + 1}`);
+      return sessions.get(label)!;
+    },
     async createBlock(request) {
       if (!blocks.has(request.id)) blocks.set(request.id, request);
       return `block:${request.id}`;
     },
   };
-  return { host, blocks };
+  return { host, sessions, blocks };
 }
 
 export async function startPrivateRex() {
@@ -87,6 +92,7 @@ export async function startPrivateRex() {
         const server = { socket: paths.rexSocket, env };
         const adapter = rexHost(server, paths.home);
         const host: Host = {
+          ...adapter,
           createBlock: request => adapter.createBlock({ ...request, command: ["sh", "-c", `
               if [ "$HOME" != "$1" ] || [ "$PWD" != "$1" ] || [ "$XDG_RUNTIME_DIR" != "$2" ] || [ "$PI_CODING_AGENT_DIR" != "$3" ]; then
                 echo 'Refusing to launch outside the private Rex and Pi environment' >&2
@@ -101,6 +107,7 @@ export async function startPrivateRex() {
         return {
           paths, env, host, close,
           createSession: (label: string) => createSession(server, label),
+          listSessions: () => listSessions(server),
           listBlocks: (sessionId: string) => listBlocks(server, sessionId),
           submitPrompt: (sessionId: string, blockId: string, text: string) => submitPrompt(server, sessionId, blockId, text),
         };

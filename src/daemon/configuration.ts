@@ -27,7 +27,8 @@ export async function loadConfiguration(file: string): Promise<Pick<KernelOption
       if (!(await stat(path)).isFile()) throw new Error("Expected a Role instructions file");
       return readFile(path, "utf8");
     });
-    const configured = { ...role, env: {}, instructions: text };
+    // Pi needs to find sh on hosts without /bin/bash. Never inherit the user's PATH.
+    const configured = { ...role, env: { PATH: "/usr/bin:/bin" }, instructions: text };
     if (Buffer.byteLength(JSON.stringify(configured)) + checkoutBytes > configurationBudget) {
       throw new Error(`${file} /roles/${i}: Too large for a launch specification`);
     }

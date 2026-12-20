@@ -34,6 +34,10 @@ export const modelCombination = Type.Object({
 }, exact);
 export const messages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
+  createTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-task"),
+    role: id, repository: Type.String({ pattern: "^[^\\u0000]+$" }), instructions: Type.String(), startCommit: commitId,
+  }, exact),
+  taskCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("task-created"), taskId: id }, exact),
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
     tasks: Type.Array(Type.Object({
@@ -85,6 +89,9 @@ export const messages = {
       Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed")]),
   }, exact),
 };
+export const userCommand = Type.Union([messages.statusRequest, messages.createTask]);
+export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);
+export const createTaskResponse = Type.Union([messages.taskCreated, messages.rejection]);
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
 export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.rejection]);
@@ -105,6 +112,9 @@ export const sandboxProbeCheck = Type.Object({
 
 export const rexResults = {
   session: Type.Object({ session_id: Type.String({ minLength: 1 }) }),
+  sessions: Type.Object({ sessions: Type.Union([Type.Null(), Type.Array(Type.Object({
+    session_id: Type.String({ minLength: 1 }), label: Type.String(),
+  }))]) }),
   block: Type.Object({ block_id: Type.String({ minLength: 1 }) }),
   blocks: Type.Object({ blocks: Type.Union([Type.Null(), Type.Array(Type.Object({
     block_id: Type.String({ minLength: 1 }), label: Type.String(), placement: Type.String(),

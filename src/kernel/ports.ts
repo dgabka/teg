@@ -7,6 +7,7 @@ export interface Sandbox {
 }
 
 export interface Host {
+  ensureSession(label: string): Promise<string>;
   createBlock(request: { id: string; sessionId: string; command: string[] }): Promise<string>;
 }
 

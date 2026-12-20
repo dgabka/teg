@@ -25,7 +25,7 @@ for (const { tool, localSockets } of cases) {
     const { paths } = rex;
     t.after(() => rex.close());
     const p = await sandboxProbeFixture(t, rex);
-    const rexSession = await rex.createSession("teg-test");
+    const rexSession = await rex.createSession("teg");
     const input = join(paths.root, "probe.json");
     const args = tool === "bash" ? {
       command: `${quote(process.execPath)} ${quote(shellProbe)} ${quote(input)}`,
@@ -52,8 +52,9 @@ for (const { tool, localSockets } of cases) {
       }
       return { expires };
     });
-    const daemon = await startDaemon({ ...paths, state: p.state, recordPath: p.recordPath, rexSession, roles,
+    const daemon = await startDaemon({ ...paths, state: p.state, recordPath: p.recordPath, roles,
       piProfile: paths.piProfile, userCheckouts: [p.configuredCheckout], modelLogin, sandbox: fakeSandbox(), host: {
+        ...rex.host,
         createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
           'log=$1; shift; export UNLISTED=canary; exec "$@" 2>"$log"', "sh", paths.agentLog, ...p.outer, ...request.command] }),
       } });

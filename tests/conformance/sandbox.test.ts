@@ -26,7 +26,7 @@ test("a launch confines host access while the disposable Workspace can use Git",
   const { paths } = rex;
   const { state, recordPath, checkout, configuredCheckout, first, env } = p;
   const roles = new Map([["engineer", { env }], ["sockets", { env, localSockets: true }]]);
-  const daemon = await startDaemon({ ...paths, state, recordPath, rexSession: "session:test", roles,
+  const daemon = await startDaemon({ ...paths, state, recordPath, roles,
     piProfile: paths.piProfile, userCheckouts: [configuredCheckout], host: fakeHost().host,
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() });
   t.after(() => daemon.close());

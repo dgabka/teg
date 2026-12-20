@@ -63,7 +63,7 @@ export function workspaceCreated(tx: Tx, id: string, workspace: Workspace, optio
   if (effect.result) return ok(undefined);
   tx.finishGit(id, { path, branch, gitDir });
   tx.appendEvent({ kind: "workspace-created", taskId, agentId, at: options.clock.now() });
-  requestAuthenticatedBlock(tx, { agentId, launchNumber, id: options.newId(), kind: "create-block", sessionId: options.rexSession },
+  requestAuthenticatedBlock(tx, { agentId, launchNumber, id: options.newId(), kind: "create-block" },
     tx.agent(agentId)!.provider, options.clock.now());
   return ok(undefined);
 }

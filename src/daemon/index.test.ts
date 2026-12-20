@@ -22,7 +22,7 @@ const status = (paths: ReturnType<typeof testPaths>) => exec(process.execPath, [
 });
 
 function options(paths: ReturnType<typeof testPaths>) {
-  return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket, userSocket: paths.userSocket,
+  return { roles, launcherSocket: paths.launcherSocket, userSocket: paths.userSocket,
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() };
 }
@@ -101,6 +101,16 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     assert.match(stdout, /Startup probe: failed \(test-runtime\)/);
     assert.match(stdout, /^- user socket$/m);
     assert.match(stdout, /^- write Record$/m);
+    const { source, first } = await bareRepository(root);
+    const submit = (role: string) => exec(process.execPath,
+      [programs.cli, "dev-create-task", role, source, first, "Edit file.txt."], {
+        env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+      });
+    await assert.rejects(submit("unknown"), { code: 1, stderr: /invalid-message/ });
+    const { stdout: submitted } = await submit("engineer");
+    const taskId = /^Task (\S+) created\n$/.exec(submitted)?.[1];
+    assert.ok(taskId);
+    assert.match((await status(paths)).stdout, new RegExp(`${taskId}: open \\| Role: engineer \\| Agent: —`));
     const client = createConnection(paths.userSocket);
     try {
       client.write(encode({ version, kind: "launch-request", agentId: "agent-1", launchNumber: 1 }));
@@ -108,6 +118,25 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
+});
+
+test("the kernel creates the teg Rex session once and puts every Agent's block there", async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { host, sessions, blocks } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host });
+  try {
+    assert.equal(sessions.size, 0);
+    assert.ok((await daemon.launch({ role: "engineer" })).ok);
+    const sessionId = sessions.get("teg");
+    assert.ok(sessionId);
+    assert.ok((await daemon.launch({ role: "engineer" })).ok);
+    assert.deepEqual([...sessions], [["teg", sessionId]]);
+    assert.equal(blocks.size, 2);
+    assert.deepEqual([...blocks.values()].map(block => block.sessionId), [sessionId, sessionId]);
+  } finally { await daemon.close(); }
 });
 
 test("a failed model login refuses launch and records the error without creating a block", async t => {
@@ -280,7 +309,7 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   } finally { record.close(); }
   await assert.rejects(stat(workspace("agent-1")), { code: "ENOENT" });
 
-  const restarted = await startDaemon({ ...options(paths), host: { async createBlock(request) {
+  const restarted = await startDaemon({ ...options(paths), host: { ...host, async createBlock(request) {
     assert.equal(fixtureGit(workspace("agent-1"), "rev-parse", "HEAD"), first);
     assert.equal(fixtureGit(workspace("agent-1"), "branch", "--show-current"), `teg/${task.value}/agent-1`);
     const observed = openRecord(paths.record);
@@ -405,7 +434,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
       assert.equal(effect.kind, "create-block");
-      await host.createBlock({ id: effect.id, sessionId: effect.sessionId,
+      await host.createBlock({ id: effect.id, sessionId: await host.ensureSession(effect.sessionLabel),
         command: [process.execPath, programs.launcher, paths.launcherSocket, "agent-1", "1"] });
       assert.equal(record.agent("agent-1")?.blockId, null);
     } finally {
@@ -416,7 +445,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
       'import { createServer } from "node:net"; createServer().listen(process.argv[1], () => process.exit())',
       paths.launcherSocket]);
     const failing = await startDaemon({ ...options(paths), sandbox: fakeSandbox(async () => ["write user Checkout"]),
-      host: { async createBlock() { assert.fail("failed probe allowed replay"); } } });
+      host: { ...host, async createBlock() { assert.fail("failed probe allowed replay"); } } });
     try {
       assert.deepEqual(await failing.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
       const launcher = createConnection(paths.launcherSocket);
@@ -431,7 +460,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
     const retried: string[] = [];
     const clock = fakeClock(Date.now() + 7_200_000);
     const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 3_600_000 }));
-    const daemon = await startDaemon({ ...options(paths), modelLogin, clock, host: { async createBlock(request) {
+    const daemon = await startDaemon({ ...options(paths), modelLogin, clock, host: { ...host, async createBlock(request) {
       assert.equal(requests.length, 1, "expired credentials must be reissued before replaying block creation");
       retried.push(request.id);
       assert.deepEqual(request.command.slice(-3), [paths.launcherSocket, "agent-1", "1"]);

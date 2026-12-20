@@ -7,6 +7,7 @@ import { modelTokens } from "./migrations/004-model-tokens.ts";
 import { taskMessages } from "./migrations/005-task-messages.ts";
 import { taskOutcomes } from "./migrations/006-task-outcomes.ts";
 import { reportJournal } from "./migrations/007-report-journal.ts";
+import { rexSessionLabel } from "./migrations/008-rex-session-label.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -23,7 +24,7 @@ export type Agent = LaunchIdentity & {
   spec: LaunchSpec;
   blockId: string | null;
 };
-export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionId: string };
+export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionLabel: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
 export type Checkout = { repository: string; gitDir: string; userCheckout?: string };
 export type Workspace = { path: string; gitDir: string; branch: string };
@@ -114,7 +115,7 @@ export function openRecord(path: string) {
       { id: string; result: string | null } | undefined;
     if (row) return { id: row.id, result: row.result === null ? null : JSON.parse(row.result) as SandboxProbeResult };
   }
-  const effectColumns = "id, kind, agent_id AS agentId, launch_number AS launchNumber, session_id AS sessionId";
+  const effectColumns = "id, kind, agent_id AS agentId, launch_number AS launchNumber, session_label AS sessionLabel";
   const modelColumns = "id, provider, targets, block_effect_id AS blockEffectId, result";
   function modelRow(row: object) {
     const { targets, result, ...data } = row as Omit<ModelTokenEffect, "kind" | "targets"> & { targets: string; result: string | null };
@@ -232,8 +233,8 @@ export function openRecord(path: string) {
       db.prepare("UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL, model_expires = NULL WHERE id = ?").run(launchNumber, agentId);
     },
     requestBlock(effect: CreateBlockEffect) {
-      db.prepare("INSERT INTO effects (id, kind, agent_id, launch_number, session_id) VALUES (?, ?, ?, ?, ?)")
-        .run(effect.id, effect.kind, effect.agentId, effect.launchNumber, effect.sessionId);
+      db.prepare("INSERT INTO effects (id, kind, agent_id, launch_number, session_label) VALUES (?, ?, ?, ?, ?)")
+        .run(effect.id, effect.kind, effect.agentId, effect.launchNumber, effect.sessionLabel);
     },
     effect(id: string): Effect | undefined {
       return db.prepare(`SELECT ${effectColumns}, block_id AS blockId FROM effects WHERE id = ?`).get(id) as Effect | undefined;
@@ -266,7 +267,8 @@ export function openRecord(path: string) {
       if (version === 0 || version === 1 || version === 2 || version === 3 || version === 4) db.exec(`${taskMessages}\nPRAGMA user_version = 5;`);
       if (typeof version === "number" && version >= 0 && version <= 5) db.exec(`${taskOutcomes}\nPRAGMA user_version = 6;`);
       if (typeof version === "number" && version >= 0 && version <= 6) db.exec(`${reportJournal}\nPRAGMA user_version = 7;`);
-      else if (version !== 7) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 7) db.exec(rexSessionLabel);
+      else if (version !== 8) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {

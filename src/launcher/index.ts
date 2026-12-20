@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
-import { isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
@@ -26,9 +26,9 @@ async function writeLaunchFile(directory: string, name: string, contents: string
 
 async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
   await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
-  // Locate the installed Pi without passing the launcher's PATH into confinement.
-  const executable = spec.confinement.env.PATH === undefined
-    ? await realpath(execFileSync("sh", ["-c", "command -v pi"], { encoding: "utf8" }).trimEnd()) : "pi";
+  // Use the host PATH only to locate Pi, not as the Agent's PATH.
+  const search = [spec.confinement.env.PATH, process.env.PATH].filter(Boolean).join(delimiter);
+  const executable = await realpath(execFileSync("sh", ["-c", 'PATH=$1 command -v pi', "sh", search], { encoding: "utf8" }).trimEnd());
   const argv = [executable, "--agent-dir", spec.agentDir, "--session-id", spec.sessionId, "-ne", "-e", programs.extension];
   if (spec.model) argv.push("--provider", spec.model.provider, "--model", spec.model.id, "--thinking", spec.model.thinking);
   if (spec.instructions !== undefined) {

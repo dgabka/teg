@@ -22,14 +22,14 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
-  const rexSession = await rex.createSession("teg-test");
+  const rexSession = await rex.createSession("teg");
   const extension = fileURLToPath(new URL("./agent-sandbox.ts", import.meta.url));
   const roles = new Map([["engineer", { extensions: [extension], env: {
     PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.runtime,
   } }]]);
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles,
-    modelLogin: fakeModelLogin().modelLogin, host: {
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles,
+    modelLogin: fakeModelLogin().modelLogin, host: { ...rex.host,
       async createBlock(request) {
         const redirected = { ...request, command: ["sh", "-c",
           'log=$1; shift; export TEG_TEST_UNLISTED=canary; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] };
@@ -82,7 +82,7 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
     command: `if test -r '${profileAuth}'; then printf visible; else printf hidden; fi`,
   } }, "First answer", "Second answer"]);
   t.after(() => endpoint.close());
-  const rexSession = await rex.createSession("teg-test");
+  const rexSession = await rex.createSession("teg");
   const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
   const ids = ["probe-1", "agent-1", conversation, "launch-1", "renewal-1"];
   const agentDir = agentDirectory(paths.state, conversation);
@@ -100,7 +100,7 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   const second = { ...first, access: `fixture.${claim}.second`, expires: first.expires + 3_600_000 };
   const writeProfile = (entry: typeof first) => writeFile(profileAuth, JSON.stringify({ "openai-codex": entry }), { mode: 0o600 });
   await writeProfile(first);
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, clock, newId: () => ids.shift()!,
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, clock, newId: () => ids.shift()!,
     modelLogin: piModelLogin(paths.piProfile, rex.env), host: rex.host });
   async function waitFor(condition: () => boolean, message: string) {
     for (let attempt = 0; attempt < 160; attempt++) {
@@ -149,7 +149,6 @@ test("the configured Specialist's Markdown reaches the model as system instructi
   const endpoint = await startScriptedModel(["Ready"]);
   t.after(() => endpoint.close());
   const { paths } = rex;
-  const rexSession = await rex.createSession("teg-test");
   const instructions = "# Specialist instructions\n" + "Review the blue ledger before answering.\n".repeat(420) + "End of instructions.";
   await mkdir(paths.config, { recursive: true });
   await writeFile(join(paths.config, "specialist.md"), instructions);
@@ -168,7 +167,7 @@ test("the configured Specialist's Markdown reaches the model as system instructi
     await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
     return { expires };
   });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, modelLogin, host: {
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, modelLogin, host: { ...rex.host,
     createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
       'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),
   } });
@@ -211,7 +210,7 @@ test("a hidden Specialist receives a Task, journals its report and delivers a Wo
   }, "Task reported"]);
   t.after(() => endpoint.close());
   const { paths } = rex;
-  const rexSession = await rex.createSession("teg-test");
+  const rexSession = await rex.createSession("teg");
   const { source, first } = await bareRepository(paths.root);
   const extension = fileURLToPath(new URL("./agent-wrong-attempt.ts", import.meta.url));
   const roles = new Map([["engineer", { extensions: [extension], env: {
@@ -231,7 +230,7 @@ test("a hidden Specialist receives a Task, journals its report and delivers a Wo
     }
     return { expires };
   });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, modelLogin, host: {
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, modelLogin, host: { ...rex.host,
     createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
       'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),
   } });
@@ -305,7 +304,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
-  const rexSession = await rex.createSession("teg-test");
+  const rexSession = await rex.createSession("teg");
   await writeFile(join(paths.piProfile, "pi"), '#!/bin/sh\n: > "$HOME/pi-started"\n', { mode: 0o700 });
   const roles = new Map([["engineer", { env: { PATH: `${paths.piProfile}:${rex.env.PATH}` } }]]);
   const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1", "effect-2"];
@@ -314,7 +313,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
   const record = openRecord(paths.record);
   let agentDir: string;
   try {
-    const kernel = createKernel(record, { roles, rexSession, clock: fakeClock(), newId: () => ids.shift()!,
+    const kernel = createKernel(record, { roles, clock: fakeClock(), newId: () => ids.shift()!,
       home: paths.home, agentsDirectory: agentsDirectory(paths.state),
       agentDirectory: id => agentDirectory(paths.state, id),
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent) });
@@ -327,7 +326,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
     assert.ok(kernel.blockCreated("effect-2", "block:latest").ok);
     agentDir = record.agent("agent-1")!.spec.agentDir;
   } finally { record.close(); }
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, rexSession, host: rex.host });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, host: rex.host });
   try {
     await assert.rejects(promisify(execFile)(process.execPath, [programs.launcher, paths.launcherSocket, "agent-1", "1"],
       { env: rex.env, cwd: paths.home, timeout: 5000 }), { code: 1, stderr: /Launch rejected: launch-mismatch/ });
