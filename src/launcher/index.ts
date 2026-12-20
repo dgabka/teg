@@ -1,0 +1,80 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir } from "node:fs/promises";
+import { createConnection } from "node:net";
+import type { Socket } from "node:net";
+import { isAbsolute } from "node:path";
+import { Duplex } from "node:stream";
+import { programs } from "../paths.ts";
+import {
+  channelEnv, channelFd, encode, helloResponse, identitySchema, launchEnv, launchResponse,
+  lines, messages, receive, sameLaunch, validate, version,
+} from "../protocol/index.ts";
+import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
+
+async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
+  await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
+  if (socket.destroyed) throw new Error("Kernel channel closed before Pi started");
+  // Node's extra stdio pipe is a full-duplex socket pair on Unix.
+  const pi = spawn("pi", ["--agent-dir", spec.agentDir, "--session-id", spec.sessionId,
+    "-ne", "-e", programs.extension], {
+    stdio: ["inherit", "inherit", "inherit", "pipe"],
+    env: { ...process.env, [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) },
+  });
+  const exit = once(pi, "exit");
+  const channel = pi.stdio[channelFd];
+  let acknowledged = false;
+  try {
+    if (!(channel instanceof Duplex)) throw new Error("Missing duplex Pi descriptor");
+    const relay = async () => {
+      const extension = lines(channel);
+      const hello = await receive(messages.hello, extension);
+      socket.write(encode(hello));
+      const reply = await receive(helloResponse, kernel);
+      if (reply.kind === "hello-reply" && !sameLaunch(identity, reply)) throw new Error("Wrong launch in hello reply");
+      await new Promise<void>((resolve, reject) => channel.write(encode(reply), error => error ? reject(error) : resolve()));
+      if (reply.kind === "reject") throw new Error(`Hello rejected: ${reply.reason}`);
+      acknowledged = true;
+      socket.setTimeout(0);
+      const next = await kernel.next();
+      throw new Error(next.done ? "Kernel channel closed" : "Unexpected message from the kernel");
+    };
+    await Promise.race([
+      relay(),
+      once(socket, "close").then(() => { throw new Error("Kernel channel closed"); }),
+      exit.then(([code, signal]) => {
+        if (code !== 0 || !acknowledged) throw new Error(`Pi exited${acknowledged ? "" : " before hello"}: ${signal ?? code}`);
+      }),
+    ]);
+  } finally {
+    channel?.destroy();
+    if (pi.exitCode === null && pi.signalCode === null) pi.kill();
+    await exit.catch(() => {});
+  }
+}
+
+export async function launch(path: string, identity: LaunchIdentity) {
+  if (!isAbsolute(path)) throw new Error("An absolute launcher socket path is required");
+  validate(identitySchema, identity);
+  const socket = createConnection(path);
+  socket.setTimeout(10_000, () => socket.destroy(new Error("Kernel handshake timed out")));
+  try {
+    await once(socket, "connect");
+    const kernel = lines(socket);
+    socket.write(encode({ ...identity, kind: "launch-request", version }));
+    const response = await receive(launchResponse, kernel);
+    if (response.kind === "reject") throw new Error(`Launch rejected: ${response.reason}`);
+    await runPi(socket, kernel, identity, response);
+  } finally {
+    socket.destroy();
+  }
+}
+
+if (import.meta.main) {
+  const [path = "", agentId = "", launchNumber] = process.argv.slice(2);
+  try { await launch(path, { agentId, launchNumber: Number(launchNumber) }); }
+  catch (error) {
+    console.error("Teg launcher:", error);
+    process.exitCode = 1;
+  }
+}

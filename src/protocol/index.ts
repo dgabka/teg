@@ -1,0 +1,90 @@
+import { Type } from "@sinclair/typebox";
+import type { Static, TSchema } from "@sinclair/typebox";
+import { Value } from "@sinclair/typebox/value";
+
+export const version = 1;
+export const identitySchema = Type.Object({
+  agentId: Type.String({ minLength: 1, maxLength: 256 }),
+  launchNumber: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+}, { additionalProperties: false });
+export type LaunchIdentity = Static<typeof identitySchema>;
+
+const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) => ({
+  version: Type.Literal(version), kind: Type.Literal(kind), ...identitySchema.properties,
+});
+const exact = { additionalProperties: false };
+export const messages = {
+  launchRequest: Type.Object(launch("launch-request"), exact),
+  launchSpec: Type.Object({
+    version: Type.Literal(version), kind: Type.Literal("launch-spec"),
+    sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
+    agentDir: Type.String({ pattern: "^/[^\\u0000]+$" }),
+  }, exact),
+  hello: Type.Object(launch("hello"), exact),
+  helloReply: Type.Object(launch("hello-reply"), exact),
+  rejection: Type.Object({
+    version: Type.Literal(version), kind: Type.Literal("reject"),
+    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch")]),
+  }, exact),
+};
+export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
+export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
+export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
+export type Hello = Static<typeof messages.hello>;
+export type RejectionReason = Static<typeof messages.rejection>["reason"];
+
+export const rexResults = {
+  session: Type.Object({ session_id: Type.String({ minLength: 1 }) }),
+  block: Type.Object({ block_id: Type.String({ minLength: 1 }) }),
+};
+export const channelFd = 3;
+export const channelEnv = "TEG_CHANNEL_FD";
+export const launchEnv = "TEG_LAUNCH_IDENTITY";
+
+export class ProtocolError extends Error {}
+
+export function validate<T extends TSchema>(schema: T, value: unknown): Static<T> {
+  if (!Value.Check(schema, value)) throw new ProtocolError("Message does not match its schema");
+  return value;
+}
+
+export function decode<T extends TSchema>(schema: T, line: string): Static<T> {
+  let value: unknown;
+  try { value = JSON.parse(line); } catch { throw new ProtocolError("Invalid JSON"); }
+  return validate(schema, value);
+}
+
+export function sameLaunch(a: LaunchIdentity, b: LaunchIdentity): boolean {
+  return a.agentId === b.agentId && a.launchNumber === b.launchNumber;
+}
+
+export function encode(message: object): string {
+  return JSON.stringify(message) + "\n";
+}
+
+export async function* lines(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
+  const maxBytes = 16 * 1024;
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  let pending = Buffer.alloc(0);
+  for await (const chunk of chunks) {
+    const data = Buffer.concat([pending, chunk]);
+    let start = 0;
+    for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
+      if (end - start > maxBytes) throw new ProtocolError("Message too large");
+      let line: string;
+      try { line = utf8.decode(data.subarray(start, end)); }
+      catch { throw new ProtocolError("Invalid UTF-8"); }
+      yield line;
+      start = end + 1;
+    }
+    pending = data.subarray(start);
+    if (pending.length > maxBytes) throw new ProtocolError("Message too large");
+  }
+  if (pending.length) throw new ProtocolError("Unterminated message");
+}
+
+export async function receive<T extends TSchema>(schema: T, reader: AsyncIterator<string>): Promise<Static<T>> {
+  const frame = await reader.next();
+  if (frame.done) throw new ProtocolError("Channel closed before message");
+  return decode(schema, frame.value);
+}

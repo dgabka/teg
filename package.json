@@ -1,0 +1,20 @@
+{
+  "name": "teg",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.x" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src tests",
+    "test": "node --test 'src/**/*.test.ts' 'tests/**/*.test.ts'",
+    "test:protocol:bun": "bun test src/protocol/index.test.ts"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "0.34.52"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "oxlint": "1.98.0",
+    "typescript": "5.9.3"
+  }
+}
