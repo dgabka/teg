@@ -9,7 +9,7 @@ import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
 import {
-  agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
+  agentCommand, agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
   lines, messages, receive, sameLaunch, validate, version,
 } from "../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
@@ -65,8 +65,8 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
       }
       async function fromPi() {
         for await (const line of extension) {
-          const ack = decode(messages.messageAck, line);
-          await new Promise<void>((resolve, reject) => socket.write(encode(ack), error => error ? reject(error) : resolve()));
+          const command = decode(agentCommand, line);
+          await new Promise<void>((resolve, reject) => socket.write(encode(command), error => error ? reject(error) : resolve()));
         }
       }
       await Promise.all([fromKernel(), fromPi()]);

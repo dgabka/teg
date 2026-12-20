@@ -157,14 +157,15 @@ test("reporting done records copy intent; only acceptance completes the Task", t
   assert.equal(kernel.reportOutcome({ ...identity, launchNumber: 2 }, report).ok, false);
   assert.equal(kernel.reportOutcome(identity, { ...report, attemptId: "unknown" }).ok, false);
   assert.equal(record.attempt(report.attemptId)?.reported, null);
-  assert.ok(kernel.reportOutcome(identity, report).ok);
+  const entry = { ...report, version: 1, kind: "report-outcome", sequence: 1 } as const;
+  assert.ok(kernel.applyReport(identity, entry).ok);
   assert.deepEqual(record.attempt(report.attemptId)?.reported,
     { result: "done", commit: report.commit, summary: report.summary });
   assert.equal(record.attempt(report.attemptId)?.outcome, null);
   assert.equal(record.task("task-1")?.state, "open");
   assert.equal(record.task("task-1")?.resultCommit, commit);
-  assert.ok(kernel.reportOutcome(identity, report).ok);
-  assert.equal(kernel.reportOutcome(identity, { ...report, commit }).ok, false);
+  assert.ok(kernel.applyReport(identity, entry).ok);
+  assert.equal(kernel.applyReport(identity, { ...entry, commit }).ok, false);
   const copies = record.pendingEffects().filter(effect => effect.kind === "copy-commit");
   assert.equal(copies.length, 1);
   assert.ok(kernel.copyCommitFinished(copies[0].id, { status: "accepted" }).ok);
@@ -172,10 +173,60 @@ test("reporting done records copy intent; only acceptance completes the Task", t
   assert.equal(record.task("task-1")?.state, "done");
   assert.equal(record.task("task-1")?.resultCommit, report.commit);
   const events = record.events();
+  assert.ok(kernel.applyReport(identity, entry).ok);
   assert.ok(kernel.reportOutcome(identity, report).ok);
   assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted" }).ok);
   assert.deepEqual(record.events(), events);
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit"));
+});
+
+test("only a Specialist may report its own current attempt, and blocked is recorded without a copy", t => {
+  const { kernel, record, roles } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1",
+    "task-2", "agent-2", "a11a1b37-7cea-4f4a-9a05-de7df8010304", "effect-2", "attempt-2", "message-2"]);
+  roles.set("director", { kind: "director", env: {} });
+  for (const [id, role] of [["task-1", "engineer"], ["task-2", "director"]]) {
+    assert.ok(kernel.createTask({ role, instructions: "Make a plan" }).ok);
+    assert.ok(kernel.dispatch(id, []).ok);
+  }
+  const engineer = { agentId: "agent-1", launchNumber: 1 };
+  const director = { agentId: "agent-2", launchNumber: 1 };
+  const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId: "attempt-2", result: "blocked",
+    summary: "Need input" } as const;
+  const before = record.events();
+  assert.equal(kernel.applyReport(engineer, report).ok, false);
+  assert.equal(kernel.applyReport(director, report).ok, false);
+  assert.equal(record.attempt("attempt-2")?.reported, null);
+  assert.deepEqual(record.events(), before);
+  assert.ok(kernel.applyReport(engineer, { ...report, attemptId: "attempt-1" }).ok);
+  assert.equal(record.attempt("attempt-1")?.outcome, "blocked");
+  assert.deepEqual(record.attempt("attempt-1")?.reported, { result: "blocked", summary: "Need input" });
+  assert.equal(record.task("task-1")?.state, "open");
+  assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit"));
+});
+
+test("journal replay across launches confirms without changing the Record", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1", "effect-2"]);
+  assert.ok(kernel.createTask({ role: "engineer", instructions: "Make a plan" }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  const identity = { agentId: "agent-1", launchNumber: 1 };
+  const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId: "attempt-1",
+    result: "failed", summary: "Could not make a plan" } as const;
+  assert.equal(kernel.applyReport(identity, { ...report, attemptId: "attempt-2" }).ok, false);
+  assert.ok(kernel.applyReport(identity, report).ok);
+  assert.equal(record.task("task-1")?.state, "failed");
+  assert.equal(record.attempt("attempt-1")?.outcome, "failed");
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 3_600_042 }).ok);
+  const relaunch = kernel.launch({ agentId: identity.agentId });
+  assert.ok(relaunch.ok);
+  assert.equal(relaunch.value.launchNumber, 2);
+  const events = record.events();
+  const effects = record.pendingEffects();
+  assert.equal(kernel.applyReport(identity, report).ok, false);
+  assert.ok(kernel.applyReport(relaunch.value, report).ok);
+  assert.equal(kernel.applyReport(relaunch.value, { ...report, attemptId: "attempt-2" }).ok, false);
+  assert.equal(kernel.applyReport(relaunch.value, { ...report, sequence: 2, result: "done" }).ok, false);
+  assert.deepEqual(record.events(), events);
+  assert.deepEqual(record.pendingEffects(), effects);
 });
 
 test("hello re-requests only unacknowledged messages and acknowledgements belong to the current launch", t => {
@@ -231,7 +282,7 @@ test("launch records an Agent and its intent before the block exists", t => {
   const { kernel, record } = setup(t);
   assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: true, value: { agentId: "agent-1", launchNumber: 1 } });
   assert.deepEqual(record.agent("agent-1"), {
-    agentId: "agent-1", role: "engineer", state: "starting", launchNumber: 1, blockId: null,
+    agentId: "agent-1", role: "engineer", roleKind: "specialist", state: "starting", launchNumber: 1, blockId: null,
     provider: "openai-codex", modelExpires: null,
     spec: { sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303", agentDir: "/agents/agent-1",
       confinement: { env: { PATH: "/bin", HOME: "/agents/agent-1", TMPDIR: "/agents/agent-1" },

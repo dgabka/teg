@@ -1,10 +1,9 @@
-import type { LaunchIdentity, SandboxProbeResult } from "../protocol/index.ts";
+import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult } from "../protocol/index.ts";
 import type { Checkout, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, renewModelTokens } from "./commands/model-token.ts";
-import { copyCommitFinished, reportOutcome } from "./commands/report-outcome.ts";
-import type { ReportOutcome } from "./commands/report-outcome.ts";
+import { applyReport, copyCommitFinished, reportOutcome } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
 import { checkoutFetched, createTask, requestWorkspace, workspaceCreated } from "./commands/task.ts";
@@ -15,7 +14,6 @@ export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";
 export type { CreateTask } from "./commands/task.ts";
-export type { ReportOutcome } from "./commands/report-outcome.ts";
 export type { Clock, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
 
 export function createKernel(record: RecordStore, options: KernelOptions) {
@@ -38,6 +36,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     checkoutFetched: (id: string, checkout: Checkout) => record.transaction(tx => checkoutFetched(tx, id, checkout, options)),
     reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) =>
       record.transaction(tx => reportOutcome(tx, identity, input, options)),
+    applyReport: (identity: LaunchIdentity, input: JournalReport) =>
+      record.transaction(tx => applyReport(tx, identity, input, options)),
     copyCommitFinished: (id: string, result: CopyCommitResult) =>
       record.transaction(tx => copyCommitFinished(tx, id, result, options)),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()

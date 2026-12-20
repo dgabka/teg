@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { identitySchema, messages, validate, version } from "../../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
-import type { Task, Tx, Workspace } from "../../record/index.ts";
+import type { RoleKind, Task, Tx, Workspace } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
 import { authenticationRejection, requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
@@ -9,7 +9,7 @@ import { planWorkspace, requestWorkspace } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
 type Role = Pick<LaunchSpec, "extensions" | "mcpServers"> & {
-  env: Record<string, string>; localSockets?: boolean; provider?: string;
+  env: Record<string, string>; kind?: RoleKind; localSockets?: boolean; provider?: string;
 };
 export type KernelOptions = {
   roles: ReadonlyMap<string, Role>;
@@ -75,7 +75,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
       ...(workspaceSpec && { workspace: workspaceSpec }),
     };
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
-    tx.insertAgent({ ...identity, role: roleName, provider, modelExpires: null, spec, state: "starting", blockId: null });
+    tx.insertAgent({ ...identity, role: roleName, roleKind: role.kind ?? "specialist", provider,
+      modelExpires: null, spec, state: "starting", blockId: null });
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });
   if (initial) {

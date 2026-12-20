@@ -15,6 +15,13 @@ const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) =
 });
 const exact = { additionalProperties: false };
 const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
+const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+export const reportOutcome = Type.Object({
+  attemptId: id,
+  result: Type.Union([Type.Literal("done"), Type.Literal("failed"), Type.Literal("blocked")]),
+  summary: Type.String({ minLength: 1, maxLength: 1000 }),
+  commit: Type.Optional(Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" })),
+}, exact);
 export const messages = {
   launchRequest: Type.Object(launch("launch-request"), exact),
   launchSpec: Type.Object({
@@ -43,6 +50,10 @@ export const messages = {
     id, taskId: id, attemptId: id, workspace: Type.Union([absolutePath, Type.Null()]), instructions: Type.String(),
   }, exact),
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
+  reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
+    sequence, ...reportOutcome.properties }, exact),
+  reportReceipt: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence,
+    status: Type.Union([Type.Literal("applied"), Type.Literal("rejected")]) }, exact),
   rejection: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("reject"),
     reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
@@ -51,7 +62,10 @@ export const messages = {
 };
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
-export const agentDelivery = Type.Union([messages.taskMessage, messages.rejection]);
+export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.rejection]);
+export const agentCommand = Type.Union([messages.messageAck, messages.reportOutcome]);
+export type ReportOutcome = Static<typeof reportOutcome>;
+export type JournalReport = Static<typeof messages.reportOutcome>;
 export type TaskMessage = Static<typeof messages.taskMessage>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;

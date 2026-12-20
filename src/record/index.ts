@@ -1,19 +1,22 @@
 import { DatabaseSync } from "node:sqlite";
-import type { LaunchIdentity, LaunchSpec, SandboxProbeResult, TaskMessage } from "../protocol/index.ts";
+import type { JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, TaskMessage } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
 import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
 import { modelTokens } from "./migrations/004-model-tokens.ts";
 import { taskMessages } from "./migrations/005-task-messages.ts";
 import { taskOutcomes } from "./migrations/006-task-outcomes.ts";
+import { reportJournal } from "./migrations/007-report-journal.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
 export type ModelTokenEffect = { kind: "model-token"; id: string; provider: ModelProvider;
   targets: LaunchIdentity[]; blockEffectId: string | null };
 
+export type RoleKind = "chief" | "director" | "specialist";
 export type Agent = LaunchIdentity & {
   role: string;
+  roleKind: RoleKind;
   provider: ModelProvider;
   modelExpires: number | null;
   state: "starting" | "idle" | "working";
@@ -27,13 +30,13 @@ export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;
   startCommit: string | null; resultCommit: string | null; checkout: Checkout | null; attemptId: string | null;
-  state: "open" | "done";
+  state: "open" | "done" | "failed";
 };
-export type DoneReport = { result: "done"; commit: string; summary: string };
+type OutcomeReport = Omit<ReportOutcome, "attemptId">;
 type CopyRejection = "missing-commit" | "not-descendant";
 export type CopyCommitResult = { status: "accepted" | CopyRejection };
 type Assignment = { id: string; taskId: string; agentId: string };
-export type Attempt = Assignment & { reported: DoneReport | null; outcome: "done" | CopyRejection | null };
+export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
 export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string; message: TaskMessage };
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string };
 export type CreateWorkspaceEffect = Workspace & {
@@ -71,7 +74,7 @@ export function openRecord(path: string) {
   }
   const assigned = `EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.id = t.attempt_id WHERE a.agent_id = agents.id AND t.state = 'open')`;
   function agent(id: string): Agent | undefined {
-    const row = db.prepare(`SELECT id AS agentId, role,
+    const row = db.prepare(`SELECT id AS agentId, role, role_kind AS roleKind,
       CASE WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state,
       provider, model_expires AS modelExpires, launch_number AS launchNumber,
       conversation_id, launch_spec, block_id AS blockId FROM agents WHERE id = ?`).get(id) as
@@ -89,7 +92,7 @@ export function openRecord(path: string) {
   function attempt(id: string): Attempt | undefined {
     const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome FROM attempts WHERE id = ?`)
       .get(id) as (Omit<Attempt, "reported"> & { reported: string | null }) | undefined;
-    if (row) return { ...row, reported: row.reported === null ? null : JSON.parse(row.reported) as DoneReport };
+    if (row) return { ...row, reported: row.reported === null ? null : JSON.parse(row.reported) as OutcomeReport };
   }
   function message(id: string) {
     const row = db.prepare(`SELECT agent_id AS agentId, message, requested, sent_at AS sentAt,
@@ -134,14 +137,27 @@ export function openRecord(path: string) {
       db.prepare("INSERT INTO attempts (id, task_id, agent_id) VALUES (?, ?, ?)").run(attempt.id, attempt.taskId, attempt.agentId);
       db.prepare("UPDATE tasks SET attempt_id = ? WHERE id = ?").run(attempt.id, attempt.taskId);
     },
-    setReported(attemptId: string, report: DoneReport) {
+    lastAppliedReport(agentId: string) {
+      return db.prepare("SELECT sequence FROM applied_reports WHERE agent_id = ? ORDER BY sequence DESC LIMIT 1")
+        .get(agentId)?.sequence as number | undefined;
+    },
+    appliedReport(agentId: string, sequence: number) {
+      const row = db.prepare("SELECT report FROM applied_reports WHERE agent_id = ? AND sequence = ?").get(agentId, sequence);
+      if (row) return JSON.parse(row.report as string) as JournalReport;
+    },
+    recordAppliedReport(agentId: string, report: JournalReport) {
+      db.prepare("INSERT INTO applied_reports (agent_id, sequence, report) VALUES (?, ?, ?)")
+        .run(agentId, report.sequence, JSON.stringify(report));
+    },
+    setReported(attemptId: string, report: OutcomeReport) {
       db.prepare("UPDATE attempts SET reported = ? WHERE id = ?").run(JSON.stringify(report), attemptId);
     },
     finishOutcome(attemptId: string, outcome: NonNullable<Attempt["outcome"]>) {
       db.prepare("UPDATE attempts SET outcome = ? WHERE id = ?").run(outcome, attemptId);
     },
-    completeTask(taskId: string, commit: string) {
-      db.prepare("UPDATE tasks SET result_commit = ?, state = 'done' WHERE id = ?").run(commit, taskId);
+    finishTask(taskId: string, state: "done" | "failed", commit?: string) {
+      db.prepare("UPDATE tasks SET result_commit = COALESCE(?, result_commit), state = ? WHERE id = ?")
+        .run(commit ?? null, state, taskId);
     },
     requestMessage(agentId: string, message: TaskMessage) {
       db.prepare("INSERT INTO messages (id, agent_id, message) VALUES (?, ?, ?)").run(message.id, agentId, JSON.stringify(message));
@@ -207,8 +223,8 @@ export function openRecord(path: string) {
     },
     insertAgent(agent: Agent) {
       const { sessionId, ...spec } = agent.spec;
-      db.prepare(`INSERT INTO agents (id, role, state, launch_number, conversation_id, launch_spec, provider)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.state, agent.launchNumber,
+      db.prepare(`INSERT INTO agents (id, role, role_kind, state, launch_number, conversation_id, launch_spec, provider)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.roleKind, agent.state, agent.launchNumber,
         sessionId, JSON.stringify(spec), agent.provider);
     },
     startLaunch({ agentId, launchNumber }: LaunchIdentity) {
@@ -248,7 +264,8 @@ export function openRecord(path: string) {
       if (version === 0 || version === 1 || version === 2 || version === 3) db.exec(modelTokens);
       if (version === 0 || version === 1 || version === 2 || version === 3 || version === 4) db.exec(`${taskMessages}\nPRAGMA user_version = 5;`);
       if (typeof version === "number" && version >= 0 && version <= 5) db.exec(`${taskOutcomes}\nPRAGMA user_version = 6;`);
-      else if (version !== 6) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 6) db.exec(`${reportJournal}\nPRAGMA user_version = 7;`);
+      else if (version !== 7) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {

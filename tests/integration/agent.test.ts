@@ -12,7 +12,7 @@ import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { bareRepository, fakeClock, fakeModelLogin, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
 
@@ -141,17 +141,33 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   } finally { await daemon.close(); }
 });
 
-test("creating a Task starts a hidden Specialist and acknowledges it only after Conversation persistence", {
+test("a hidden Specialist receives a Task, journals its report and delivers a Workspace commit", {
   timeout: 20_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
   t.after(() => rex.close());
-  const endpoint = await startScriptedModel(["Task received"]);
+  let reportedCommit: string | undefined;
+  const endpoint = await startScriptedModel([{ tool: "bash", args: {
+    command: "set -e; printf 'updated\\n' >file.txt; git add file.txt; " +
+      "git -c user.name=Teg -c user.email=teg@example.invalid commit -m 'Update file'; git rev-parse HEAD",
+  } }, body => {
+    const request = JSON.parse(body);
+    const messages = request.input.filter((item: { role?: string }) => item.role === "user");
+    const text = messages.flatMap((item: { content: { text?: string }[] }) => item.content)
+      .map((part: { text?: string }) => part.text).join("\n");
+    const attemptId = /^Attempt: (.+)$/m.exec(text)?.[1];
+    const toolResult = request.input.find((item: { type: string }) => item.type === "function_call_output");
+    reportedCommit = toolResult?.output.trim().split("\n").at(-1);
+    assert.ok(attemptId);
+    assert.match(reportedCommit ?? "", /^[a-f0-9]{40}$/);
+    return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file.txt", commit: reportedCommit } };
+  }, "Task reported"]);
   t.after(() => endpoint.close());
   const { paths } = rex;
   const rexSession = await rex.createSession("teg-test");
   const { source, first } = await bareRepository(paths.root);
-  const roles = new Map([["engineer", { env: {
+  const extension = fileURLToPath(new URL("./agent-wrong-attempt.ts", import.meta.url));
+  const roles = new Map([["engineer", { extensions: [extension], env: {
     PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1",
   } }]]);
@@ -168,10 +184,13 @@ test("creating a Task starts a hidden Specialist and acknowledges it only after 
     }
     return { expires };
   });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, host: rex.host, modelLogin });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, modelLogin, host: {
+    createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
+      'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),
+  } });
   const record = openRecord(paths.record);
   try {
-    const instructions = "Describe what is in file.txt without editing it.";
+    const instructions = "Update file.txt and report the commit.";
     const task = await daemon.createTask({ role: "engineer", repositories: [source], startCommit: first, instructions });
     assert.ok(task.ok);
     const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!);
@@ -184,6 +203,7 @@ test("creating a Task starts a hidden Specialist and acknowledges it only after 
     assert.equal(block.window_id ?? null, null);
 
     const deadline = Date.now() + 8000;
+    let conversationFile: string;
     for (;;) {
       const ack = record.events().find(event => event.kind === "message-acknowledged");
       if (ack && "messageId" in ack) {
@@ -192,7 +212,8 @@ test("creating a Task starts a hidden Specialist and acknowledges it only after 
         const [file, ...others] = files.filter(path => path.endsWith(".jsonl"));
         assert.ok(file);
         assert.deepEqual(others, []);
-        const entries = readFileSync(join(agent.spec.agentDir, "sessions", file), "utf8").trimEnd().split("\n")
+        conversationFile = join(agent.spec.agentDir, "sessions", file);
+        const entries = readFileSync(conversationFile, "utf8").trimEnd().split("\n")
           .map(line => JSON.parse(line));
         const stored = entries.filter(entry => entry.type === "custom_message" && entry.details?.id === ack.messageId);
         assert.equal(stored.length, 1);
@@ -206,7 +227,25 @@ test("creating a Task starts a hidden Specialist and acknowledges it only after 
     assert.ok(endpoint.requests[0].body.includes(task.value));
     assert.ok(endpoint.requests[0].body.includes(attempt.id));
     assert.ok(endpoint.requests[0].body.includes(agent.spec.workspace!.path));
-    assert.equal(daemon.agent(attempt.agentId)?.state, "working");
+    while (!record.events().some(event => event.kind === "outcome-reported")) {
+      assert.ok(Date.now() < deadline, `the kernel did not receive the report: ${await readFile(paths.agentLog, "utf8")}`);
+      await delay(20);
+    }
+    const entries = readFileSync(conversationFile, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
+    assert.deepEqual(entries.filter(entry => entry.type === "custom" && entry.customType === "teg-report").map(entry => entry.data),
+      [{ version: 1, kind: "report-outcome", sequence: 1, attemptId: attempt.id,
+        result: "done", summary: "Updated file.txt", commit: reportedCommit }]);
+    while (daemon.task(task.value)?.state !== "done") {
+      assert.ok(Date.now() < deadline, "the kernel did not accept the commit");
+      await delay(20);
+    }
+    const completed = daemon.task(task.value)!;
+    assert.ok(reportedCommit);
+    assert.notEqual(reportedCommit, first);
+    assert.equal(completed.resultCommit, reportedCommit);
+    const { kernelDir } = repositoryPaths(paths.state, completed.checkout!.repository);
+    assert.equal(fixtureGit(kernelDir, "show", `${reportedCommit}:file.txt`), "updated");
+    assert.match(await readFile(paths.agentLog, "utf8"), /Teg: kernel rejected report 99/);
   } finally {
     record.close();
     await daemon.close();

@@ -8,13 +8,13 @@ import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
-import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, ReportOutcome, Sandbox } from "../kernel/index.ts";
+import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
-  decode, encode, lines, messages, ProtocolError, receive, sameLaunch, version,
+  agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, version,
 } from "../protocol/index.ts";
-import type { Hello, LaunchIdentity, RejectionReason } from "../protocol/index.ts";
+import type { Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
 
 function crash(error: unknown): never {
@@ -56,12 +56,21 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
   try {
     await runEffects();
     for await (const line of reader) {
-      const ack = decode(messages.messageAck, line);
+      const command = decode(agentCommand, line);
       // An Agent can reply before the write callback has recorded the send.
       await connection.delivery;
       if (socket.destroyed) return;
-      const result = kernel.acknowledgeMessage(connection.identity, ack.id);
-      if (!result.ok) { reject(result.reason); return; }
+      if (command.kind === "report-outcome") {
+        const result = kernel.applyReport(connection.identity, command);
+        if (!result.ok && result.reason === "launch-mismatch") { reject(result.reason); return; }
+        // Confirm the committed command, not the result of its copy-commit effect.
+        socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
+          status: result.ok ? "applied" : "rejected" }));
+        if (result.ok) await runEffects();
+      } else {
+        const result = kernel.acknowledgeMessage(connection.identity, command.id);
+        if (!result.ok) { reject(result.reason); return; }
+      }
     }
   } catch (error) {
     if (!(error instanceof ProtocolError)) throw error;
