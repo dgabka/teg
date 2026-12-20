@@ -14,6 +14,7 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   const kernel = createKernel(record, {
     roles, clock: fakeClock(42), newId: () => ids.shift()!, agentDirectory: () => "/agents/agent-1",
     rexSession: "session:test", workspaceDirectory: () => "/workspaces/agent-1",
+    home: "/home/user", agentsDirectory: "/agents",
   });
   return { record, roles, kernel };
 }
@@ -38,7 +39,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null });
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
-  const checkout = { repository: "/source", gitDir: "/checkouts/source.git" };
+  const checkout = { repository: "/source", gitDir: "/checkouts/source.git", userCheckout: "/source" };
   assert.ok(kernel.checkoutFetched("fetch-1", checkout).ok);
 
   const launch = kernel.launch({ taskId: "task-1" });
@@ -63,6 +64,12 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   const spec = kernel.launchSpec(launch.value);
   assert.ok(spec.ok);
   assert.deepEqual(spec.value.workspace, { path: workspace.path, gitDir: workspace.gitDir });
+  assert.deepEqual(spec.value.confinement, {
+    env: { PATH: "/bin", HOME: "/agents/agent-1", TMPDIR: "/agents/agent-1" },
+    hidden: ["/home/user", "/agents"], readOnly: ["/source"],
+    writable: ["/agents/agent-1", workspace.path, workspace.gitDir],
+    writeProtected: ["/checkouts/source.git/config", "/checkouts/source.git/hooks"], localSockets: false,
+  });
 
   assert.ok(kernel.createTask({ ...taskInput, repositories: ["file:///source"] }).ok);
   assert.ok(kernel.checkoutFetched("fetch-2", checkout).ok);
@@ -96,7 +103,9 @@ test("launch records an Agent and its intent before the block exists", t => {
   assert.deepEqual(record.agent("agent-1"), {
     agentId: "agent-1", role: "engineer", state: "starting", launchNumber: 1, blockId: null,
     spec: { sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303", agentDir: "/agents/agent-1",
-      confinement: { env: { PATH: "/bin", HOME: "/agents/agent-1" } } },
+      confinement: { env: { PATH: "/bin", HOME: "/agents/agent-1", TMPDIR: "/agents/agent-1" },
+        hidden: ["/home/user", "/agents"], readOnly: [], writable: ["/agents/agent-1"],
+        writeProtected: [], localSockets: false } },
   });
   assert.deepEqual(record.pendingEffects(), [{ id: "effect-1", kind: "create-block", agentId: "agent-1",
     launchNumber: 1, sessionId: "session:test" }]);

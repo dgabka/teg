@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
-import { agentDirectory, programs, repositoryPaths } from "../../src/paths.ts";
+import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
 import { fakeClock, startPrivateRex } from "../../src/testkit/index.ts";
 
@@ -24,7 +24,7 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
   const extension = fileURLToPath(new URL("./agent-sandbox.ts", import.meta.url));
   const roles = new Map([["engineer", { env: {
     PATH: `${paths.piProfile}:${rex.env.PATH}`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
-    TEG_TEST_EXTENSION: extension, TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.home,
+    TEG_TEST_EXTENSION: extension, TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.runtime,
   } }]]);
   // Add a test extension to real Pi without changing the launcher's production extension list.
   await writeFile(join(paths.piProfile, "pi"), `#!/bin/sh
@@ -86,6 +86,7 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
   let agentDir: string;
   try {
     const kernel = createKernel(record, { roles, rexSession, clock: fakeClock(), newId: () => ids.shift()!,
+      home: paths.home, agentsDirectory: agentsDirectory(paths.state),
       agentDirectory: id => agentDirectory(paths.state, id),
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent) });
     assert.ok(kernel.launch({ role: "engineer" }).ok);

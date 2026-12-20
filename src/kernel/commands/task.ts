@@ -19,11 +19,13 @@ export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
 
 export function checkoutFetched(tx: Tx, id: string, checkout: Checkout, options: KernelOptions) {
   const effect = tx.gitEffect(id);
-  if (effect?.request.kind !== "fetch-checkout" || !checkout.repository || !checkout.gitDir.startsWith("/")) {
+  if (effect?.request.kind !== "fetch-checkout" || !checkout.repository || !checkout.gitDir.startsWith("/") ||
+    (checkout.userCheckout !== undefined && !checkout.userCheckout.startsWith("/"))) {
     return reject("invalid-message");
   }
   if (effect.result) return "repository" in effect.result && effect.result.repository === checkout.repository &&
-    effect.result.gitDir === checkout.gitDir ? ok(undefined) : reject("invalid-message");
+    effect.result.gitDir === checkout.gitDir && effect.result.userCheckout === checkout.userCheckout
+    ? ok(undefined) : reject("invalid-message");
   tx.finishGit(id, checkout);
   tx.setCheckout(effect.request.taskId, checkout);
   tx.appendEvent({ kind: "checkout-fetched", taskId: effect.request.taskId, at: options.clock.now() });

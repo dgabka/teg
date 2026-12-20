@@ -85,6 +85,8 @@ Pi can reuse configured credentials. [Model restoration](https://github.com/eare
 
 Through its library interface, with no `network.allowedDomains` and with `allowAllUnixSockets` set, the runtime confined writes to the allowed directory and denied the listed reads. The network stayed open and Unix sockets stayed reachable. Its command-line tool always restricts the network. An interactive Pi started inside it in a Rex block, reported program status and produced no resume record, and its `!` commands were confined. With the home directory denied and only the checkouts re-allowed, the home listed nothing but the checkouts, a checkout stayed readable and read-only, and Pi ran with a separate `--agent-dir`.
 
+On Linux, 0.0.84 masks a read-denied directory with a writable tmpfs, even when the path is also denied writes. A write to the masked home may succeed inside that temporary filesystem; it cannot change the host home. Its private `/dev` also remains usable for standard devices such as `/dev/null`.
+
 With no network settings at all, the runtime on Linux left the network open and refused every Unix socket connection, including one to the Rex server. With `allowAllUnixSockets`, a sandboxed process connected to the Rex server socket. A descriptor inherited from the launching process stayed usable inside the sandbox: an extension in an interactive Pi exchanged messages with its launcher over it. The extension had to use `fs` reads and writes on the descriptor. Wrapping it in `net.Socket` wrote nothing under Pi's Bun runtime.
 
 Chromium rendered a page inside that sandbox only with `--no-sandbox` and a writable `TMPDIR`. Its own sandbox needs nested user namespaces, which the runtime blocks.

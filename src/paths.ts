@@ -9,6 +9,7 @@ export function tegPaths(root?: string) {
   if (!runtime || !isAbsolute(runtime)) throw new Error("An absolute runtime directory is required");
   const state = join(home, ".local", "state", "teg");
   return {
+    home,
     config: join(home, ".config", "teg"),
     state, record: join(state, "record.sqlite"),
     memory: join(home, ".local", "share", "teg"),
@@ -16,8 +17,12 @@ export function tegPaths(root?: string) {
   };
 }
 
+export function agentsDirectory(state: string): string {
+  return join(state, "agents");
+}
+
 export function agentDirectory(state: string, conversationId: string): string {
-  return join(state, "agents", conversationId);
+  return join(agentsDirectory(state), conversationId);
 }
 
 export function repositoryPaths(state: string, repository: string) {
@@ -32,6 +37,7 @@ export function repositoryPaths(state: string, repository: string) {
 export const programs = {
   launcher: fileURLToPath(new URL("./launcher/index.ts", import.meta.url)),
   extension: fileURLToPath(new URL("./extension/index.ts", import.meta.url)),
+  probe: fileURLToPath(new URL("./probe/index.ts", import.meta.url)),
 };
 
 export function testRootPrefix(directory = tmpdir()): string {

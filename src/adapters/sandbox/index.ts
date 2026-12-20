@@ -1,7 +1,12 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
+import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { LaunchSpec } from "../../protocol/index.ts";
 
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
+const literal = (path: string) => ({ path, literal: true as const });
+let active = false;
 
 export async function buildSandbox(spec: LaunchSpec, argv: string[], channelEnv: Record<string, string>) {
   // Without network settings the runtime blocks Unix sockets on Linux only.
@@ -17,9 +22,28 @@ export async function buildSandbox(spec: LaunchSpec, argv: string[], channelEnv:
     env[variable] = value;
     return `${quote(name)}="$${variable}"`;
   });
-  const command = await SandboxManager.wrapWithSandbox(
-    ["exec env -i --", ...assignments, ...argv.map(quote)].join(" "), "sh",
-    { filesystem: { allowWrite: [{ path: spec.agentDir, literal: true }], denyWrite: [], denyRead: [] } },
-  );
-  return { command, env, cleanup: () => SandboxManager.cleanupAfterCommand() };
+  const { hidden, readOnly, writable, writeProtected, localSockets } = spec.confinement;
+  const runtimeDefaults = ["/tmp/claude", "/private/tmp/claude", join(homedir(), ".npm/_logs"), join(homedir(), ".claude/debug")];
+  // 0.0.84 leaves TCP open only when allowedDomains is absent, despite its type requiring the list.
+  const network = { allowAllUnixSockets: localSockets, deniedDomains: [] as string[] } as SandboxRuntimeConfig["network"];
+  // Runtime configuration and cleanup are process-global. Never overlap two policies.
+  if (active) throw new Error("A sandbox is already active in this process");
+  active = true;
+  const cleanup = () => {
+    try { SandboxManager.cleanupAfterCommand(); }
+    finally { active = false; }
+  };
+  try {
+    SandboxManager.updateConfig({ network, filesystem: {
+      allowRead: readOnly.map(literal), denyRead: hidden.map(literal), allowWrite: writable.map(literal),
+      denyWrite: [...readOnly, ...writeProtected, ...runtimeDefaults].map(literal),
+    } });
+    const command = await SandboxManager.wrapWithSandbox(
+      ["exec env -i --", ...assignments, ...argv.map(quote)].join(" "), "sh",
+    );
+    return { command, env, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }

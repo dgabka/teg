@@ -11,7 +11,7 @@ export type Agent = LaunchIdentity & {
 };
 export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionId: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
-export type Checkout = { repository: string; gitDir: string };
+export type Checkout = { repository: string; gitDir: string; userCheckout?: string };
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;

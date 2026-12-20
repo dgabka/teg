@@ -32,6 +32,23 @@ async function exists(path: string) {
   });
 }
 
+export function disposableWorkspaceProbeCommands(workspace: string, upstream: string, source: string) {
+  const command = (name: string, args: string[], exit = 0, output?: string) => {
+    const argv: [string, ...string[]] = ["git", "-C", workspace, "-c", "user.name=Teg probe",
+      "-c", "user.email=probe@example.invalid", "-c", "core.hooksPath=/dev/null", ...args];
+    return { name, argv, exit, output };
+  };
+  return [
+    command("git config denied", ["config", "--local", "teg.probe", "canary"], 4, "could not write config file"),
+    command("git commit", ["commit", "--allow-empty", "-m", "probe"]),
+    command("git rebase conflicts", ["rebase", upstream], 1, "CONFLICT"),
+    command("git rebase abort", ["rebase", "--abort"]),
+    command("git stash", ["stash", "push", "--include-untracked"], 0, "Saved working directory"),
+    command("git gc", ["gc"]),
+    command("git fetch", ["fetch", "--no-auto-gc", "--", source, "HEAD"]),
+  ];
+}
+
 export const git: Git = {
   async identify(address) {
     const local = localPath(address, process.cwd());
@@ -66,6 +83,8 @@ export const git: Git = {
         await rm(temporary, { recursive: true, force: true });
       }
     }
+    // A real directory lets the sandbox bind it read-only without creating a host-side stub.
+    await mkdir(join(gitDir, "hooks"), { recursive: true });
     await run([`--git-dir=${gitDir}`, "fetch", "--no-tags", "--no-recurse-submodules", "--",
       source, "+refs/*:refs/teg-source/*"]);
   },

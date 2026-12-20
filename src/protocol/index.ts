@@ -22,6 +22,11 @@ export const messages = {
     agentDir: absolutePath,
     workspace: Type.Optional(Type.Object({ path: absolutePath, gitDir: absolutePath }, exact)),
     confinement: Type.Object({
+      hidden: Type.Array(absolutePath),
+      readOnly: Type.Array(absolutePath),
+      writable: Type.Array(absolutePath),
+      writeProtected: Type.Array(absolutePath),
+      localSockets: Type.Boolean(),
       env: Type.Record(Type.String({ pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }), Type.String({ pattern: "^[^\\u0000]*$" }), exact),
     }, exact),
   }, exact),

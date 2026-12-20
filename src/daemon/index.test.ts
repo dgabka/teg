@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { test } from "node:test";
-import { programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
+import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
 import { lines, messages, receive } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
@@ -14,7 +14,7 @@ const roles = new Map([["engineer", { env: {} }]]);
 
 function options(paths: ReturnType<typeof testPaths>) {
   return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket,
-    state: paths.state, recordPath: paths.record };
+    state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state) };
 }
 
 test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {

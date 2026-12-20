@@ -24,6 +24,7 @@ async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: La
   // Node's extra stdio pipe is a full-duplex socket pair on Unix.
   const pi = spawn("sh", ["-c", `exec ${sandbox.command}`], {
     stdio: ["inherit", "inherit", "inherit", "pipe"], env: sandbox.env,
+    cwd: spec.workspace?.path ?? spec.agentDir,
   });
   const exit = once(pi, "exit");
   const channel = pi.stdio[channelFd];

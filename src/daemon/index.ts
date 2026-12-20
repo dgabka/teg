@@ -3,11 +3,11 @@ import { once } from "node:events";
 import { lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { git } from "../adapters/git/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import type { CreateTask, Host, Kernel, KernelOptions, Launch } from "../kernel/index.ts";
-import { agentDirectory, programs, repositoryPaths } from "../paths.ts";
+import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   encode, lines, messages, ProtocolError, receive, sameLaunch, version,
@@ -108,7 +108,8 @@ async function listenForLauncher(path: string, kernel: Kernel) {
   };
 }
 
-type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession"> & Partial<Pick<KernelOptions, "clock" | "newId">> & {
+type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "userCheckouts"> &
+  Partial<Pick<KernelOptions, "clock" | "newId">> & {
   state: string;
   recordPath: string;
   launcherSocket: string;
@@ -120,6 +121,7 @@ export async function startDaemon(options: DaemonOptions) {
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
     ...options, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
+    agentsDirectory: agentsDirectory(options.state),
     agentDirectory: id => agentDirectory(options.state, id),
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
   });
@@ -143,7 +145,8 @@ export async function startDaemon(options: DaemonOptions) {
               const { repository, source } = await git.identify(effect.source);
               const { gitDir } = repositoryPaths(options.state, repository);
               await git.fetchCheckout({ source, gitDir });
-              result = kernel.checkoutFetched(effect.id, { repository, gitDir });
+              result = kernel.checkoutFetched(effect.id, { repository, gitDir,
+                ...(isAbsolute(source) ? { userCheckout: source } : {}) });
               break;
             }
             case "create-workspace":

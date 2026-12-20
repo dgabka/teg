@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { identitySchema, messages, validate, version } from "../../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
 import type { Task, Tx, Workspace } from "../../record/index.ts";
@@ -7,7 +8,10 @@ import { planWorkspace, requestWorkspace } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
 export type KernelOptions = {
-  roles: ReadonlyMap<string, { env: Record<string, string> }>;
+  roles: ReadonlyMap<string, { env: Record<string, string>; localSockets?: boolean }>;
+  home: string;
+  userCheckouts?: readonly string[];
+  agentsDirectory: string;
   clock: Clock;
   newId: () => string;
   agentDirectory: (conversationId: string) => string;
@@ -34,11 +38,21 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
-    const spec: LaunchSpec = { sessionId, agentDir, confinement: { env: { ...role.env, HOME: agentDir } } };
+    const confinement: LaunchSpec["confinement"] = {
+      env: { ...role.env, HOME: agentDir, TMPDIR: agentDir },
+      hidden: [options.home, options.agentsDirectory],
+      readOnly: [...(options.userCheckouts ?? [])], writable: [agentDir], writeProtected: [],
+      localSockets: role.localSockets === true,
+    };
+    const spec: LaunchSpec = { sessionId, agentDir, confinement };
     if (task?.checkout) {
       const workspace = planWorkspace(task, task.checkout, identity.agentId, options);
       initial = { task, workspace };
       spec.workspace = { path: workspace.path, gitDir: workspace.gitDir };
+      const { userCheckout } = task.checkout;
+      if (userCheckout && !confinement.readOnly.includes(userCheckout)) confinement.readOnly.push(userCheckout);
+      confinement.writable.push(workspace.path, workspace.gitDir);
+      confinement.writeProtected.push(join(workspace.gitDir, "config"), join(workspace.gitDir, "hooks"));
     }
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
     tx.insertAgent({ ...identity, role: roleName, spec, state: "starting", blockId: null });
