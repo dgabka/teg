@@ -1,0 +1,54 @@
+import { encode, maxFrameBytes, messages, validate, version } from "../../protocol/index.ts";
+import type { LaunchIdentity } from "../../protocol/index.ts";
+import type { Tx } from "../../record/index.ts";
+import type { Clock } from "../ports.ts";
+import { launch } from "./launch.ts";
+import type { KernelOptions } from "./launch.ts";
+import { ok, reject } from "./result.ts";
+import { planWorkspace } from "./task.ts";
+
+export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions) {
+  const task = tx.task(taskId);
+  if (!task || task.attemptId !== null || (task.source !== null && !task.checkout)) return reject("invalid-message");
+  // The launch specification is immutable, including the Task's Workspace grant.
+  const idle = tx.idleAgents(task.role).find(agent => {
+    if (!connected.includes(agent.agentId)) return false;
+    if (!task.checkout) return agent.spec.workspace === undefined;
+    const workspace = tx.workspaceIntent(agent.agentId, task.checkout.repository);
+    return workspace?.branch === planWorkspace(task, task.checkout, agent.agentId, options).branch &&
+      workspace.path === agent.spec.workspace?.path && workspace.gitDir === agent.spec.workspace?.gitDir;
+  });
+  const selected = idle ? ok(idle) : launch(tx, { taskId }, options, false);
+  if (!selected.ok) return selected;
+  const { agentId } = selected.value;
+  const attempt = { id: options.newId(), taskId, agentId };
+  const message = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
+    attemptId: attempt.id, workspace: tx.agent(agentId)!.spec.workspace?.path ?? null, instructions: task.instructions });
+  if (Buffer.byteLength(encode(message)) - 1 > maxFrameBytes) return reject("invalid-message");
+  tx.assignTask(attempt);
+  tx.requestMessage(agentId, message);
+  tx.appendEvent({ kind: "task-assigned", taskId, agentId, at: options.clock.now() });
+  return ok(attempt);
+}
+
+export function messageSent(tx: Tx, identity: LaunchIdentity, messageId: string, clock: Clock) {
+  const message = tx.message(messageId);
+  if (tx.agent(identity.agentId)?.launchNumber !== identity.launchNumber) return reject("launch-mismatch");
+  if (message?.agentId !== identity.agentId) return reject("invalid-message");
+  if (!message.requested) return ok(undefined);
+  const at = clock.now();
+  tx.markMessageSent(messageId, at);
+  tx.appendEvent({ ...identity, messageId, kind: "message-sent", at });
+  return ok(undefined);
+}
+
+export function acknowledgeMessage(tx: Tx, identity: LaunchIdentity, messageId: string, clock: Clock) {
+  const message = tx.message(messageId);
+  if (tx.agent(identity.agentId)?.launchNumber !== identity.launchNumber) return reject("launch-mismatch");
+  if (message?.agentId !== identity.agentId || message.sentAt === null) return reject("invalid-message");
+  if (message.acknowledgedAt !== null) return ok(undefined);
+  const at = clock.now();
+  tx.acknowledgeMessage(messageId, at);
+  tx.appendEvent({ ...identity, messageId, kind: "message-acknowledged", at });
+  return ok(undefined);
+}

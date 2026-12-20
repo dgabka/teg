@@ -1,3 +1,4 @@
+import { maxFrameBytes } from "../../protocol/index.ts";
 import type { Checkout, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
@@ -8,7 +9,9 @@ export type CreateTask = { role: string; repositories?: readonly string[]; instr
 export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
   const { role, repositories = [], instructions, startCommit = null } = input;
   const source = repositories[0] ?? null;
-  if (!options.roles.has(role) || repositories.length > 1 ||
+  // Reserve room in the Task frame for the Workspace and IDs, after JSON escaping.
+  if (typeof instructions !== "string" || Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2 ||
+    !options.roles.has(role) || repositories.length > 1 ||
     (source === null ? startCommit !== null : !source || source.includes("\0") ||
       startCommit === null || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit))) return reject("invalid-message");
   const id = options.newId();

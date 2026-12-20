@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +12,7 @@ import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { fakeClock, fakeModelLogin, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+import { bareRepository, fakeClock, fakeModelLogin, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
 
@@ -144,6 +145,78 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
     assert.equal(daemon.agent(agentId)?.launchNumber, launchNumber);
     assert.equal(daemon.agent(agentId)?.blockId, blockId);
   } finally { await daemon.close(); }
+});
+
+test("creating a Task starts a hidden Specialist and acknowledges it only after Conversation persistence", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const endpoint = await startScriptedModel(["Task received"]);
+  t.after(() => endpoint.close());
+  const { paths } = rex;
+  const rexSession = await rex.createSession("teg-test");
+  const { source, first } = await bareRepository(paths.root);
+  const roles = new Map([["engineer", { env: {
+    PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1",
+  } }]]);
+  const { modelLogin } = fakeModelLogin(async ({ agentDirs }) => {
+    const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+    const expires = Date.now() + 3_600_000;
+    for (const dir of agentDirs) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
+        type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
+      } }));
+      await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl: endpoint.url } } }));
+      await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse" }));
+    }
+    return { expires };
+  });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, host: rex.host, modelLogin });
+  const record = openRecord(paths.record);
+  try {
+    const instructions = "Describe what is in file.txt without editing it.";
+    const task = await daemon.createTask({ role: "engineer", repositories: [source], startCommit: first, instructions });
+    assert.ok(task.ok);
+    const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!);
+    assert.ok(attempt);
+    const agent = daemon.agent(attempt.agentId)!;
+    const [block, ...extra] = await rex.listBlocks(rexSession);
+    assert.deepEqual(extra, []);
+    assert.equal(block.block_id, agent.blockId);
+    assert.equal(block.placement, "detached");
+    assert.equal(block.window_id ?? null, null);
+
+    const deadline = Date.now() + 8000;
+    for (;;) {
+      const ack = record.events().find(event => event.kind === "message-acknowledged");
+      if (ack && "messageId" in ack) {
+        // Observe the file synchronously on the first observation of the committed acknowledgement.
+        const files = readdirSync(join(agent.spec.agentDir, "sessions"), { recursive: true, encoding: "utf8" });
+        const [file, ...others] = files.filter(path => path.endsWith(".jsonl"));
+        assert.ok(file);
+        assert.deepEqual(others, []);
+        const entries = readFileSync(join(agent.spec.agentDir, "sessions", file), "utf8").trimEnd().split("\n")
+          .map(line => JSON.parse(line));
+        const stored = entries.filter(entry => entry.type === "custom_message" && entry.details?.id === ack.messageId);
+        assert.equal(stored.length, 1);
+        assert.ok(stored[0].content.includes(instructions));
+        break;
+      }
+      assert.ok(Date.now() < deadline, "the kernel did not record the acknowledgement");
+      await delay(20);
+    }
+    assert.ok(endpoint.requests[0]?.body.includes(instructions));
+    assert.ok(endpoint.requests[0].body.includes(task.value));
+    assert.ok(endpoint.requests[0].body.includes(attempt.id));
+    assert.ok(endpoint.requests[0].body.includes(agent.spec.workspace!.path));
+    assert.equal(daemon.agent(attempt.agentId)?.state, "working");
+  } finally {
+    record.close();
+    await daemon.close();
+  }
 });
 
 test("a stale launcher exits without starting Pi or creating its Conversation directory", {

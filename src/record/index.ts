@@ -1,9 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import type { LaunchIdentity, LaunchSpec, SandboxProbeResult } from "../protocol/index.ts";
+import type { LaunchIdentity, LaunchSpec, SandboxProbeResult, TaskMessage } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
 import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
 import { modelTokens } from "./migrations/004-model-tokens.ts";
+import { taskMessages } from "./migrations/005-task-messages.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -14,7 +15,7 @@ export type Agent = LaunchIdentity & {
   role: string;
   provider: ModelProvider;
   modelExpires: number | null;
-  state: "starting" | "idle";
+  state: "starting" | "idle" | "working";
   spec: LaunchSpec;
   blockId: string | null;
 };
@@ -24,8 +25,10 @@ export type Checkout = { repository: string; gitDir: string; userCheckout?: stri
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;
-  startCommit: string | null; resultCommit: string | null; checkout: Checkout | null;
+  startCommit: string | null; resultCommit: string | null; checkout: Checkout | null; attemptId: string | null;
 };
+export type Attempt = { id: string; taskId: string; agentId: string };
+export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string; message: TaskMessage };
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string };
 export type CreateWorkspaceEffect = Workspace & {
   kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
@@ -33,9 +36,10 @@ export type CreateWorkspaceEffect = Workspace & {
 };
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect;
 type Event = { at: number } & (
-  | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" })
+  | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
   | { kind: "task-created" | "checkout-fetched"; taskId: string }
-  | { kind: "workspace-requested" | "workspace-created"; taskId: string; agentId: string }
+  | { kind: "workspace-requested" | "workspace-created" | "task-assigned"; taskId: string; agentId: string }
+  | (LaunchIdentity & { kind: "message-send-requested" | "message-sent" | "message-acknowledged"; messageId: string })
   | { kind: "sandbox-probe-requested" | "sandbox-probe-finished"; probeId: string }
   | { kind: "model-token-requested" | "model-token-issued"; modelEffectId: string }
   | { kind: "model-token-failed"; modelEffectId: string; error: string }
@@ -54,8 +58,11 @@ export function openRecord(path: string) {
       throw error;
     }
   }
+  const assigned = `EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.id = t.attempt_id WHERE a.agent_id = agents.id)`;
   function agent(id: string): Agent | undefined {
-    const row = db.prepare(`SELECT id AS agentId, role, state, provider, model_expires AS modelExpires, launch_number AS launchNumber,
+    const row = db.prepare(`SELECT id AS agentId, role,
+      CASE WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state,
+      provider, model_expires AS modelExpires, launch_number AS launchNumber,
       conversation_id, launch_spec, block_id AS blockId FROM agents WHERE id = ?`).get(id) as
       (Omit<Agent, "spec"> & { conversation_id: string; launch_spec: string }) | undefined;
     if (!row) return;
@@ -64,9 +71,19 @@ export function openRecord(path: string) {
   }
   function task(id: string): Task | undefined {
     const row = db.prepare(`SELECT id, role, source, instructions, start_commit AS startCommit,
-      result_commit AS resultCommit, checkout FROM tasks WHERE id = ?`).get(id) as
+      result_commit AS resultCommit, checkout, attempt_id AS attemptId FROM tasks WHERE id = ?`).get(id) as
       (Omit<Task, "checkout"> & { checkout: string | null }) | undefined;
     if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
+  }
+  function attempt(id: string): Attempt | undefined {
+    const row = db.prepare("SELECT id, task_id AS taskId, agent_id AS agentId FROM attempts WHERE id = ?").get(id);
+    if (row) return { ...row } as Attempt;
+  }
+  function message(id: string) {
+    const row = db.prepare(`SELECT agent_id AS agentId, message, requested, sent_at AS sentAt,
+      acknowledged_at AS acknowledgedAt FROM messages WHERE id = ?`).get(id) as
+      { agentId: string; message: string; requested: number; sentAt: number | null; acknowledgedAt: number | null } | undefined;
+    if (row) return { ...row, message: JSON.parse(row.message) as TaskMessage };
   }
   function workspaceIntent(agentId: string, repository: string) {
     const row = db.prepare("SELECT result FROM git_effects WHERE agent_id = ? AND repository = ?")
@@ -96,7 +113,28 @@ export function openRecord(path: string) {
     return "error" in JSON.parse(row.result as string) ? "failed" : "ready";
   }
   const tx = {
-    agent, task, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    agent, task, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    idleAgents(role: string) {
+      return (db.prepare(`SELECT id FROM agents WHERE role = ? AND state = 'idle' AND NOT ${assigned} ORDER BY rowid`)
+        .all(role) as { id: string }[]).map(({ id }) => agent(id)!);
+    },
+    assignTask(attempt: Attempt) {
+      db.prepare("INSERT INTO attempts (id, task_id, agent_id) VALUES (?, ?, ?)").run(attempt.id, attempt.taskId, attempt.agentId);
+      db.prepare("UPDATE tasks SET attempt_id = ? WHERE id = ?").run(attempt.id, attempt.taskId);
+    },
+    requestMessage(agentId: string, message: TaskMessage) {
+      db.prepare("INSERT INTO messages (id, agent_id, message) VALUES (?, ?, ?)").run(message.id, agentId, JSON.stringify(message));
+    },
+    resendMessages(agentId: string) {
+      return db.prepare(`UPDATE messages SET requested = 1 WHERE agent_id = ? AND acknowledged_at IS NULL AND requested = 0
+        RETURNING id`).all(agentId) as { id: string }[];
+    },
+    markMessageSent(id: string, at: number) {
+      db.prepare("UPDATE messages SET requested = 0, sent_at = ? WHERE id = ?").run(at, id);
+    },
+    acknowledgeMessage(id: string, at: number) {
+      db.prepare("UPDATE messages SET requested = 0, acknowledged_at = ? WHERE id = ?").run(at, id);
+    },
     requestModelToken(effect: ModelTokenEffect) {
       db.prepare("INSERT INTO model_effects (id, provider, targets, block_effect_id) VALUES (?, ?, ?, ?)")
         .run(effect.id, effect.provider, JSON.stringify(effect.targets), effect.blockEffectId);
@@ -125,7 +163,7 @@ export function openRecord(path: string) {
     finishSandboxProbe(id: string, result: SandboxProbeResult) {
       db.prepare("UPDATE sandbox_probes SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
-    insertTask(task: Task) {
+    insertTask(task: Omit<Task, "attemptId">) {
       db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit)
         VALUES (?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit);
     },
@@ -171,11 +209,12 @@ export function openRecord(path: string) {
       db.prepare("UPDATE agents SET state = 'idle' WHERE id = ?").run(agentId);
     },
     appendEvent(event: Event) {
-      db.prepare(`INSERT INTO events (agent_id, task_id, launch_number, probe_id, model_effect_id, error, kind, at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      db.prepare(`INSERT INTO events (agent_id, task_id, launch_number, probe_id, model_effect_id, message_id, error, kind, at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run("agentId" in event ? event.agentId : null, "taskId" in event ? event.taskId : null,
           "launchNumber" in event ? event.launchNumber : null, "probeId" in event ? event.probeId : null,
-          "modelEffectId" in event ? event.modelEffectId : null, "error" in event ? event.error : null, event.kind, event.at);
+          "modelEffectId" in event ? event.modelEffectId : null, "messageId" in event ? event.messageId : null,
+          "error" in event ? event.error : null, event.kind, event.at);
     },
   };
   type Tx = typeof tx;
@@ -185,8 +224,9 @@ export function openRecord(path: string) {
       if (version === 0) db.exec(initial);
       if (version === 0 || version === 1) db.exec(workspaces);
       if (version === 0 || version === 1 || version === 2) db.exec(sandboxProbes);
-      if (version === 0 || version === 1 || version === 2 || version === 3) db.exec(`${modelTokens}\nPRAGMA user_version = 4;`);
-      else if (version !== 4) throw new Error(`Unsupported Record schema: ${version}`);
+      if (version === 0 || version === 1 || version === 2 || version === 3) db.exec(modelTokens);
+      if (version === 0 || version === 1 || version === 2 || version === 3 || version === 4) db.exec(`${taskMessages}\nPRAGMA user_version = 5;`);
+      else if (version !== 5) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -194,7 +234,9 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE attempt_id IS NULL AND (source IS NULL OR checkout IS NOT NULL)
+      ORDER BY rowid`).all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     pendingEffects: () => [
       ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)
@@ -205,9 +247,12 @@ export function openRecord(path: string) {
         .all().map(row => ({ ...row }) as CreateBlockEffect),
       ...db.prepare("SELECT request FROM git_effects WHERE result IS NULL ORDER BY rowid")
         .all().map(row => JSON.parse(row.request as string) as GitEffect),
+      ...db.prepare("SELECT id, agent_id AS agentId, message FROM messages WHERE requested = 1 ORDER BY rowid")
+        .all().map(row => ({ kind: "send-message", ...row, message: JSON.parse(row.message as string) }) as SendMessageEffect),
     ],
     events: () => db.prepare(`SELECT kind, agent_id AS agentId, task_id AS taskId,
-      launch_number AS launchNumber, probe_id AS probeId, model_effect_id AS modelEffectId, error, at FROM events ORDER BY sequence`)
+      launch_number AS launchNumber, probe_id AS probeId, model_effect_id AS modelEffectId, message_id AS messageId,
+      error, at FROM events ORDER BY sequence`)
       .all().map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as Event),
     close: () => db.close(),
   };

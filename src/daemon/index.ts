@@ -12,7 +12,7 @@ import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandb
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
-  encode, lines, messages, ProtocolError, receive, sameLaunch, version,
+  decode, encode, lines, messages, ProtocolError, receive, sameLaunch, version,
 } from "../protocol/index.ts";
 import type { Hello, LaunchIdentity, RejectionReason } from "../protocol/index.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
@@ -22,19 +22,23 @@ function crash(error: unknown): never {
   process.exit(1);
 }
 
-async function handle(socket: Socket, kernel: Kernel, connected: Set<string>) {
+type Connection = { identity: LaunchIdentity; socket: Socket; ready: boolean; delivery?: Promise<void> };
+
+async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>) {
   const reader = lines(socket.iterator({ destroyOnReturn: false }));
   const reject = (reason: RejectionReason) => {
     if (socket.writable) socket.end(encode({ version, kind: "reject", reason }));
   };
-  let request: LaunchIdentity;
+  let connection: Connection;
   let hello: Hello;
   try {
-    request = await receive(messages.launchRequest, reader);
+    const { agentId, launchNumber } = await receive(messages.launchRequest, reader);
+    const request = { agentId, launchNumber };
     const launch = kernel.launchSpec(request);
     if (!launch.ok) { reject(launch.reason); return; }
     if (connected.has(request.agentId)) { reject("launch-mismatch"); return; }
-    connected.add(request.agentId);
+    connection = { identity: request, socket, ready: false };
+    connected.set(request.agentId, connection);
     socket.once("close", () => connected.delete(request.agentId));
     socket.write(encode({ version, kind: "launch-spec", ...launch.value }));
     hello = await receive(messages.hello, reader);
@@ -48,7 +52,21 @@ async function handle(socket: Socket, kernel: Kernel, connected: Set<string>) {
   if (!result.ok) { reject(result.reason); return; }
   socket.setTimeout(0);
   socket.write(encode({ ...hello, kind: "hello-reply" }));
-  if (!(await reader.next()).done) reject("invalid-message");
+  connection.ready = true;
+  try {
+    await runEffects();
+    for await (const line of reader) {
+      const ack = decode(messages.messageAck, line);
+      // An Agent can reply before the write callback has recorded the send.
+      await connection.delivery;
+      if (socket.destroyed) return;
+      const result = kernel.acknowledgeMessage(connection.identity, ack.id);
+      if (!result.ok) { reject(result.reason); return; }
+    }
+  } catch (error) {
+    if (!(error instanceof ProtocolError)) throw error;
+    reject("invalid-message");
+  }
 }
 
 async function staleSocket(path: string): Promise<boolean> {
@@ -68,9 +86,9 @@ async function staleSocket(path: string): Promise<boolean> {
   return after.dev === before.dev && after.ino === before.ino;
 }
 
-async function listenForLauncher(path: string, kernel: Kernel) {
+async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
   const sockets = new Set<Socket>();
-  const connected = new Set<string>();
+  const connected = new Map<string, Connection>();
   const server = createServer(socket => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
@@ -85,7 +103,7 @@ async function listenForLauncher(path: string, kernel: Kernel) {
     };
     socket.on("error", connectionError);
     socket.setTimeout(10_000, () => socket.destroy());
-    void handle(socket, kernel, connected).catch(error => {
+    void handle(socket, kernel, connected, runEffects).catch(error => {
       if (error instanceof ProtocolError) socket.destroy();
       else connectionError(error);
     });
@@ -104,7 +122,11 @@ async function listenForLauncher(path: string, kernel: Kernel) {
   server.on("error", crash);
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
-    running: () => [...connected],
+    running: () => [...connected.keys()],
+    deliveryChannel(agentId: string) {
+      const connection = connected.get(agentId);
+      if (connection?.ready && connection.socket.writable && !connection.socket.destroyed) return connection;
+    },
     async close() {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -139,13 +161,19 @@ export async function startDaemon(options: DaemonOptions) {
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
   });
   let effects = Promise.resolve();
-  function runEffects() {
+  let closing = false;
+  function runEffects(): Promise<void> {
+    if (closing) return effects;
     effects = effects.then(async () => {
-      // Leave launch effects pending for the next start if this sandbox failed.
-      const runnableEffects = () => record.pendingEffects().filter(effect =>
-        effect.kind === "fetch-checkout" || kernel.launchesAllowed());
-      let pending = runnableEffects();
-      while (pending.length) {
+      for (;;) {
+        if (kernel.launchesAllowed()) {
+          const connected = listener.running().filter(id => listener.deliveryChannel(id));
+          for (const id of record.readyTasks()) kernel.dispatch(id, connected);
+        }
+        // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
+        const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" ||
+          (kernel.launchesAllowed() && (effect.kind !== "send-message" || listener.deliveryChannel(effect.agentId))));
+        if (!pending.length) return;
         for (const effect of pending) {
           let result;
           switch (effect.kind) {
@@ -176,16 +204,31 @@ export async function startDaemon(options: DaemonOptions) {
             case "create-workspace":
               result = kernel.workspaceCreated(effect.id, await git.createWorkspace(effect));
               break;
+            case "send-message": {
+              const connection = listener.deliveryChannel(effect.agentId);
+              if (!connection) continue;
+              const { socket, identity } = connection;
+              connection.delivery = (async () => {
+                const sent = await new Promise<boolean>(resolve => socket.write(encode(effect.message), error => resolve(!error)));
+                if (!sent) { socket.destroy(); return; }
+                if (listener.deliveryChannel(effect.agentId) !== connection) return;
+                const result = kernel.messageSent(identity, effect.id);
+                if (!result.ok) throw new Error(`send-message result rejected: ${result.reason}`);
+              })();
+              await connection.delivery;
+              connection.delivery = undefined;
+              continue;
+            }
           }
           if (!result.ok) throw new Error(`${effect.kind} result rejected: ${result.reason}`);
         }
-        pending = runnableEffects();
       }
     });
     return effects;
   }
+  let listener: Awaited<ReturnType<typeof listenForLauncher>>;
   try {
-    const listener = await listenForLauncher(options.launcherSocket, kernel);
+    listener = await listenForLauncher(options.launcherSocket, kernel, runEffects);
     try {
       const intent = kernel.requestSandboxProbe();
       const outcome = await runStartupProbe(options.sandbox ?? sandbox, options.launcherSocket);
@@ -195,7 +238,6 @@ export async function startDaemon(options: DaemonOptions) {
       await listener.close();
       throw error;
     }
-    let closing = false;
     async function execute<T extends { ok: boolean }>(command: () => T) {
       if (closing) throw new Error("Daemon is closing");
       try {
@@ -215,6 +257,7 @@ export async function startDaemon(options: DaemonOptions) {
     return {
       agent: record.agent,
       task: record.task,
+      attempt: record.attempt,
       workspace: record.workspace,
       sandboxProbe: record.sandboxProbe,
       createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),

@@ -47,12 +47,20 @@ test("a Task naming two repositories leaves nothing in the Record", t => {
   assert.deepEqual(record.pendingEffects(), []);
 });
 
+test("instructions too large for the Task frame do not enter the Record", t => {
+  const { kernel, record } = setup(t, undefined, false);
+  assert.deepEqual(kernel.createTask({ role: "engineer", instructions: "\\".repeat(16_384) }),
+    { ok: false, reason: "invalid-message" });
+  assert.deepEqual(record.readyTasks(), []);
+  assert.deepEqual(record.events(), []);
+});
+
 test("launch waits for the recorded Workspace and reuses it for the same Agent and repository", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "effect-1",
     "task-2", "fetch-2"]);
   const task = kernel.createTask({ ...taskInput, repositories: ["/source"] });
   assert.ok(task.ok);
-  assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null });
+  assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null, attemptId: null });
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
   const checkout = { repository: "/source", gitDir: "/checkouts/source.git", userCheckout: "/source" };
@@ -113,6 +121,66 @@ test("a Task without a repository requests no Git effects", t => {
   assert.ok(kernel.launch({ taskId: "task-1" }).ok);
   assert.equal(record.agent("agent-1")?.spec.workspace, undefined);
   assert.equal(record.pendingEffects()[0]?.kind, "model-token");
+});
+
+test("dispatch assigns a ready Task to an idle Agent and records its message intent", t => {
+  const { kernel, record } = setup(t, [...launchIds, "task-1", "attempt-1", "message-1"]);
+  const launch = kernel.launch({ role: "engineer" });
+  assert.ok(launch.ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 3_600_042 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block:test").ok);
+  assert.ok(kernel.hello(launch.value).ok);
+  const task = kernel.createTask({ role: "engineer", instructions: "Make a plan" });
+  assert.ok(task.ok);
+  assert.ok(kernel.dispatch(task.value, [launch.value.agentId]).ok);
+  assert.equal(record.task(task.value)?.attemptId, "attempt-1");
+  assert.deepEqual(record.attempt("attempt-1"), { id: "attempt-1", taskId: task.value, agentId: "agent-1" });
+  assert.equal(record.agent("agent-1")?.state, "working");
+  assert.deepEqual(record.pendingEffects(), [{ kind: "send-message", id: "message-1", agentId: "agent-1",
+    message: { version: 1, kind: "task-message", id: "message-1", attemptId: "attempt-1", taskId: task.value,
+      workspace: null, instructions: "Make a plan" } }]);
+  assert.equal(kernel.dispatch(task.value, [launch.value.agentId]).ok, false);
+});
+
+test("hello re-requests only unacknowledged messages and acknowledgements belong to the current launch", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1"]);
+  assert.ok(kernel.createTask({ role: "engineer", instructions: "Make a plan" }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 3_600_042 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block:test").ok);
+  const identity = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.hello(identity).ok);
+  const [send] = record.pendingEffects();
+  assert.equal(send.kind, "send-message");
+  assert.equal(kernel.acknowledgeMessage(identity, send.id).ok, false);
+  assert.ok(kernel.messageSent(identity, send.id).ok);
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.ok(kernel.hello(identity).ok);
+  assert.deepEqual(record.pendingEffects(), [send]);
+  assert.equal(kernel.acknowledgeMessage({ ...identity, launchNumber: 2 }, send.id).ok, false);
+  assert.ok(kernel.messageSent(identity, send.id).ok);
+  assert.ok(kernel.acknowledgeMessage(identity, send.id).ok);
+  assert.ok(kernel.acknowledgeMessage(identity, send.id).ok);
+  assert.ok(kernel.hello(identity).ok);
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.equal(record.events().filter(event => event.kind === "message-acknowledged").length, 1);
+});
+
+test("dispatch rolls back the assignment and attempt when it cannot request delivery", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1",
+    "task-2", "agent-2", "b11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-2", "attempt-2", "message-1"]);
+  for (const id of ["task-1", "task-2"]) {
+    assert.deepEqual(kernel.createTask({ role: "engineer", instructions: "Make a plan" }), { ok: true, value: id });
+    if (id === "task-1") assert.ok(kernel.dispatch(id, []).ok);
+  }
+  const pending = record.pendingEffects();
+  const events = record.events();
+  assert.throws(() => kernel.dispatch("task-2", []), /UNIQUE constraint failed: messages.id/);
+  assert.equal(record.task("task-2")?.attemptId, null);
+  assert.equal(record.attempt("attempt-2"), undefined);
+  assert.equal(record.agent("agent-2"), undefined);
+  assert.deepEqual(record.pendingEffects(), pending);
+  assert.deepEqual(record.events(), events);
 });
 
 test("a provider without supported bearer tokens is refused before launch", t => {

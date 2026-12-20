@@ -48,7 +48,9 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     tx.startLaunch(identity);
   } else {
     const task = "taskId" in input ? tx.task(input.taskId) : undefined;
-    if ("taskId" in input && (!task || (task.source !== null && !task.checkout))) return reject("invalid-message");
+    if ("taskId" in input && (!task || task.attemptId !== null || (task.source !== null && !task.checkout))) {
+      return reject("invalid-message");
+    }
     const roleName = "role" in input ? input.role : task?.role;
     if (!roleName) return reject("invalid-message");
     const role = options.roles.get(roleName);
@@ -100,7 +102,11 @@ export function hello(tx: Tx, { agentId, launchNumber }: LaunchIdentity, clock: 
   if (agent.modelExpires === null) return reject("launch-mismatch");
   if (agent.state === "starting") {
     tx.setIdle(agentId);
-    tx.appendEvent({ agentId, launchNumber, kind: "agent-idle", at: clock.now() });
+    const kind = tx.agent(agentId)!.state === "working" ? "agent-working" : "agent-idle";
+    tx.appendEvent({ agentId, launchNumber, kind, at: clock.now() });
+  }
+  for (const { id } of tx.resendMessages(agentId)) {
+    tx.appendEvent({ kind: "message-send-requested", agentId, launchNumber, messageId: id, at: clock.now() });
   }
   return ok(undefined);
 }

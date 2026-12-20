@@ -71,6 +71,42 @@ test("two running Agents due before expiry share one renewal command", async t =
   } finally { await daemon.close(); }
 });
 
+test("the daemon sends a Task to the already connected idle Specialist", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { host, blocks } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host });
+  try {
+    const launch = await daemon.launch({ role: "engineer" });
+    assert.ok(launch.ok);
+    const launcher = createConnection(paths.launcherSocket);
+    const reader = lines(launcher);
+    launcher.write(encode({ ...launch.value, kind: "launch-request", version }));
+    await receive(messages.launchSpec, reader);
+    launcher.write(encode({ ...launch.value, kind: "hello", version }));
+    await receive(messages.helloReply, reader);
+    const delivery = receive(messages.taskMessage, reader).then(message => {
+      launcher.write(encode({ version, kind: "message-ack", id: message.id }));
+      // A subsequent invalid ID is rejected after the valid acknowledgement has been processed.
+      launcher.write(encode({ version, kind: "message-ack", id: "unknown" }));
+      return message;
+    });
+    const task = await daemon.createTask({ role: "engineer", instructions: "Make a plan" });
+    assert.ok(task.ok);
+    const message = await delivery;
+    assert.equal(message.taskId, task.value);
+    assert.equal(message.instructions, "Make a plan");
+    assert.equal(blocks.size, 1);
+    assert.equal(daemon.attempt(message.attemptId)?.agentId, launch.value.agentId);
+    assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
+    const record = openRecord(paths.record);
+    try { assert.notEqual(record.message(message.id)?.acknowledgedAt ?? null, null); }
+    finally { record.close(); }
+  } finally { await daemon.close(); }
+});
+
 test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);
@@ -137,19 +173,19 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   const { host } = fakeHost();
   const { source, first } = await bareRepository(root);
   const { gitDir, workspace } = repositoryPaths(paths.state, source);
-  const daemon = await startDaemon({ ...options(paths), host });
+  const daemon = await startDaemon({ ...options(paths), host, sandbox: fakeSandbox(async () => ["test probe failure"]) });
   const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: first });
   await daemon.close();
   assert.ok(task.ok);
 
-  const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "workspace-1"];
+  const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "workspace-1", "attempt-1", "message-1"];
   const record = openRecord(paths.record);
   try {
     const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
       newId: () => ids.shift()!, clock: fakeClock() });
     passStartupProbe(kernel);
-    assert.ok(kernel.launch({ taskId: task.value }).ok);
+    assert.ok(kernel.dispatch(task.value, []).ok);
   } finally { record.close(); }
   await assert.rejects(stat(workspace("agent-1")), { code: "ENOENT" });
 

@@ -57,9 +57,9 @@ test("a launch confines host access while the disposable Workspace can use Git",
   t.after(() => daemon.close());
   const task = await daemon.createTask({ role: "engineer", repositories: [checkout], instructions: "test", startCommit: first });
   assert.ok(task.ok);
-  const launch = await daemon.launch({ taskId: task.value });
-  assert.ok(launch.ok);
-  const spec = daemon.agent(launch.value.agentId)!.spec;
+  const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!);
+  assert.ok(attempt);
+  const spec = daemon.agent(attempt.agentId)!.spec;
   const { path: workspace, gitDir } = spec.workspace!;
   const hooks = join(gitDir, "hooks");
   const config = join(gitDir, "config");

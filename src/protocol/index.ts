@@ -3,8 +3,9 @@ import type { Static, TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 
 export const version = 1;
+const id = Type.String({ minLength: 1, maxLength: 256 });
 export const identitySchema = Type.Object({
-  agentId: Type.String({ minLength: 1, maxLength: 256 }),
+  agentId: id,
   launchNumber: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
 }, { additionalProperties: false });
 export type LaunchIdentity = Static<typeof identitySchema>;
@@ -32,6 +33,11 @@ export const messages = {
   }, exact),
   hello: Type.Object(launch("hello"), exact),
   helloReply: Type.Object(launch("hello-reply"), exact),
+  taskMessage: Type.Object({
+    version: Type.Literal(version), kind: Type.Literal("task-message"),
+    id, taskId: id, attemptId: id, workspace: Type.Union([absolutePath, Type.Null()]), instructions: Type.String(),
+  }, exact),
+  messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   rejection: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("reject"),
     reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
@@ -40,6 +46,8 @@ export const messages = {
 };
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
+export const agentDelivery = Type.Union([messages.taskMessage, messages.rejection]);
+export type TaskMessage = Static<typeof messages.taskMessage>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];
@@ -83,15 +91,16 @@ export function encode(message: object): string {
   return JSON.stringify(message) + "\n";
 }
 
+export const maxFrameBytes = 16 * 1024;
+
 export async function* lines(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
-  const maxBytes = 16 * 1024;
   const utf8 = new TextDecoder("utf-8", { fatal: true });
   let pending = Buffer.alloc(0);
   for await (const chunk of chunks) {
     const data = Buffer.concat([pending, chunk]);
     let start = 0;
     for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
-      if (end - start > maxBytes) throw new ProtocolError("Message too large");
+      if (end - start > maxFrameBytes) throw new ProtocolError("Message too large");
       let line: string;
       try { line = utf8.decode(data.subarray(start, end)); }
       catch { throw new ProtocolError("Invalid UTF-8"); }
@@ -99,7 +108,7 @@ export async function* lines(chunks: AsyncIterable<Buffer>): AsyncGenerator<stri
       start = end + 1;
     }
     pending = data.subarray(start);
-    if (pending.length > maxBytes) throw new ProtocolError("Message too large");
+    if (pending.length > maxFrameBytes) throw new ProtocolError("Message too large");
   }
   if (pending.length) throw new ProtocolError("Unterminated message");
 }

@@ -8,12 +8,12 @@ import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { programs } from "../paths.ts";
 import {
-  channelEnv, channelFd, encode, helloResponse, identitySchema, launchEnv, launchResponse,
+  agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
   lines, messages, receive, sameLaunch, validate, version,
 } from "../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
 
-async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
+async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: LaunchIdentity, spec: LaunchSpec) {
   await mkdir(spec.agentDir, { recursive: true, mode: 0o700 });
   const sandbox = await buildSandbox(spec, ["pi", "--agent-dir", spec.agentDir, "--session-id", spec.sessionId,
     "-ne", "-e", programs.extension], { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
@@ -31,18 +31,33 @@ async function runPi(socket: Socket, kernel: AsyncIterator<string>, identity: La
   let acknowledged = false;
   try {
     if (!(channel instanceof Duplex)) throw new Error("Missing duplex Pi descriptor");
+    const toPi = (message: object) =>
+      new Promise<void>((resolve, reject) => channel.write(encode(message), error => error ? reject(error) : resolve()));
     const relay = async () => {
       const extension = lines(channel);
       const hello = await receive(messages.hello, extension);
       socket.write(encode(hello));
       const reply = await receive(helloResponse, kernel);
       if (reply.kind === "hello-reply" && !sameLaunch(identity, reply)) throw new Error("Wrong launch in hello reply");
-      await new Promise<void>((resolve, reject) => channel.write(encode(reply), error => error ? reject(error) : resolve()));
+      await toPi(reply);
       if (reply.kind === "reject") throw new Error(`Hello rejected: ${reply.reason}`);
       acknowledged = true;
       socket.setTimeout(0);
-      const next = await kernel.next();
-      throw new Error(next.done ? "Kernel channel closed" : "Unexpected message from the kernel");
+      async function fromKernel() {
+        for await (const line of kernel) {
+          const message = decode(agentDelivery, line);
+          await toPi(message);
+          if (message.kind === "reject") throw new Error(`Kernel rejected a message: ${message.reason}`);
+        }
+        throw new Error("Kernel channel closed");
+      }
+      async function fromPi() {
+        for await (const line of extension) {
+          const ack = decode(messages.messageAck, line);
+          await new Promise<void>((resolve, reject) => socket.write(encode(ack), error => error ? reject(error) : resolve()));
+        }
+      }
+      await Promise.all([fromKernel(), fromPi()]);
     };
     await Promise.race([
       relay(),

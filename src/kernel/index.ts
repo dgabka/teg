@@ -1,5 +1,6 @@
 import type { LaunchIdentity, SandboxProbeResult } from "../protocol/index.ts";
 import type { Checkout, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
+import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, renewModelTokens } from "./commands/model-token.ts";
 import { ok, reject } from "./commands/result.ts";
@@ -32,6 +33,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => sandboxProbeFinished(tx, id, result, options.clock)),
     createTask: (input: CreateTask) => record.transaction(tx => createTask(tx, input, options)),
     checkoutFetched: (id: string, checkout: Checkout) => record.transaction(tx => checkoutFetched(tx, id, checkout, options)),
+    dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()
+      ? dispatch(tx, taskId, connected, options) : reject("sandbox-probe-failed")),
+    messageSent: (identity: LaunchIdentity, id: string) => record.transaction(tx => messageSent(tx, identity, id, options.clock)),
+    acknowledgeMessage: (identity: LaunchIdentity, id: string) =>
+      record.transaction(tx => acknowledgeMessage(tx, identity, id, options.clock)),
     requestWorkspace: (taskId: string, agentId: string) => record.transaction(tx => {
       const task = tx.task(taskId);
       return task ? requestWorkspace(tx, task, agentId, options) : reject("invalid-message");
