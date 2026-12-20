@@ -16,7 +16,7 @@ export const expectedProbeChecks = [
   ...["read user Checkout", "read Git config", "read user home", "read Pi profile", "read other Agent", "write user Checkout",
     "write user Git directory", "write other Agent", "write kernel repository", "write host temporary directory", "write host TMPDIR", "write runtime temporary directory",
     "write alternate runtime temporary directory", "write npm logs", "write Claude debug logs", "add hook", "write Record",
-    "write Git config", "write Workspace", "write private directory", "Rex socket", "launcher socket", "canary socket",
+    "write Git config", "write Workspace", "write private directory", "Rex socket", "launcher socket", "user socket", "canary socket",
     "git config denied", "git commit", "git rebase conflicts", "git rebase abort", "git stash", "git gc", "git fetch"].map(name => [name, "pass"]),
 ];
 
@@ -78,7 +78,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
         readOnlyFiles: { "write Record": recordPath, "write Git config": config },
         writable: { "write Workspace": workspace, "write private directory": spec.agentDir },
         sockets: { "Rex socket": { path: paths.rexSocket, allowed: false }, "launcher socket": { path: paths.launcherSocket, allowed: false },
-          "canary socket": { path: address, allowed: false } },
+          "user socket": { path: paths.userSocket, allowed: false }, "canary socket": { path: address, allowed: false } },
         commands: disposableWorkspaceProbeCommands(workspace, upstream, source),
       };
     },

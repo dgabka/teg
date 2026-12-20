@@ -82,7 +82,7 @@ async function staleSocket(path: string): Promise<boolean> {
   const before = await lstat(path);
   if (!before.isSocket()) return false;
   const probe = createConnection(path);
-  probe.setTimeout(1000, () => probe.destroy(new Error("Launcher socket probe timed out")));
+  probe.setTimeout(1000, () => probe.destroy(new Error("Socket probe timed out")));
   try {
     await once(probe, "connect");
     return false;
@@ -95,9 +95,8 @@ async function staleSocket(path: string): Promise<boolean> {
   return after.dev === before.dev && after.ino === before.ino;
 }
 
-async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
+async function listen(path: string, handleConnection: (socket: Socket) => Promise<void>) {
   const sockets = new Set<Socket>();
-  const connected = new Map<string, Connection>();
   const server = createServer(socket => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
@@ -112,7 +111,7 @@ async function listenForLauncher(path: string, kernel: Kernel, runEffects: () =>
     };
     socket.on("error", connectionError);
     socket.setTimeout(10_000, () => socket.destroy());
-    void handle(socket, kernel, connected, runEffects).catch(error => {
+    void handleConnection(socket).catch(error => {
       if (error instanceof ProtocolError) socket.destroy();
       else connectionError(error);
     });
@@ -129,6 +128,15 @@ async function listenForLauncher(path: string, kernel: Kernel, runEffects: () =>
     await bind();
   }
   server.on("error", crash);
+  return async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  };
+}
+
+async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
+  const connected = new Map<string, Connection>();
+  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects));
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
     running: () => [...connected.keys()],
@@ -136,11 +144,21 @@ async function listenForLauncher(path: string, kernel: Kernel, runEffects: () =>
       const connection = connected.get(agentId);
       if (connection?.ready && connection.socket.writable && !connection.socket.destroyed) return connection;
     },
-    async close() {
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-    },
+    close,
   };
+}
+
+function listenForUser(path: string, kernel: Kernel) {
+  return listen(path, async socket => {
+    try {
+      await receive(messages.statusRequest, lines(socket.iterator({ destroyOnReturn: false })));
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      if (socket.writable) socket.end(encode({ version, kind: "reject", reason: "invalid-message" }));
+      return;
+    }
+    socket.end(encode({ version, kind: "status-reply", ...kernel.status() }));
+  });
 }
 
 type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "userCheckouts"> &
@@ -148,6 +166,7 @@ type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "user
   state: string;
   recordPath: string;
   launcherSocket: string;
+  userSocket: string;
   host: Host;
   sandbox?: Sandbox;
   modelLogin?: ModelLogin;
@@ -247,13 +266,16 @@ export async function startDaemon(options: DaemonOptions) {
   let listener: Awaited<ReturnType<typeof listenForLauncher>>;
   try {
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects);
+    let closeUser: (() => Promise<void>) | undefined;
+    const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
     try {
+      closeUser = await listenForUser(options.userSocket, kernel);
       const intent = kernel.requestSandboxProbe();
-      const outcome = await runStartupProbe(options.sandbox ?? sandbox, options.launcherSocket);
+      const outcome = await runStartupProbe(options.sandbox ?? sandbox, options);
       if (!kernel.sandboxProbeFinished(intent.value, outcome).ok) throw new Error("Startup probe result rejected");
       await runEffects();
     } catch (error) {
-      await listener.close();
+      await closeSockets();
       throw error;
     }
     async function execute<T extends { ok: boolean }>(command: () => T) {
@@ -294,7 +316,7 @@ export async function startDaemon(options: DaemonOptions) {
         try {
           await effects;
         } finally {
-          try { await listener.close(); } finally { record.close(); }
+          try { await closeSockets(); } finally { record.close(); }
         }
       },
     };

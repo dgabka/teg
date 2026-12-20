@@ -16,13 +16,30 @@ const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) =
 const exact = { additionalProperties: false };
 const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+const commitId = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
 export const reportOutcome = Type.Object({
   attemptId: id,
   result: Type.Union([Type.Literal("done"), Type.Literal("failed"), Type.Literal("blocked")]),
   summary: Type.String({ minLength: 1, maxLength: 1000 }),
-  commit: Type.Optional(Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" })),
+  commit: Type.Optional(commitId),
+}, exact);
+const sandboxProbeResult = Type.Object({
+  runtimeVersion: Type.Union([Type.String(), Type.Null()]), failures: Type.Array(Type.String()),
 }, exact);
 export const messages = {
+  statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
+  statusReply: Type.Object({
+    version: Type.Literal(version), kind: Type.Literal("status-reply"),
+    tasks: Type.Array(Type.Object({
+      id, role: Type.String(), state: Type.Union([Type.Literal("open"), Type.Literal("done"), Type.Literal("failed")]),
+      agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
+      resultCommit: Type.Union([commitId, Type.Null()]),
+    }, exact)),
+    agents: Type.Array(Type.Object({
+      ...identitySchema.properties, state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working")]),
+    }, exact)),
+    probe: Type.Union([sandboxProbeResult, Type.Null()]),
+  }, exact),
   launchRequest: Type.Object(launch("launch-request"), exact),
   launchSpec: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
@@ -70,7 +87,8 @@ export type TaskMessage = Static<typeof messages.taskMessage>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];
-export type SandboxProbeResult = { runtimeVersion: string | null; failures: string[] };
+export type SandboxProbeResult = Static<typeof sandboxProbeResult>;
+export type Status = Omit<Static<typeof messages.statusReply>, "kind" | "version">;
 export const sandboxProbeCheck = Type.Object({
   name: Type.String({ minLength: 1 }),
   status: Type.Union([Type.Literal("pass"), Type.Literal("fail"), Type.Literal("masked")]),
@@ -112,24 +130,30 @@ export function encode(message: object): string {
 
 export const maxFrameBytes = 16 * 1024;
 
-export async function* lines(chunks: AsyncIterable<Buffer>): AsyncGenerator<string> {
+export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameBytes): AsyncGenerator<string> {
   const utf8 = new TextDecoder("utf-8", { fatal: true });
-  let pending = Buffer.alloc(0);
+  let pending: Buffer[] = [];
+  let size = 0;
   for await (const chunk of chunks) {
-    const data = Buffer.concat([pending, chunk]);
     let start = 0;
-    for (let end = data.indexOf(10); end !== -1; end = data.indexOf(10, start)) {
-      if (end - start > maxFrameBytes) throw new ProtocolError("Message too large");
+    for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+      const tail = chunk.subarray(start, end);
+      if (size + tail.length > limit) throw new ProtocolError("Message too large");
       let line: string;
-      try { line = utf8.decode(data.subarray(start, end)); }
+      try { line = utf8.decode(size ? Buffer.concat([...pending, tail], size + tail.length) : tail); }
       catch { throw new ProtocolError("Invalid UTF-8"); }
+      pending = [];
+      size = 0;
       yield line;
       start = end + 1;
     }
-    pending = data.subarray(start);
-    if (pending.length > maxFrameBytes) throw new ProtocolError("Message too large");
+    if (start < chunk.length) {
+      size += chunk.length - start;
+      if (size > limit) throw new ProtocolError("Message too large");
+      pending.push(chunk.subarray(start));
+    }
   }
-  if (pending.length) throw new ProtocolError("Unterminated message");
+  if (size) throw new ProtocolError("Unterminated message");
 }
 
 export async function receive<T extends TSchema>(schema: T, reader: AsyncIterator<string>): Promise<Static<T>> {

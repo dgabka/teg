@@ -14,6 +14,7 @@ export function tegPaths(root?: string) {
     state, record: join(state, "record.sqlite"),
     memory: join(home, ".local", "share", "teg"),
     launcherSocket: join(runtime, "teg.sock"),
+    userSocket: join(runtime, "teg-user.sock"),
   };
 }
 
@@ -44,6 +45,7 @@ export function repositoryPaths(state: string, repository: string) {
 }
 
 export const programs = {
+  cli: fileURLToPath(new URL("./cli/index.ts", import.meta.url)),
   launcher: fileURLToPath(new URL("./launcher/index.ts", import.meta.url)),
   extension: fileURLToPath(new URL("./extension/index.ts", import.meta.url)),
   probe: fileURLToPath(new URL("./probe/index.ts", import.meta.url)),

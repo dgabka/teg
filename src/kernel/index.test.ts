@@ -38,6 +38,24 @@ test("a failed startup probe is recorded and prevents a launch", t => {
   assert.equal(record.agent("agent-1"), undefined);
 });
 
+test("status reads Tasks, Agents and the latest startup probe without changing the Record", t => {
+  const { kernel, record } = setup(t, [...launchIds, "task-1", "probe-2"]);
+  assert.ok(kernel.launch({ role: "engineer" }).ok);
+  assert.ok(kernel.createTask({ role: "engineer", instructions: "Prepare a plan" }).ok);
+  const probe = kernel.requestSandboxProbe();
+  const result = { runtimeVersion: "0.0.84", failures: ["user socket"] };
+  assert.ok(kernel.sandboxProbeFinished(probe.value, result).ok);
+  const events = record.events();
+  const effects = record.pendingEffects();
+  assert.deepEqual(kernel.status(), {
+    tasks: [{ id: "task-1", state: "open", role: "engineer", agentId: null, attemptId: null, resultCommit: null }],
+    agents: [{ agentId: "agent-1", state: "starting", launchNumber: 1 }],
+    probe: result,
+  });
+  assert.deepEqual(record.events(), events);
+  assert.deepEqual(record.pendingEffects(), effects);
+});
+
 const commit = "1".repeat(40);
 const taskInput = { role: "engineer", instructions: "Make a change", startCommit: commit };
 

@@ -1,4 +1,4 @@
-import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult } from "../protocol/index.ts";
+import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
 import type { Checkout, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
@@ -24,6 +24,9 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       probe.result.failures.length === 0;
   }
   return {
+    status: (): Status => ({
+      tasks: record.taskStatuses(), agents: record.agentStatuses(), probe: record.sandboxProbe()?.result ?? null,
+    }),
     launchesAllowed,
     requestSandboxProbe() {
       const intent = record.transaction(tx => requestSandboxProbe(tx, options.clock, options.newId));

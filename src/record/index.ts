@@ -73,10 +73,11 @@ export function openRecord(path: string) {
     }
   }
   const assigned = `EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.id = t.attempt_id WHERE a.agent_id = agents.id AND t.state = 'open')`;
+  const agentStatus = `id AS agentId, launch_number AS launchNumber,
+    CASE WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
   function agent(id: string): Agent | undefined {
-    const row = db.prepare(`SELECT id AS agentId, role, role_kind AS roleKind,
-      CASE WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state,
-      provider, model_expires AS modelExpires, launch_number AS launchNumber,
+    const row = db.prepare(`SELECT ${agentStatus}, role, role_kind AS roleKind,
+      provider, model_expires AS modelExpires,
       conversation_id, launch_spec, block_id AS blockId FROM agents WHERE id = ?`).get(id) as
       (Omit<Agent, "spec"> & { conversation_id: string; launch_spec: string }) | undefined;
     if (!row) return;
@@ -274,6 +275,12 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
+      t.attempt_id AS attemptId, t.result_commit AS resultCommit FROM tasks t
+      LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY t.rowid`).all().map(row => ({ ...row })) as
+      (Pick<Task, "id" | "state" | "role" | "attemptId" | "resultCommit"> & { agentId: string | null })[],
+    agentStatuses: () => db.prepare(`SELECT ${agentStatus} FROM agents ORDER BY rowid`).all()
+      .map(row => ({ ...row })) as Pick<Agent, "agentId" | "state" | "launchNumber">[],
     readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE attempt_id IS NULL AND (source IS NULL OR checkout IS NOT NULL)
       ORDER BY rowid`).all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,

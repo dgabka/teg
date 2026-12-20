@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
@@ -14,12 +15,37 @@ import { bareRepository, fakeClock, fakeHost, fakeModelLogin, fakeSandbox, fixtu
 import { startDaemon } from "./index.ts";
 
 const roles = new Map([["engineer", { env: {} }]]);
+const exec = promisify(execFile);
+const status = (paths: ReturnType<typeof testPaths>) => exec(process.execPath, [programs.cli, "status"], {
+  env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+});
 
 function options(paths: ReturnType<typeof testPaths>) {
-  return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket,
+  return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket, userSocket: paths.userSocket,
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() };
 }
+
+test("status shows failing probe checks and requires the kernel", { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const daemon = await startDaemon({ ...options(paths), host: fakeHost().host,
+    sandbox: fakeSandbox(async (_spec, _argv, checks) => checks.filter(check => check === "user socket" || check === "write Record")) });
+  try {
+    const { stdout } = await status(paths);
+    assert.match(stdout, /Startup probe: failed \(test-runtime\)/);
+    assert.match(stdout, /^- user socket$/m);
+    assert.match(stdout, /^- write Record$/m);
+    const client = createConnection(paths.userSocket);
+    try {
+      client.write(encode({ version, kind: "launch-request", agentId: "agent-1", launchNumber: 1 }));
+      assert.equal((await receive(messages.rejection, lines(client))).reason, "invalid-message");
+    } finally { client.destroy(); }
+  } finally { await daemon.close(); }
+  await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
+});
 
 test("a failed model login refuses launch and records the error without creating a block", async t => {
   const root = await mkdtemp(testRootPrefix());
@@ -254,6 +280,12 @@ for (const copyBeforeRestart of [false, true]) {
       assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
       assert.equal(restarted.attempt(report.attemptId)?.outcome, "done");
       assert.equal(fixtureGit(kernelDir, "rev-list", report.commit), `${report.commit}\n${first}`);
+      if (copyBeforeRestart) {
+        const { stdout } = await status(paths);
+        assert.ok(stdout.includes(`${taskId}: done | Role: engineer | Agent: ${identity.agentId} | Attempt: ${report.attemptId} | Result commit: ${report.commit}`));
+        assert.ok(stdout.includes(`${identity.agentId}: starting | Launch: ${identity.launchNumber}`));
+        assert.match(stdout, /Startup probe: passed \(test-runtime\)/);
+      }
       fixtureGit(workspace(identity.agentId), "switch", "--detach");
       fixtureGit(gitDir, "update-ref", "-d", `refs/heads/teg/${taskId}/${identity.agentId}`);
       assert.ok((await restarted.reportOutcome(identity, report)).ok);

@@ -1,4 +1,8 @@
 [
+  { "schema": "statusRequest", "line": "{\"version\":1,\"kind\":\"status-request\"}", "valid": true },
+  { "schema": "statusRequest", "line": "{\"version\":1,\"kind\":\"status-request\",\"taskId\":\"task-1\"}", "valid": false },
+  { "schema": "statusReply", "line": "{\"version\":1,\"kind\":\"status-reply\",\"tasks\":[{\"id\":\"task-1\",\"role\":\"engineer\",\"state\":\"open\",\"agentId\":null,\"attemptId\":null,\"resultCommit\":null}],\"agents\":[{\"agentId\":\"agent-1\",\"state\":\"idle\",\"launchNumber\":1}],\"probe\":{\"runtimeVersion\":\"0.0.84\",\"failures\":[\"user socket\"]}}", "valid": true },
+  { "schema": "statusReply", "line": "{\"version\":1,\"kind\":\"status-reply\",\"tasks\":[],\"agents\":[]}", "valid": false },
   { "schema": "launchRequest", "line": "{\"version\":1,\"kind\":\"launch-request\",\"agentId\":\"agent-1\",\"launchNumber\":1}", "valid": true },
   { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"a11a1b37-7cea-4f4a-9a05-de7df8010303\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{\"HOME\":\"/tmp/teg-agent\"},\"hidden\":[\"/home/user\"],\"readOnly\":[],\"writable\":[\"/tmp/teg-agent\"],\"writeProtected\":[],\"localSockets\":false}}", "valid": true },
   { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"a11a1b37-7cea-4f4a-9a05-de7df8010303\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{\"HOME\":\"/tmp/teg-agent\"}}}", "valid": false },

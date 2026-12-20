@@ -9,7 +9,8 @@ import type { Sandbox } from "../kernel/index.ts";
 import { programs, startupProbePaths, startupProbePrefix } from "../paths.ts";
 import type { SandboxProbeResult } from "../protocol/index.ts";
 
-export async function runStartupProbe(sandbox: Sandbox, launcherSocket: string): Promise<SandboxProbeResult> {
+export async function runStartupProbe(sandbox: Sandbox,
+  { launcherSocket, userSocket }: { launcherSocket: string; userSocket: string }): Promise<SandboxProbeResult> {
   let runtimeVersion: string | null = null;
   try {
     runtimeVersion = sandbox.runtimeVersion();
@@ -25,6 +26,7 @@ export async function runStartupProbe(sandbox: Sandbox, launcherSocket: string):
       const confinement = agentConfinement({ home: p.home, agentsDirectory: p.agents }, { env }, p.agentDir, p.workspace, p.checkout);
       const sockets = {
         "launcher socket": { path: launcherSocket, allowed: false },
+        "user socket": { path: userSocket, allowed: false },
         "canary socket": { path: p.socket, allowed: false },
       };
       const config = join(gitDir, "config");

@@ -70,9 +70,14 @@ test("a launch confines host access while the disposable Workspace can use Git",
     readable: { "read configured Checkout": join(configuredCheckout, "file.txt") },
     readOnlyDirectories: { "write configured Checkout": configuredCheckout },
     hidden: {}, newFiles: {}, readOnlyFiles: {}, writable: {}, commands: [],
-    sockets: { "canary socket granted": { path: p.address, allowed: true } },
+    sockets: {
+      "canary socket granted": { path: p.address, allowed: true },
+      "user socket with grant": { path: paths.userSocket, allowed: true },
+    },
   });
-  assert.deepEqual(allowed.at(-1), { name: "canary socket granted", status: "pass" });
+  assert.deepEqual(allowed.slice(-2), [
+    { name: "canary socket granted", status: "pass" }, { name: "user socket with grant", status: "pass" },
+  ]);
 
   const weakened = structuredClone(spec);
   weakened.confinement.readOnly = weakened.confinement.readOnly.filter(dir => dir !== checkout);

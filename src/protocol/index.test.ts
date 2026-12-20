@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decode, lines, messages, ProtocolError } from "./index.ts";
+import { decode, lines, maxFrameBytes, messages, ProtocolError } from "./index.ts";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/v1.json", import.meta.url), "utf8")) as {
   schema: keyof typeof messages;
@@ -26,6 +26,16 @@ test("frames survive split UTF-8 and multiple messages in a chunk", async () => 
   const received = [];
   for await (const line of lines(chunks())) received.push(line);
   assert.deepEqual(received, ['{"agentId":"ż"}', "{}"]);
+});
+
+test("large frames need an explicit limit override", async () => {
+  const data = "x".repeat(maxFrameBytes + 1);
+  async function* chunks() {
+    yield Buffer.from(data.slice(0, maxFrameBytes));
+    yield Buffer.from("x\n");
+  }
+  await assert.rejects(lines(chunks()).next(), /Message too large/);
+  assert.equal((await lines(chunks(), Infinity).next()).value, data);
 });
 
 test("an incomplete final frame is rejected", async () => {
