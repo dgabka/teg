@@ -1,4 +1,5 @@
 import type { LaunchSpec } from "../protocol/index.ts";
+import type { ModelProvider, ModelTokenResult } from "../record/index.ts";
 
 export interface Sandbox {
   runtimeVersion(): string | null;
@@ -14,6 +15,10 @@ export interface Git {
   fetchCheckout(request: { source: string; gitDir: string }): Promise<void>;
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string }):
     Promise<{ path: string; gitDir: string; branch: string }>;
+}
+
+export interface ModelLogin {
+  issue(request: { provider: ModelProvider; minimumValidityMs: number; agentDirs: string[] }): Promise<ModelTokenResult>;
 }
 
 export interface Clock {

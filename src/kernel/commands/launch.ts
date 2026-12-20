@@ -3,15 +3,17 @@ import { identitySchema, messages, validate, version } from "../../protocol/inde
 import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
 import type { Task, Tx, Workspace } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
+import { authenticationRejection, requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
 import { planWorkspace, requestWorkspace } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
-type Role = { env: Record<string, string>; localSockets?: boolean };
+type Role = { env: Record<string, string>; localSockets?: boolean; provider?: string };
 export type KernelOptions = {
   roles: ReadonlyMap<string, Role>;
   home: string;
   userCheckouts?: readonly string[];
+  piProfile?: string;
   agentsDirectory: string;
   clock: Clock;
   newId: () => string;
@@ -20,13 +22,15 @@ export type KernelOptions = {
   workspaceDirectory: (repository: string, agentId: string) => string;
 };
 
-export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDirectory" | "userCheckouts">,
+export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDirectory" | "userCheckouts" | "piProfile">,
   role: Role, agentDir: string, workspace?: LaunchSpec["workspace"], userCheckout?: string): LaunchSpec["confinement"] {
   const readOnly = [...(options.userCheckouts ?? [])];
   if (userCheckout && !readOnly.includes(userCheckout)) readOnly.push(userCheckout);
+  const hidden = [options.home, options.agentsDirectory];
+  // Mask auth.json even when a checkout grant makes a parent directory readable.
+  if (options.piProfile) hidden.push(options.piProfile, join(options.piProfile, "auth.json"));
   return {
-    env: { ...role.env, HOME: agentDir, TMPDIR: agentDir },
-    hidden: [options.home, options.agentsDirectory], readOnly,
+    env: { ...role.env, HOME: agentDir, TMPDIR: agentDir }, hidden, readOnly,
     writable: workspace ? [agentDir, workspace.path, workspace.gitDir] : [agentDir],
     writeProtected: workspace ? [join(workspace.gitDir, "config"), join(workspace.gitDir, "hooks")] : [],
     localSockets: role.localSockets === true,
@@ -39,7 +43,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
   if ("agentId" in input) {
     if (launcherConnected || tx.waitingForWorkspace(input.agentId)) return reject("launch-mismatch");
     const previous = tx.agent(input.agentId);
-    if (!previous) return reject("launch-mismatch");
+    if (!previous || tx.launchModelStatus(previous) === "pending") return reject("launch-mismatch");
     identity = validate(identitySchema, { agentId: input.agentId, launchNumber: previous.launchNumber + 1 });
     tx.startLaunch(identity);
   } else {
@@ -49,6 +53,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     if (!roleName) return reject("invalid-message");
     const role = options.roles.get(roleName);
     if (!role) return reject("invalid-message");
+    const provider = role.provider ?? "openai-codex";
+    if (provider !== "openai-codex" && provider !== "github-copilot") return reject("invalid-message");
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
@@ -61,7 +67,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     const confinement = agentConfinement(options, role, agentDir, workspaceSpec, task?.checkout?.userCheckout);
     const spec: LaunchSpec = { sessionId, agentDir, confinement, ...(workspaceSpec ? { workspace: workspaceSpec } : {}) };
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
-    tx.insertAgent({ ...identity, role: roleName, spec, state: "starting", blockId: null });
+    tx.insertAgent({ ...identity, role: roleName, provider, modelExpires: null, spec, state: "starting", blockId: null });
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });
   if (initial) {
@@ -69,7 +75,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
       { launchNumber: identity.launchNumber, workspace: initial.workspace });
     if (!result.ok) return result;
   } else {
-    tx.requestBlock({ ...identity, id: options.newId(), kind: "create-block", sessionId: options.rexSession });
+    requestAuthenticatedBlock(tx, { ...identity, id: options.newId(), kind: "create-block", sessionId: options.rexSession },
+      tx.agent(identity.agentId)!.provider, options.clock.now());
   }
   return ok(identity);
 }
@@ -78,6 +85,8 @@ export function blockCreated(tx: Tx, id: string, blockId: string, clock: Clock) 
   const effect = tx.effect(id);
   if (!effect || !blockId) return reject("invalid-message");
   if (effect.blockId !== null) return effect.blockId === blockId ? ok(undefined) : reject("invalid-message");
+  const rejection = authenticationRejection(tx.launchModelStatus(effect));
+  if (rejection) return reject(rejection);
   tx.finishBlock(effect, blockId);
   tx.appendEvent({ agentId: effect.agentId, launchNumber: effect.launchNumber, kind: "block-created", at: clock.now() });
   return ok(undefined);
@@ -86,6 +95,9 @@ export function blockCreated(tx: Tx, id: string, blockId: string, clock: Clock) 
 export function hello(tx: Tx, { agentId, launchNumber }: LaunchIdentity, clock: Clock) {
   const agent = tx.agent(agentId);
   if (agent?.launchNumber !== launchNumber || tx.waitingForWorkspace(agentId)) return reject("launch-mismatch");
+  const rejection = authenticationRejection(tx.launchModelStatus(agent));
+  if (rejection) return reject(rejection);
+  if (agent.modelExpires === null) return reject("launch-mismatch");
   if (agent.state === "starting") {
     tx.setIdle(agentId);
     tx.appendEvent({ agentId, launchNumber, kind: "agent-idle", at: clock.now() });

@@ -1,16 +1,18 @@
 import type { LaunchIdentity, SandboxProbeResult } from "../protocol/index.ts";
-import type { Checkout, RecordStore, Workspace } from "../record/index.ts";
+import type { Checkout, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
+import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, renewModelTokens } from "./commands/model-token.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
 import { checkoutFetched, createTask, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateTask } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
 
+export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";
 export type { CreateTask } from "./commands/task.ts";
-export type { Clock, Git, Host, Sandbox } from "./ports.ts";
+export type { Clock, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
 
 export function createKernel(record: RecordStore, options: KernelOptions) {
   let probeId: string | undefined;
@@ -37,11 +39,18 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     workspaceCreated: (id: string, workspace: Workspace) => record.transaction(tx => workspaceCreated(tx, id, workspace, options)),
     launch: (input: Launch, launcherConnected = false) => record.transaction(tx => launchesAllowed()
       ? launch(tx, input, options, launcherConnected) : reject("sandbox-probe-failed")),
+    prepareAuthenticatedBlock: (id: string) => record.transaction(tx => prepareAuthenticatedBlock(tx, id, options.clock)),
+    modelTokenFinished: (id: string, result: ModelTokenResult) =>
+      record.transaction(tx => modelTokenFinished(tx, id, result, options.clock)),
+    renewModelTokens: (running: readonly string[]) =>
+      record.transaction(tx => renewModelTokens(tx, running, options.clock, options.newId)),
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {
       if (!launchesAllowed()) return reject("sandbox-probe-failed");
       const agent = record.agent(agentId);
-      return agent?.launchNumber === launchNumber && !record.waitingForWorkspace(agentId)
-        ? ok(agent.spec) : reject("launch-mismatch");
+      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId)) return reject("launch-mismatch");
+      const rejection = authenticationRejection(record.launchModelStatus(agent));
+      if (rejection) return reject(rejection);
+      return agent.modelExpires !== null ? ok(agent.spec) : reject("launch-mismatch");
     },
     hello: (identity: LaunchIdentity) => record.transaction(tx => hello(tx, identity, options.clock)),
     blockCreated: (effectId: string, blockId: string) => record.transaction(tx => blockCreated(tx, effectId, blockId, options.clock)),

@@ -3,11 +3,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { test } from "node:test";
+import { piModelLogin } from "../adapters/model-login/index.ts";
 import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
-import { lines, messages, receive } from "../protocol/index.ts";
+import { encode, lines, messages, receive, version } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
-import { bareRepository, fakeClock, fakeHost, fakeSandbox, fixtureGit, passStartupProbe } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, passStartupProbe } from "../testkit/index.ts";
 import { startDaemon } from "./index.ts";
 
 const roles = new Map([["engineer", { env: {} }]]);
@@ -15,8 +16,60 @@ const roles = new Map([["engineer", { env: {} }]]);
 function options(paths: ReturnType<typeof testPaths>) {
   return { roles, rexSession: "session:test", launcherSocket: paths.launcherSocket,
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
-    sandbox: fakeSandbox() };
+    modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() };
 }
+
+test("a failed model login refuses launch and records the error without creating a block", async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  await mkdir(paths.piProfile);
+  const { host, blocks } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host, piProfile: paths.piProfile,
+    modelLogin: piModelLogin(paths.piProfile, { HOME: paths.home, PATH: process.env.PATH }) });
+  try {
+    assert.deepEqual(await daemon.launch({ role: "engineer" }), { ok: false, reason: "model-login-failed" });
+    assert.equal(blocks.size, 0);
+    const record = openRecord(paths.record);
+    try {
+      assert.deepEqual(record.events().at(-1)?.kind, "model-token-failed");
+      assert.match(JSON.stringify(record.events().at(-1)), /print-bearer-token failed \(1\)/);
+    } finally { record.close(); }
+  } finally { await daemon.close(); }
+});
+
+test("two running Agents due before expiry share one renewal command", async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const clock = fakeClock();
+  const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 600_000 }));
+  const daemon = await startDaemon({ ...options(paths), clock, modelLogin, host: fakeHost().host });
+  try {
+    const agents = [];
+    for (let i = 0; i < 2; i++) {
+      const launch = await daemon.launch({ role: "engineer" });
+      assert.ok(launch.ok);
+      agents.push(launch.value.agentId);
+      const launcher = createConnection(paths.launcherSocket);
+      const reader = lines(launcher);
+      launcher.write(encode({ ...launch.value, kind: "launch-request", version }));
+      await receive(messages.launchSpec, reader);
+      launcher.write(encode({ ...launch.value, kind: "hello", version }));
+      await receive(messages.helloReply, reader);
+    }
+    clock.advance(239_999);
+    await daemon.renewModelTokens();
+    assert.equal(requests.length, 2);
+    clock.advance(1);
+    await Promise.all([daemon.renewModelTokens(), daemon.renewModelTokens()]);
+    assert.deepEqual(requests.slice(2), [{ provider: "openai-codex", minimumValidityMs: 420_000,
+      agentDirs: agents.map(agent => daemon.agent(agent)!.spec.agentDir) }]);
+    assert.deepEqual(agents.map(agent => daemon.agent(agent)?.modelExpires), [840_000, 840_000]);
+  } finally { await daemon.close(); }
+});
 
 test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
@@ -130,6 +183,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
         newId: () => ids.shift()!, clock: fakeClock() });
       passStartupProbe(kernel);
       assert.ok(kernel.launch({ role: "engineer" }).ok);
+      assert.ok(kernel.modelTokenFinished("effect-1", { expires: Date.now() + 3_600_000 }).ok);
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
       assert.equal(effect.kind, "create-block");
@@ -157,7 +211,10 @@ test("daemon startup replays an unfinished block only after the current probe pa
     } finally { await failing.close(); }
 
     const retried: string[] = [];
-    const daemon = await startDaemon({ ...options(paths), host: { async createBlock(request) {
+    const clock = fakeClock(Date.now() + 7_200_000);
+    const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 3_600_000 }));
+    const daemon = await startDaemon({ ...options(paths), modelLogin, clock, host: { async createBlock(request) {
+      assert.equal(requests.length, 1, "expired credentials must be reissued before replaying block creation");
       retried.push(request.id);
       assert.deepEqual(request.command.slice(-3), [paths.launcherSocket, "agent-1", "1"]);
       return host.createBlock(request);

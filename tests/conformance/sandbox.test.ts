@@ -11,7 +11,7 @@ import { disposableWorkspaceProbeCommands } from "../../src/adapters/git/index.t
 import { startDaemon } from "../../src/daemon/index.ts";
 import type { runProbe } from "../../src/probe/index.ts";
 import type { LaunchSpec } from "../../src/protocol/index.ts";
-import { bareRepository, fakeHost, fakeSandbox, fixtureGit, startPrivateRex } from "../../src/testkit/index.ts";
+import { bareRepository, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, startPrivateRex } from "../../src/testkit/index.ts";
 
 const exec = promisify(execFile);
 const runner = fileURLToPath(new URL("./sandbox-runner.ts", import.meta.url));
@@ -53,7 +53,7 @@ test("a launch confines host access while the disposable Workspace can use Git",
     CANARY: "quoted 'value'\nwith a newline" };
   const roles = new Map([["engineer", { env }], ["sockets", { env, localSockets: true }]]);
   const daemon = await startDaemon({ ...paths, state, recordPath, rexSession: "session:test", roles,
-    userCheckouts: [configuredCheckout], host: fakeHost().host, sandbox: fakeSandbox() });
+    userCheckouts: [configuredCheckout], host: fakeHost().host, modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() });
   t.after(() => daemon.close());
   const task = await daemon.createTask({ role: "engineer", repositories: [checkout], instructions: "test", startCommit: first });
   assert.ok(task.ok);

@@ -1,0 +1,66 @@
+import type { LaunchIdentity, RejectionReason } from "../../protocol/index.ts";
+import type { Agent, CreateBlockEffect, ModelProvider, ModelTokenEffect, ModelTokenResult, Tx } from "../../record/index.ts";
+import type { Clock } from "../ports.ts";
+import { ok, reject } from "./result.ts";
+
+// Pi starts refreshing OAuth credentials itself at five minutes. Export with a
+// larger minimum, and start renewal while there is still time to retry.
+const renewBeforeMs = 6 * 60_000;
+export const minimumValidityMs = 7 * 60_000;
+
+function request(tx: Tx, effect: ModelTokenEffect, at: number) {
+  tx.requestModelToken(effect);
+  tx.appendEvent({ kind: "model-token-requested", modelEffectId: effect.id, at });
+}
+
+export function requestAuthenticatedBlock(tx: Tx, block: CreateBlockEffect, provider: ModelProvider, at: number) {
+  tx.requestBlock(block);
+  const { agentId, launchNumber, id } = block;
+  request(tx, { id, kind: "model-token", provider, targets: [{ agentId, launchNumber }], blockEffectId: id }, at);
+}
+
+export function authenticationRejection(status: ReturnType<Tx["launchModelStatus"]>): RejectionReason | undefined {
+  if (status === "failed") return "model-login-failed";
+  if (status === "pending") return "launch-mismatch";
+}
+
+export function renewModelTokens(tx: Tx, running: readonly string[], clock: Clock, newId: () => string) {
+  const providers = new Map<ModelProvider, Agent[]>();
+  for (const id of new Set(running)) {
+    const agent = tx.agent(id);
+    if (!agent || tx.launchModelStatus(agent) !== "ready") continue;
+    if (!providers.has(agent.provider)) providers.set(agent.provider, []);
+    providers.get(agent.provider)!.push(agent);
+  }
+  const now = clock.now();
+  for (const [provider, agents] of providers) {
+    if (!agents.some(agent => (agent.modelExpires ?? 0) <= now + renewBeforeMs) || tx.hasPendingRenewal(provider)) continue;
+    const targets: LaunchIdentity[] = agents.map(({ agentId, launchNumber }) => ({ agentId, launchNumber }));
+    request(tx, { id: newId(), kind: "model-token", provider, targets, blockEffectId: null }, now);
+  }
+  return ok(undefined);
+}
+
+export function prepareAuthenticatedBlock(tx: Tx, id: string, clock: Clock) {
+  const effect = tx.modelTokenEffect(id);
+  if (!effect?.result || "error" in effect.result) return reject("invalid-message");
+  const at = clock.now();
+  if (effect.result.expires > at + renewBeforeMs) return ok(true);
+  // An unfinished block effect can outlive the credentials from its original launch.
+  tx.retryModelToken(id);
+  tx.appendEvent({ kind: "model-token-requested", modelEffectId: id, at });
+  return ok(false);
+}
+
+export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult, clock: Clock) {
+  const effect = tx.modelTokenEffect(id);
+  if (!effect) return reject("invalid-message");
+  if (effect.result) return JSON.stringify(effect.result) === JSON.stringify(result) ? ok(undefined) : reject("invalid-message");
+  const at = clock.now();
+  if ("expires" in result && result.expires <= at + renewBeforeMs) result = { error: "issued model token expires too soon" };
+  tx.finishModelToken(effect, result);
+  const marker = { modelEffectId: id, at };
+  tx.appendEvent("error" in result ? { ...marker, kind: "model-token-failed", error: result.error }
+    : { ...marker, kind: "model-token-issued" });
+  return ok(undefined);
+}

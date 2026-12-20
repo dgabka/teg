@@ -3,9 +3,17 @@ import type { LaunchIdentity, LaunchSpec, SandboxProbeResult } from "../protocol
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
 import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
+import { modelTokens } from "./migrations/004-model-tokens.ts";
+
+export type ModelProvider = "openai-codex" | "github-copilot";
+export type ModelTokenResult = { expires: number } | { error: string };
+export type ModelTokenEffect = { kind: "model-token"; id: string; provider: ModelProvider;
+  targets: LaunchIdentity[]; blockEffectId: string | null };
 
 export type Agent = LaunchIdentity & {
   role: string;
+  provider: ModelProvider;
+  modelExpires: number | null;
   state: "starting" | "idle";
   spec: LaunchSpec;
   blockId: string | null;
@@ -29,6 +37,8 @@ type Event = { at: number } & (
   | { kind: "task-created" | "checkout-fetched"; taskId: string }
   | { kind: "workspace-requested" | "workspace-created"; taskId: string; agentId: string }
   | { kind: "sandbox-probe-requested" | "sandbox-probe-finished"; probeId: string }
+  | { kind: "model-token-requested" | "model-token-issued"; modelEffectId: string }
+  | { kind: "model-token-failed"; modelEffectId: string; error: string }
 );
 
 export function openRecord(path: string) {
@@ -45,7 +55,7 @@ export function openRecord(path: string) {
     }
   }
   function agent(id: string): Agent | undefined {
-    const row = db.prepare(`SELECT id AS agentId, role, state, launch_number AS launchNumber,
+    const row = db.prepare(`SELECT id AS agentId, role, state, provider, model_expires AS modelExpires, launch_number AS launchNumber,
       conversation_id, launch_spec, block_id AS blockId FROM agents WHERE id = ?`).get(id) as
       (Omit<Agent, "spec"> & { conversation_id: string; launch_spec: string }) | undefined;
     if (!row) return;
@@ -72,8 +82,43 @@ export function openRecord(path: string) {
     if (row) return { id: row.id, result: row.result === null ? null : JSON.parse(row.result) as SandboxProbeResult };
   }
   const effectColumns = "id, kind, agent_id AS agentId, launch_number AS launchNumber, session_id AS sessionId";
+  const modelColumns = "id, provider, targets, block_effect_id AS blockEffectId, result";
+  function modelRow(row: object) {
+    const { targets, result, ...data } = row as Omit<ModelTokenEffect, "kind" | "targets"> & { targets: string; result: string | null };
+    return { ...data, kind: "model-token" as const, targets: JSON.parse(targets) as LaunchIdentity[],
+      result: result === null ? null : JSON.parse(result) as ModelTokenResult };
+  }
+  function launchModelStatus({ agentId, launchNumber }: LaunchIdentity) {
+    const row = db.prepare(`SELECT m.result FROM model_effects m JOIN effects b ON b.id = m.block_effect_id
+      WHERE b.agent_id = ? AND b.launch_number = ?`).get(agentId, launchNumber);
+    if (!row) return "ready"; // A block recorded before credential issuance was introduced.
+    if (row.result === null) return "pending";
+    return "error" in JSON.parse(row.result as string) ? "failed" : "ready";
+  }
   const tx = {
-    agent, task, workspaceIntent, waitingForWorkspace, sandboxProbe,
+    agent, task, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    requestModelToken(effect: ModelTokenEffect) {
+      db.prepare("INSERT INTO model_effects (id, provider, targets, block_effect_id) VALUES (?, ?, ?, ?)")
+        .run(effect.id, effect.provider, JSON.stringify(effect.targets), effect.blockEffectId);
+    },
+    modelTokenEffect(id: string) {
+      const row = db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE id = ?`).get(id);
+      if (row) return modelRow(row);
+    },
+    retryModelToken(id: string) {
+      db.prepare("UPDATE model_effects SET result = NULL WHERE id = ?").run(id);
+    },
+    hasPendingRenewal(provider: ModelProvider) {
+      return !!db.prepare("SELECT 1 FROM model_effects WHERE provider = ? AND block_effect_id IS NULL AND result IS NULL")
+        .get(provider);
+    },
+    finishModelToken(effect: ModelTokenEffect, result: ModelTokenResult) {
+      db.prepare("UPDATE model_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), effect.id);
+      if ("expires" in result) {
+        const update = db.prepare("UPDATE agents SET model_expires = ? WHERE id = ? AND launch_number = ?");
+        for (const { agentId, launchNumber } of effect.targets) update.run(result.expires, agentId, launchNumber);
+      }
+    },
     requestSandboxProbe(id: string) {
       db.prepare("INSERT INTO sandbox_probes (id) VALUES (?)").run(id);
     },
@@ -103,12 +148,12 @@ export function openRecord(path: string) {
     },
     insertAgent(agent: Agent) {
       const { sessionId, ...spec } = agent.spec;
-      db.prepare(`INSERT INTO agents (id, role, state, launch_number, conversation_id, launch_spec)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.state, agent.launchNumber,
-        sessionId, JSON.stringify(spec));
+      db.prepare(`INSERT INTO agents (id, role, state, launch_number, conversation_id, launch_spec, provider)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.state, agent.launchNumber,
+        sessionId, JSON.stringify(spec), agent.provider);
     },
     startLaunch({ agentId, launchNumber }: LaunchIdentity) {
-      db.prepare("UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL WHERE id = ?").run(launchNumber, agentId);
+      db.prepare("UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL, model_expires = NULL WHERE id = ?").run(launchNumber, agentId);
     },
     requestBlock(effect: CreateBlockEffect) {
       db.prepare("INSERT INTO effects (id, kind, agent_id, launch_number, session_id) VALUES (?, ?, ?, ?, ?)")
@@ -126,9 +171,11 @@ export function openRecord(path: string) {
       db.prepare("UPDATE agents SET state = 'idle' WHERE id = ?").run(agentId);
     },
     appendEvent(event: Event) {
-      db.prepare("INSERT INTO events (agent_id, task_id, launch_number, probe_id, kind, at) VALUES (?, ?, ?, ?, ?, ?)")
+      db.prepare(`INSERT INTO events (agent_id, task_id, launch_number, probe_id, model_effect_id, error, kind, at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run("agentId" in event ? event.agentId : null, "taskId" in event ? event.taskId : null,
-          "launchNumber" in event ? event.launchNumber : null, "probeId" in event ? event.probeId : null, event.kind, event.at);
+          "launchNumber" in event ? event.launchNumber : null, "probeId" in event ? event.probeId : null,
+          "modelEffectId" in event ? event.modelEffectId : null, "error" in event ? event.error : null, event.kind, event.at);
     },
   };
   type Tx = typeof tx;
@@ -137,8 +184,9 @@ export function openRecord(path: string) {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
       if (version === 0) db.exec(initial);
       if (version === 0 || version === 1) db.exec(workspaces);
-      if (version === 0 || version === 1 || version === 2) db.exec(`${sandboxProbes}\nPRAGMA user_version = 3;`);
-      else if (version !== 3) throw new Error(`Unsupported Record schema: ${version}`);
+      if (version === 0 || version === 1 || version === 2) db.exec(sandboxProbes);
+      if (version === 0 || version === 1 || version === 2 || version === 3) db.exec(`${modelTokens}\nPRAGMA user_version = 4;`);
+      else if (version !== 4) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -146,16 +194,20 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, transaction, waitingForWorkspace, sandboxProbe,
+    agent, task, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     pendingEffects: () => [
-      ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL ORDER BY rowid`)
+      ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)
+        .all().map(row => { const { result: _, ...effect } = modelRow(row); return effect; }),
+      ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL AND NOT EXISTS (
+        SELECT 1 FROM model_effects m WHERE m.block_effect_id = effects.id
+          AND (m.result IS NULL OR json_extract(m.result, '$.error') IS NOT NULL)) ORDER BY rowid`)
         .all().map(row => ({ ...row }) as CreateBlockEffect),
       ...db.prepare("SELECT request FROM git_effects WHERE result IS NULL ORDER BY rowid")
         .all().map(row => JSON.parse(row.request as string) as GitEffect),
     ],
     events: () => db.prepare(`SELECT kind, agent_id AS agentId, task_id AS taskId,
-      launch_number AS launchNumber, probe_id AS probeId, at FROM events ORDER BY sequence`)
+      launch_number AS launchNumber, probe_id AS probeId, model_effect_id AS modelEffectId, error, at FROM events ORDER BY sequence`)
       .all().map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as Event),
     close: () => db.close(),
   };

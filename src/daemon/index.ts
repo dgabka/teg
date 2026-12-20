@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, realpath, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute } from "node:path";
 import { git } from "../adapters/git/index.ts";
+import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
-import { createKernel } from "../kernel/index.ts";
-import type { CreateTask, Host, Kernel, KernelOptions, Launch, Sandbox } from "../kernel/index.ts";
-import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../paths.ts";
+import { createKernel, minimumValidityMs } from "../kernel/index.ts";
+import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
+import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   encode, lines, messages, ProtocolError, receive, sameLaunch, version,
@@ -103,6 +104,7 @@ async function listenForLauncher(path: string, kernel: Kernel) {
   server.on("error", crash);
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
+    running: () => [...connected],
     async close() {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -117,13 +119,21 @@ type DaemonOptions = Pick<KernelOptions, "roles" | "rexSession" | "home" | "user
   launcherSocket: string;
   host: Host;
   sandbox?: Sandbox;
+  modelLogin?: ModelLogin;
+  piProfile?: string;
 };
 
 export async function startDaemon(options: DaemonOptions) {
+  const profile = options.piProfile ?? (options.modelLogin ? undefined : piProfileDirectory(options.home));
+  const piProfile = profile ? await realpath(profile).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return profile;
+  }) : undefined;
+  const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
-    ...options, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
+    ...options, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
     agentsDirectory: agentsDirectory(options.state),
     agentDirectory: id => agentDirectory(options.state, id),
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
@@ -139,7 +149,15 @@ export async function startDaemon(options: DaemonOptions) {
         for (const effect of pending) {
           let result;
           switch (effect.kind) {
+            case "model-token": {
+              const agentDirs = effect.targets.map(({ agentId }) => record.agent(agentId)!.spec.agentDir);
+              const issued = await modelLogin.issue({ provider: effect.provider, minimumValidityMs, agentDirs });
+              result = kernel.modelTokenFinished(effect.id, issued);
+              break;
+            }
             case "create-block": {
+              result = kernel.prepareAuthenticatedBlock(effect.id);
+              if (!result.ok || !result.value) break;
               const blockId = await options.host.createBlock({
                 id: effect.id, sessionId: effect.sessionId,
                 command: [process.execPath, programs.launcher, options.launcherSocket, effect.agentId, String(effect.launchNumber)],
@@ -186,15 +204,31 @@ export async function startDaemon(options: DaemonOptions) {
         return result;
       } catch (error) { crash(error); }
     }
+    const renewModelTokens = () => execute(() => kernel.renewModelTokens(listener.running()));
+    let renewing = false;
+    const timer = setInterval(() => {
+      if (renewing) return;
+      renewing = true;
+      void renewModelTokens().finally(() => { renewing = false; });
+    }, 5000);
+    timer.unref();
     return {
       agent: record.agent,
       task: record.task,
       workspace: record.workspace,
       sandboxProbe: record.sandboxProbe,
       createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),
-      launch: (input: Launch) => execute(() => kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId))),
+      renewModelTokens,
+      async launch(input: Launch) {
+        const result = await execute(() => kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId)));
+        if (result.ok && record.launchModelStatus(result.value) === "failed") {
+          return { ok: false as const, reason: "model-login-failed" as const };
+        }
+        return result;
+      },
       async close() {
         closing = true;
+        clearInterval(timer);
         try {
           await effects;
         } finally {

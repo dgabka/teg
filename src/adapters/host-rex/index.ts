@@ -21,6 +21,12 @@ export async function listBlocks(server: RexServer, sessionId: string) {
   return decode(rexResults.blocks, await call(server, "session.list_blocks", { session_id: sessionId })).blocks ?? [];
 }
 
+export async function submitPrompt(server: RexServer, sessionId: string, blockId: string, text: string) {
+  const target = { session_id: sessionId, block_id: blockId };
+  await call(server, "block.event", { ...target, event: { type: "paste", payload: { text } } });
+  await call(server, "block.event", { ...target, event: { type: "key", payload: { key: "enter" } } });
+}
+
 export function rexHost(server: RexServer, cwd: string): Host {
   return {
     async createBlock({ id, sessionId, command }) {

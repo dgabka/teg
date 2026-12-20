@@ -1,5 +1,6 @@
 import type { Checkout, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
+import { requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateTask = { role: string; repositories?: readonly string[]; instructions: string; startCommit?: string };
@@ -59,6 +60,7 @@ export function workspaceCreated(tx: Tx, id: string, workspace: Workspace, optio
   if (effect.result) return ok(undefined);
   tx.finishGit(id, { path, branch, gitDir });
   tx.appendEvent({ kind: "workspace-created", taskId, agentId, at: options.clock.now() });
-  tx.requestBlock({ agentId, launchNumber, id: options.newId(), kind: "create-block", sessionId: options.rexSession });
+  requestAuthenticatedBlock(tx, { agentId, launchNumber, id: options.newId(), kind: "create-block", sessionId: options.rexSession },
+    tx.agent(agentId)!.provider, options.clock.now());
   return ok(undefined);
 }

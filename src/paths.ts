@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export function tegPaths(root?: string) {
@@ -15,6 +15,14 @@ export function tegPaths(root?: string) {
     memory: join(home, ".local", "share", "teg"),
     launcherSocket: join(runtime, "teg.sock"),
   };
+}
+
+export function piProfileDirectory(home: string): string {
+  const configured = process.env.PI_CODING_AGENT_DIR;
+  if (!configured) return join(home, ".pi", "agent");
+  if (configured === "~") return home;
+  if (configured.startsWith("~/")) return resolve(home, configured.slice(2));
+  return resolve(configured);
 }
 
 export function agentsDirectory(state: string): string {

@@ -4,11 +4,19 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createSession, listBlocks, rexHost } from "../adapters/host-rex/index.ts";
-import type { Clock, Host, Kernel, Sandbox } from "../kernel/index.ts";
+import { createSession, listBlocks, rexHost, submitPrompt } from "../adapters/host-rex/index.ts";
+import type { Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
-export const fakeClock = (at = 0): Clock => ({ now: () => at });
+export { startScriptedModel } from "./scripted-model.ts";
+
+export const fakeClock = (at = 0) => ({ now: () => at, advance: (ms: number) => { at += ms; } });
+
+export function fakeModelLogin(issue: ModelLogin["issue"] = async () => ({ expires: Date.now() + 3_600_000 })) {
+  const requests: Parameters<ModelLogin["issue"]>[0][] = [];
+  const modelLogin: ModelLogin = { issue(request) { requests.push(request); return issue(request); } };
+  return { modelLogin, requests };
+}
 
 export const fakeSandbox = (probe: Sandbox["probe"] = async () => []): Sandbox => ({
   runtimeVersion: () => "test-runtime", probe,
@@ -115,6 +123,7 @@ export async function startPrivateRex() {
           paths, env, host, close,
           createSession: (label: string) => createSession(server, label),
           listBlocks: (sessionId: string) => listBlocks(server, sessionId),
+          submitPrompt: (sessionId: string, blockId: string, text: string) => submitPrompt(server, sessionId, blockId, text),
         };
       }
       await delay(50);

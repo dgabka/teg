@@ -34,7 +34,8 @@ export const messages = {
   helloReply: Type.Object(launch("hello-reply"), exact),
   rejection: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("reject"),
-    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"), Type.Literal("sandbox-probe-failed")]),
+    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
+      Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed")]),
   }, exact),
 };
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);

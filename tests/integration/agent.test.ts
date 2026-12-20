@@ -6,11 +6,12 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { piModelLogin } from "../../src/adapters/model-login/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { fakeClock, passStartupProbe, startPrivateRex } from "../../src/testkit/index.ts";
+import { fakeClock, fakeModelLogin, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
 
@@ -22,23 +23,27 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
   const { paths } = rex;
   const rexSession = await rex.createSession("teg-test");
   const extension = fileURLToPath(new URL("./agent-sandbox.ts", import.meta.url));
+  const testBin = join(paths.root, "bin");
+  await mkdir(testBin);
   const roles = new Map([["engineer", { env: {
-    PATH: `${paths.piProfile}:${rex.env.PATH}`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    PATH: `${testBin}:${rex.env.PATH}`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     TEG_TEST_EXTENSION: extension, TEG_TEST_REX_SOCKET: paths.rexSocket, TEG_TEST_OUTSIDE_DIR: paths.runtime,
   } }]]);
   // Add a test extension to real Pi without changing the launcher's production extension list.
-  await writeFile(join(paths.piProfile, "pi"), `#!/bin/sh
+  await writeFile(join(testBin, "pi"), `#!/bin/sh
 exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
 `, { mode: 0o700 });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, host: {
-    async createBlock(request) {
-      const redirected = { ...request, command: ["sh", "-c",
-        'log=$1; shift; export TEG_TEST_UNLISTED=canary; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] };
-      const block = await rex.host.createBlock(redirected);
-      assert.equal(await rex.host.createBlock(redirected), block);
-      return block;
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles,
+    modelLogin: fakeModelLogin().modelLogin, host: {
+      async createBlock(request) {
+        const redirected = { ...request, command: ["sh", "-c",
+          'log=$1; shift; export TEG_TEST_UNLISTED=canary; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] };
+        const block = await rex.host.createBlock(redirected);
+        assert.equal(await rex.host.createBlock(redirected), block);
+        return block;
+      },
     },
-  } });
+  });
   try {
     assert.deepEqual(daemon.sandboxProbe()?.result?.failures, []);
     const launch = await daemon.launch({ role: "engineer" });
@@ -71,6 +76,76 @@ exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
   }
 });
 
+test("sandboxed Pi uses the issued bearer token and reads the renewal without relaunching", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const profileAuth = join(paths.piProfile, "auth.json");
+  const endpoint = await startScriptedModel([{ tool: "bash", args: {
+    command: `if test -r '${profileAuth}'; then printf visible; else printf hidden; fi`,
+  } }, "First answer", "Second answer"]);
+  t.after(() => endpoint.close());
+  const rexSession = await rex.createSession("teg-test");
+  const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
+  const ids = ["probe-1", "agent-1", conversation, "launch-1", "renewal-1"];
+  const agentDir = agentDirectory(paths.state, conversation);
+  await mkdir(agentDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl: endpoint.url } } }));
+  await writeFile(join(agentDir, "settings.json"), JSON.stringify({ transport: "sse" }));
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["engineer", { env, provider: "openai-codex" }]]);
+  const clock = fakeClock(Date.now());
+  // Codex reads this claim to form its account header. These are unsigned fixture strings, not real tokens.
+  const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+  const first = { type: "oauth", access: `fixture.${claim}.first`, refresh: "fixture-secret", expires: clock.now() + 3_600_000,
+    accountId: "fixture", extra: "kept" };
+  const second = { ...first, access: `fixture.${claim}.second`, expires: first.expires + 3_600_000 };
+  const writeProfile = (entry: typeof first) => writeFile(profileAuth, JSON.stringify({ "openai-codex": entry }), { mode: 0o600 });
+  await writeProfile(first);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSession, roles, clock, newId: () => ids.shift()!,
+    modelLogin: piModelLogin(paths.piProfile, rex.env), host: rex.host });
+  async function waitFor(condition: () => boolean, message: string) {
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (condition()) return;
+      await delay(50);
+    }
+    assert.fail(message);
+  }
+  try {
+    const launch = await daemon.launch({ role: "engineer" });
+    assert.ok(launch.ok);
+    const { agentId, launchNumber } = launch.value;
+    await waitFor(() => daemon.agent(agentId)?.state === "idle", "Pi did not reach idle");
+    const blockId = daemon.agent(agentId)!.blockId!;
+    const agentAuth = join(agentDir, "auth.json");
+    assert.deepEqual(JSON.parse(await readFile(agentAuth, "utf8")), {
+      "openai-codex": { ...first, refresh: "not-issued-by-teg" },
+    });
+    await rex.submitPrompt(rexSession, blockId, "First typed prompt");
+    await waitFor(() => !!endpoint.requests[1]?.body, "Pi did not submit its prompt and tool result");
+    assert.equal(endpoint.requests[0].headers.authorization, `Bearer ${first.access}`);
+    assert.match(endpoint.requests[0].body, /First typed prompt/);
+    const toolResult = JSON.parse(endpoint.requests[1].body).input.find((item: { type: string }) => item.type === "function_call_output");
+    assert.equal(toolResult?.output, "hidden");
+
+    await writeProfile(second);
+    clock.advance(3_600_000 - 360_000);
+    await waitFor(() => daemon.agent(agentId)?.modelExpires === second.expires, "the daemon did not renew the token");
+    assert.deepEqual(JSON.parse(await readFile(agentAuth, "utf8")), {
+      "openai-codex": { ...second, refresh: "not-issued-by-teg" },
+    });
+    await rex.submitPrompt(rexSession, blockId, "Second typed prompt");
+    await waitFor(() => !!endpoint.requests[2]?.body, "Pi did not submit its next prompt");
+    assert.equal(endpoint.requests[2].headers.authorization, `Bearer ${second.access}`);
+    assert.match(endpoint.requests[2].body, /Second typed prompt/);
+    assert.equal(daemon.agent(agentId)?.launchNumber, launchNumber);
+    assert.equal(daemon.agent(agentId)?.blockId, blockId);
+  } finally { await daemon.close(); }
+});
+
 test("a stale launcher exits without starting Pi or creating its Conversation directory", {
   timeout: 10_000,
 }, async t => {
@@ -92,8 +167,10 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent) });
     passStartupProbe(kernel);
     assert.ok(kernel.launch({ role: "engineer" }).ok);
+    assert.ok(kernel.modelTokenFinished("effect-1", { expires: Date.now() + 3_600_000 }).ok);
     assert.ok(kernel.blockCreated("effect-1", "block:first").ok);
     assert.ok(kernel.launch({ agentId: "agent-1" }).ok);
+    assert.ok(kernel.modelTokenFinished("effect-2", { expires: Date.now() + 3_600_000 }).ok);
     assert.ok(kernel.blockCreated("effect-2", "block:latest").ok);
     agentDir = record.agent("agent-1")!.spec.agentDir;
   } finally { record.close(); }
