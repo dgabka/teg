@@ -56,6 +56,27 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
   assert.deepEqual(record.pendingEffects(), effects);
 });
 
+test("startup settles an assignment left open by a previously recorded launch failure", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1"]);
+  assert.ok(kernel.createTask({ role: "engineer", instructions: "Prepare a plan" }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  record.transaction(tx => {
+    const effect = tx.modelTokenEffect("effect-1")!;
+    tx.finishModelToken(effect, { error: "login unavailable" });
+    tx.appendEvent({ kind: "model-token-failed", modelEffectId: effect.id, error: "login unavailable", at: 41 });
+    return { ok: true };
+  });
+  assert.equal(record.task("task-1")?.state, "open");
+  assert.ok(kernel.recoverFailedLaunches().ok);
+  assert.ok(kernel.recoverFailedLaunches().ok);
+  assert.equal(record.task("task-1")?.state, "failed");
+  assert.equal(record.attempt("attempt-1")?.outcome, "failed");
+  assert.equal(record.message("message-1")?.cancelledAt, 42);
+  assert.equal(record.message("message-1")?.acknowledgedAt, null);
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.equal(record.events().filter(event => event.kind === "model-token-failed").length, 1);
+});
+
 const commit = "1".repeat(40);
 const taskInput = { role: "engineer", instructions: "Make a change", startCommit: commit };
 

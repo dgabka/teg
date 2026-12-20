@@ -52,6 +52,21 @@ export function prepareAuthenticatedBlock(tx: Tx, id: string, clock: Clock) {
   return ok(false);
 }
 
+function settleFailedAssignment(tx: Tx, agentId: string, at: number) {
+  // An outcome already reported by a previous launch can still finish independently.
+  const attempt = tx.unreportedAssignment(agentId);
+  if (!attempt) return;
+  tx.finishOutcome(attempt.id, "failed");
+  tx.finishTask(attempt.taskId, "failed");
+  tx.cancelTaskDelivery(agentId, attempt.id, at);
+}
+
+export function recoverFailedLaunches(tx: Tx, clock: Clock) {
+  const at = clock.now();
+  for (const { id } of tx.failedLaunchAgents()) settleFailedAssignment(tx, id, at);
+  return ok(undefined);
+}
+
 export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult, clock: Clock) {
   const effect = tx.modelTokenEffect(id);
   if (!effect) return reject("invalid-message");
@@ -59,6 +74,12 @@ export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult,
   const at = clock.now();
   if ("expires" in result && result.expires <= at + renewBeforeMs) result = { error: "issued model token expires too soon" };
   tx.finishModelToken(effect, result);
+  if ("error" in result && effect.blockEffectId !== null) {
+    const block = tx.effect(effect.blockEffectId);
+    if (block?.blockId === null && tx.agent(block.agentId)?.launchNumber === block.launchNumber) {
+      settleFailedAssignment(tx, block.agentId, at);
+    }
+  }
   const marker = { modelEffectId: id, at };
   tx.appendEvent("error" in result ? { ...marker, kind: "model-token-failed", error: result.error }
     : { ...marker, kind: "model-token-issued" });

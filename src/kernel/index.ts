@@ -2,7 +2,7 @@ import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, 
 import type { CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
-import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, renewModelTokens } from "./commands/model-token.ts";
+import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, copyCommitFinished, reportOutcome } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
@@ -59,6 +59,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     prepareAuthenticatedBlock: (id: string) => record.transaction(tx => prepareAuthenticatedBlock(tx, id, options.clock)),
     modelTokenFinished: (id: string, result: ModelTokenResult) =>
       record.transaction(tx => modelTokenFinished(tx, id, result, options.clock)),
+    recoverFailedLaunches: () => record.transaction(tx => recoverFailedLaunches(tx, options.clock)),
     renewModelTokens: (running: readonly string[]) =>
       record.transaction(tx => renewModelTokens(tx, running, options.clock, options.newId)),
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {

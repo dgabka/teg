@@ -34,7 +34,7 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
 export function messageSent(tx: Tx, identity: LaunchIdentity, messageId: string, clock: Clock) {
   const message = tx.message(messageId);
   if (tx.agent(identity.agentId)?.launchNumber !== identity.launchNumber) return reject("launch-mismatch");
-  if (message?.agentId !== identity.agentId) return reject("invalid-message");
+  if (message?.agentId !== identity.agentId || message.cancelledAt !== null) return reject("invalid-message");
   if (!message.requested) return ok(undefined);
   const at = clock.now();
   tx.markMessageSent(messageId, at);
@@ -45,7 +45,7 @@ export function messageSent(tx: Tx, identity: LaunchIdentity, messageId: string,
 export function acknowledgeMessage(tx: Tx, identity: LaunchIdentity, messageId: string, clock: Clock) {
   const message = tx.message(messageId);
   if (tx.agent(identity.agentId)?.launchNumber !== identity.launchNumber) return reject("launch-mismatch");
-  if (message?.agentId !== identity.agentId || message.sentAt === null) return reject("invalid-message");
+  if (message?.agentId !== identity.agentId || message.sentAt === null || message.cancelledAt !== null) return reject("invalid-message");
   if (message.acknowledgedAt !== null) return ok(undefined);
   const at = clock.now();
   tx.acknowledgeMessage(messageId, at);

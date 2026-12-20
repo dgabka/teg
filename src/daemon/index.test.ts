@@ -159,6 +159,71 @@ test("a failed model login refuses launch and records the error without creating
   } finally { await daemon.close(); }
 });
 
+test("model login failure settles an automatically dispatched Task and its delivery across restart", {
+  timeout: 10_000,
+}, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, first } = await bareRepository(root);
+  const { host, blocks } = fakeHost();
+  const wiring = { ...options(paths), host };
+  const daemon = await startDaemon({ ...wiring, modelLogin: fakeModelLogin(async () => ({ error: "login unavailable" })).modelLogin });
+  let taskId: string;
+  let agentId: string;
+  try {
+    const { stdout } = await exec(process.execPath,
+      [programs.cli, "dev-create-task", "engineer", source, first, "Edit file.txt."], {
+        env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+      });
+    const submitted = /^Task (\S+) created\n$/.exec(stdout)?.[1];
+    assert.ok(submitted);
+    taskId = submitted;
+    await daemon.renewModelTokens(); // Drain the effects queued by the user socket.
+    const task = daemon.task(taskId)!;
+    const attempt = daemon.attempt(task.attemptId!)!;
+    agentId = attempt.agentId;
+    assert.equal(task.state, "failed");
+    assert.equal(attempt.outcome, "failed");
+    assert.equal(attempt.reported, null);
+    assert.equal(blocks.size, 0);
+    const observed = (await status(paths)).stdout;
+    assert.ok(observed.includes(`${taskId}: failed`));
+    assert.ok(observed.includes(`${agentId}: failed | Launch: 1 | Error: model-login-failed`));
+    const record = openRecord(paths.record);
+    try { assert.deepEqual(record.pendingEffects(), []); }
+    finally { record.close(); }
+  } finally { await daemon.close(); }
+
+  const restarted = await startDaemon(wiring);
+  try {
+    assert.equal(restarted.task(taskId)?.state, "failed");
+    assert.equal(restarted.agent(agentId)?.state, "failed");
+    assert.equal(blocks.size, 0);
+    const launch = await restarted.launch({ agentId });
+    assert.ok(launch.ok);
+    const launcher = createConnection(paths.launcherSocket);
+    const reader = lines(launcher);
+    launcher.write(encode({ ...launch.value, kind: "launch-request", version }));
+    await receive(messages.launchSpec, reader);
+    launcher.write(encode({ ...launch.value, kind: "hello", version }));
+    await receive(messages.helloReply, reader);
+    // The launcher processes this only after replaying any queued delivery.
+    launcher.write(encode({ version, kind: "message-ack", id: "unknown" }));
+    assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
+    const next = await restarted.createTask({ role: "engineer", instructions: "Make a plan" });
+    assert.ok(next.ok);
+    assert.ok(restarted.task(next.value)?.attemptId);
+    assert.equal(blocks.size, 2);
+    assert.equal(restarted.task(taskId)?.state, "failed");
+    const record = openRecord(paths.record);
+    try {
+      assert.deepEqual(record.events().filter(event => event.kind === "model-token-failed").map(event => event.error), ["login unavailable"]);
+    } finally { record.close(); }
+  } finally { await restarted.close(); }
+});
+
 test("two running Agents due before expiry share one renewal command", async t => {
   const root = await mkdtemp(testRootPrefix());
   t.after(() => rm(root, { recursive: true, force: true }));

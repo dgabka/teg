@@ -292,6 +292,7 @@ export async function startDaemon(options: DaemonOptions) {
   }
   let listener: Awaited<ReturnType<typeof listenForLauncher>>;
   try {
+    kernel.recoverFailedLaunches();
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects);
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);

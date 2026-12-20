@@ -48,7 +48,9 @@ export const messages = {
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
     }, exact)),
     agents: Type.Array(Type.Object({
-      ...identitySchema.properties, state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working")]),
+      ...identitySchema.properties,
+      state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"), Type.Literal("failed")]),
+      launchError: Type.Optional(Type.Literal("model-login-failed")),
     }, exact)),
     probe: Type.Union([sandboxProbeResult, Type.Null()]),
   }, exact),

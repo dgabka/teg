@@ -25,7 +25,10 @@ function printStatus({ tasks, agents, probe }: Status) {
     console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}`);
   }
   console.log("Agents:");
-  for (const agent of agents) console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}`);
+  for (const agent of agents) {
+    const error = agent.launchError ? ` | Error: ${agent.launchError}` : "";
+    console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}${error}`);
+  }
   if (!probe) {
     console.log("Startup probe: no result yet");
   } else {
