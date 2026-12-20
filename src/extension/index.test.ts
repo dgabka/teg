@@ -12,7 +12,7 @@ import { channelEnv, encode, launchEnv, lines, messages, receive } from "../prot
 const extension = new URL("./index.ts", import.meta.url).href;
 const identity = { agentId: "bun-agent", launchNumber: 3 };
 
-test("the extension acknowledges persisted IDs and does not inject resends on Bun", { timeout: 5000 }, async t => {
+test("the extension delivers fragmented Tasks exactly and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "teg-extension-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const conversation = join(root, "conversation.jsonl");
@@ -34,8 +34,8 @@ test("the extension acknowledges persisted IDs and does not inject resends on Bu
   let injected = "";
   child.stderr?.on("data", chunk => { stderr += chunk; });
   child.stdout?.on("data", chunk => { injected += chunk; });
-  const task = (id: string) => encode({ version: 1, kind: "task-message", id, taskId: "task-1", attemptId: "attempt-1",
-    workspace: null, instructions: "Make a plan" });
+  const task = (id: string, instructions = "") => encode({ version: 1, kind: "task-message", id, taskId: "task-1",
+    attemptId: "attempt-1", workspace: null, instructions });
   const ack = (id: string) => ({ version: 1, kind: "message-ack", id });
   try {
     assert(channel instanceof Duplex);
@@ -43,14 +43,22 @@ test("the extension acknowledges persisted IDs and does not inject resends on Bu
     assert.deepEqual(await receive(messages.hello, reader), { version: 1, kind: "hello", ...identity });
     channel.write(encode({ version: 1, kind: "hello-reply", ...identity }) + task("already-on-disk"));
     assert.deepEqual(await receive(messages.messageAck, reader), ack("already-on-disk"));
-    channel.write(task("new") + task("new"));
-    const next = receive(messages.messageAck, reader);
-    for (let tries = 0; !injected.includes("\n") && tries < 100; tries++) await delay(10);
+    // Place the first byte of a multibyte character at the end of a descriptor read.
+    const boundary = 4096;
+    const headerBytes = Buffer.byteLength(task("new")) - Buffer.byteLength('"}\n');
+    const instructions = "a".repeat(boundary - headerBytes - 1) + "ż — plan\n" + "b".repeat(5000);
+    const frame = Buffer.from(task("new", instructions));
+    assert.equal(frame.indexOf(0xc5), boundary - 1);
+    channel.write(frame.subarray(0, boundary));
+    channel.write(Buffer.concat([frame.subarray(boundary), frame]));
+    for (let tries = 0; !injected.includes("\n") && child.exitCode === null && tries < 100; tries++) await delay(10);
+    assert.ok(injected.includes("\n"), stderr);
     assert.deepEqual(injected.trim().split("\n").map(line => JSON.parse(line)), [{
       message: { customType: "teg-task", display: true, details: { id: "new" },
-        content: "Task: task-1\nAttempt: attempt-1\nWorkspace: none\n\nMake a plan" },
+        content: `Task: task-1\nAttempt: attempt-1\nWorkspace: none\n\n${instructions}` },
       options: { deliverAs: "followUp", triggerTurn: true },
     }]);
+    const next = receive(messages.messageAck, reader);
     assert.equal(await Promise.race([next.then(() => "ack"), delay(100, "pending")]), "pending");
     await appendFile(conversation, entry("new"));
     assert.deepEqual(await next, ack("new"));

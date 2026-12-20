@@ -173,7 +173,8 @@ export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameByte
     if (start < chunk.length) {
       size += chunk.length - start;
       if (size > frameLimit) throw new ProtocolError("Message too large");
-      pending.push(chunk.subarray(start));
+      // The producer may reuse its buffer on the next read.
+      pending.push(Buffer.from(chunk.subarray(start)));
     }
   }
   if (size) throw new ProtocolError("Unterminated message");

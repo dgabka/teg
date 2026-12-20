@@ -16,12 +16,14 @@ for (const { schema, line, valid } of fixtures) {
   });
 }
 
-test("frames survive split UTF-8 and multiple messages in a chunk", async () => {
+test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {
   const data = Buffer.from('{"agentId":"ż"}\n{}\n');
-  const split = data.indexOf(0xc5) + 1;
+  const buffer = Buffer.alloc(data.indexOf(0xc5) + 1);
   async function* chunks() {
-    yield data.subarray(0, split);
-    yield data.subarray(split);
+    for (let offset = 0; offset < data.length; offset += buffer.length) {
+      const length = data.copy(buffer, 0, offset, offset + buffer.length);
+      yield buffer.subarray(0, length);
+    }
   }
   const received = [];
   for await (const line of lines(chunks())) received.push(line);
