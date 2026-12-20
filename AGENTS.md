@@ -23,6 +23,7 @@
 
 ## Execution
 
+- Before writing or moving code, read `docs/CODEBASE.md`: the module map, the dependency rules and the command-and-effect pattern.
 - Work within the approved scope.
 - Prefer the simplest solution satisfying the requirements.
 - Do not introduce speculative abstractions.

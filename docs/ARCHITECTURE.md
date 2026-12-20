@@ -75,7 +75,7 @@ An Operation stores a copy of its Operation definition when it starts. A Task th
 
 ## Agents
 
-The kernel creates a hidden Rex block whose program is the launcher. The launch specification is computed once and stored: model combination, tools, skills, instructions, Conversation ID, Workspaces and sandbox grants. Grants are the narrowest of what the Role, the Operation definition and the Standing policies allow. A relaunch reuses the stored specification, so later edits to a Role do not change a running Agent.
+Teg creates and owns a Rex session named `teg`. The kernel creates each Agent as a hidden block in that session, with the launcher as its program. The launch specification is computed once and stored: model combination, tools, skills, instructions, Conversation ID, Workspaces and sandbox grants. Grants are the narrowest of what the Role, the Operation definition and the Standing policies allow. A relaunch reuses the stored specification, so later edits to a Role do not change a running Agent.
 
 | Event | What the kernel does |
 | --- | --- |
@@ -175,7 +175,7 @@ The kernel sums the usage every Agent reports and stops an Operation's Agents wh
 
 ## Chief and the user
 
-The kernel keeps one Chief running in a visible tab, with the Teg pane beside it. Chief has no Workspace. Each Chief Conversation opens with a brief the kernel builds from the Record: open Goals, their state and pending decisions.
+The kernel keeps one Chief running in a visible tab of the `teg` session, with the Teg pane beside it. Chief has no Workspace. Each Chief Conversation opens with a brief the kernel builds from the Record: open Goals, their state and pending decisions.
 
 The Teg pane is run by `teg`, outside any sandbox. It lists what needs the user and reports itself to Rex as waiting. A user-only action is approved there, or with a `teg` command. Each approval names one exact action and the commits it applies to, works once, and is void if the Goal has changed since. Chief stays free to talk throughout.
 
@@ -185,6 +185,6 @@ The kernel is replaced only by `teg upgrade`. The kernel supports the extension 
 
 ## Configuration and Memory
 
-Roles, Operation definitions, Standing policies and repositories are declarative files in Teg's configuration directory. The kernel validates them when it loads them.
+Roles, Operation definitions, Standing policies and repositories are declared in one JSON file in Teg's configuration directory, `~/.config/teg/`. Each Role's instructions are a Markdown file that the JSON names. The user's checkouts are given as a list of directories. The kernel validates the configuration when it loads it and refuses to start on an invalid file.
 
 Memory is a folder of Markdown files outside every sandbox. Chief writes and searches it through the kernel, which reads the files afresh for every search and leaves out suppressed ones. Archived Conversations sit outside every sandbox as well, and a timer in the Record deletes each one when its retention period ends.
