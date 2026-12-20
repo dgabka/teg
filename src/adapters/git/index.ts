@@ -20,9 +20,21 @@ function run(args: string[], input?: string, baseEnv = process.env) {
   });
 }
 
-function localPath(address: string, base: string): string | undefined {
-  if (address.startsWith("file://")) return fileURLToPath(address);
-  if (isAbsolute(address) || !/^[^/]+:/.test(address)) return resolve(base, address);
+const unavailable = { error: "repository-unavailable" } as const;
+
+async function sourcePath(address: string, base: string, allowMissing = false) {
+  let local: string | undefined;
+  try {
+    if (address.startsWith("file://")) local = fileURLToPath(address);
+    else if (isAbsolute(address) || !/^[^/]+:/.test(address)) local = resolve(base, address);
+    if (local !== undefined) return await realpath(local);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" && allowMissing) return local;
+    if (error instanceof URIError || ["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "ERR_INVALID_URL",
+      "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_HOST", "ERR_INVALID_ARG_VALUE"].includes(code ?? "")) return unavailable;
+    throw error;
+  }
 }
 
 async function exists(path: string) {
@@ -79,21 +91,28 @@ async function hasCommit(inRepository: string, commit: string) {
   return await copyGit([inRepository, "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${commit}\n`) === `${commit} commit`;
 }
 
+async function sourceCommand(args: string[]) {
+  return run(args).catch(error => {
+    if (typeof error.code === "number") return unavailable;
+    throw error;
+  });
+}
+
 export const git: Git = {
   async identify(address) {
-    const local = localPath(address, process.cwd());
-    if (local === undefined) return { repository: address, source: address };
-    const source = await realpath(local);
+    const source = await sourcePath(address, process.cwd());
+    if (source === undefined) return { repository: address, source: address };
+    if (typeof source !== "string") return source;
     const origin = await run(["-C", source, "config", "--local", "--get", "remote.origin.url"]).catch(error => {
-      if (error.code !== 1) throw error;
+      if (error.code === 1) return "";
+      if (typeof error.code === "number") return unavailable;
+      throw error;
     });
+    if (typeof origin !== "string") return origin;
     if (!origin) return { source, repository: source };
-    const originPath = localPath(origin, source);
-    const repository = originPath === undefined ? origin : await realpath(originPath).catch(error => {
-      if (error.code !== "ENOENT") throw error;
-      return originPath;
-    });
-    return { source, repository };
+    const originPath = await sourcePath(origin, source, true);
+    if (typeof originPath === "object") return originPath;
+    return { source, repository: originPath ?? origin };
   },
   async fetchCheckout({ gitDir, source }) {
     if (!await exists(gitDir)) {
@@ -102,7 +121,8 @@ export const git: Git = {
       const temporary = await mkdtemp(join(parent, ".clone-"));
       try {
         const clone = join(temporary, "checkout.git");
-        await run(["clone", "--bare", "--no-local", "--template=", "--", source, clone]);
+        const cloned = await sourceCommand(["clone", "--bare", "--no-local", "--template=", "--", source, clone]);
+        if (cloned === unavailable) return unavailable;
         const inClone = [`--git-dir=${clone}`];
         const branches = await run([...inClone, "for-each-ref", "--format=%(refname)", "refs/heads"]);
         // Reserve local branches for Teg; fetch source refs into a separate namespace.
@@ -115,8 +135,9 @@ export const git: Git = {
     }
     // A real directory lets the sandbox bind it read-only without creating a host-side stub.
     await mkdir(join(gitDir, "hooks"), { recursive: true });
-    await run([`--git-dir=${gitDir}`, "fetch", "--no-tags", "--no-recurse-submodules", "--",
+    const fetched = await sourceCommand([`--git-dir=${gitDir}`, "fetch", "--no-tags", "--no-recurse-submodules", "--",
       source, "+refs/*:refs/teg-source/*"]);
+    if (fetched === unavailable) return unavailable;
   },
   async createWorkspace({ gitDir, path, branch, commit }) {
     const inCheckout = [`--git-dir=${gitDir}`];

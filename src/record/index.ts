@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, TaskMessage } from "../protocol/index.ts";
+import type { CheckoutError, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status, TaskMessage } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
 import { sandboxProbes } from "./migrations/003-sandbox-probes.ts";
@@ -8,6 +8,7 @@ import { taskMessages } from "./migrations/005-task-messages.ts";
 import { taskOutcomes } from "./migrations/006-task-outcomes.ts";
 import { reportJournal } from "./migrations/007-report-journal.ts";
 import { rexSessionLabel } from "./migrations/008-rex-session-label.ts";
+import { checkoutFailures } from "./migrations/009-checkout-failures.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -27,6 +28,7 @@ export type Agent = LaunchIdentity & {
 export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionLabel: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
 export type Checkout = { repository: string; gitDir: string; userCheckout?: string };
+export type CheckoutResult = Checkout | { error: CheckoutError };
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;
@@ -52,6 +54,7 @@ type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect;
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
   | { kind: "task-created" | "checkout-fetched"; taskId: string }
+  | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected"; taskId: string; agentId: string }
   | (LaunchIdentity & { kind: "message-send-requested" | "message-sent" | "message-acknowledged"; messageId: string })
@@ -218,9 +221,9 @@ export function openRecord(path: string) {
       const row = db.prepare("SELECT request, result FROM git_effects WHERE id = ?").get(id) as
         { request: string; result: string | null } | undefined;
       if (row) return { request: JSON.parse(row.request) as GitEffect,
-        result: row.result === null ? null : JSON.parse(row.result) as Checkout | Workspace | CopyCommitResult };
+        result: row.result === null ? null : JSON.parse(row.result) as CheckoutResult | Workspace | CopyCommitResult };
     },
-    finishGit(id: string, result: Workspace | Checkout | CopyCommitResult) {
+    finishGit(id: string, result: Workspace | CheckoutResult | CopyCommitResult) {
       db.prepare("UPDATE git_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
     insertAgent(agent: Agent) {
@@ -268,7 +271,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 5) db.exec(`${taskOutcomes}\nPRAGMA user_version = 6;`);
       if (typeof version === "number" && version >= 0 && version <= 6) db.exec(`${reportJournal}\nPRAGMA user_version = 7;`);
       if (typeof version === "number" && version >= 0 && version <= 7) db.exec(rexSessionLabel);
-      else if (version !== 8) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 8) db.exec(checkoutFailures);
+      else if (version !== 9) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -278,12 +282,13 @@ export function openRecord(path: string) {
   return {
     agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
-      t.attempt_id AS attemptId, t.result_commit AS resultCommit FROM tasks t
-      LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY t.rowid`).all().map(row => ({ ...row })) as
-      (Pick<Task, "id" | "state" | "role" | "attemptId" | "resultCommit"> & { agentId: string | null })[],
+      t.attempt_id AS attemptId, t.result_commit AS resultCommit, e.error AS checkoutError FROM tasks t
+      LEFT JOIN attempts a ON a.id = t.attempt_id
+      LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
+      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
     agentStatuses: () => db.prepare(`SELECT ${agentStatus} FROM agents ORDER BY rowid`).all()
       .map(row => ({ ...row })) as Pick<Agent, "agentId" | "state" | "launchNumber">[],
-    readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE attempt_id IS NULL AND (source IS NULL OR checkout IS NOT NULL)
+    readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE state = 'open' AND attempt_id IS NULL AND (source IS NULL OR checkout IS NOT NULL)
       ORDER BY rowid`).all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     pendingEffects: () => [

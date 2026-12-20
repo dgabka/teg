@@ -28,12 +28,12 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   fixtureGit(author, "push", source, "HEAD:refs/heads/teg");
   const original = await files(source);
   const named = await git.identify(source);
-  await git.fetchCheckout({ source: named.source, gitDir });
-  assert.deepEqual(await files(source), original);
   assert.deepEqual(named, { repository: source, source });
+  assert.equal(await git.fetchCheckout({ source: named.source, gitDir }), undefined);
+  assert.deepEqual(await files(source), original);
   const commit = await push("second");
   const updated = await files(source);
-  await git.fetchCheckout({ source: named.source, gitDir });
+  assert.equal(await git.fetchCheckout({ source: named.source, gitDir }), undefined);
   const request = { gitDir, path, branch, commit };
   assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
   assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
@@ -54,8 +54,22 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   const local = await git.identify(author);
   assert.deepEqual(local, { source: author, repository: source });
   const manual = await files(author);
-  await git.fetchCheckout({ source: local.source, gitDir });
+  assert.equal(await git.fetchCheckout({ source: local.source, gitDir }), undefined);
   assert.deepEqual(await files(author), manual);
+});
+
+test("failed source clone and fetch return a repository failure without damaging the private checkout", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source } = await bareRepository(root);
+  const gitDir = join(root, "state", "checkout.git");
+  const missing = { source: join(root, "missing.git"), gitDir };
+  assert.deepEqual(await git.fetchCheckout(missing), { error: "repository-unavailable" });
+  assert.deepEqual(await readdir(join(root, "state")), []);
+  assert.equal(await git.fetchCheckout({ source, gitDir }), undefined);
+  const refs = fixtureGit(gitDir, "show-ref");
+  assert.deepEqual(await git.fetchCheckout(missing), { error: "repository-unavailable" });
+  assert.equal(fixtureGit(gitDir, "show-ref"), refs);
 });
 
 test("the kernel repository copies an unreferenced commit by ID and retains it for replay", async t => {
@@ -65,7 +79,7 @@ test("the kernel repository copies an unreferenced commit by ID and retains it f
   const gitDir = join(root, "state", "checkout.git");
   const kernelDir = join(root, "state", "kernel.git");
   const path = join(root, "workspace");
-  await git.fetchCheckout({ source, gitDir });
+  assert.equal(await git.fetchCheckout({ source, gitDir }), undefined);
   await git.createWorkspace({ gitDir, path, branch: "agent", commit: first });
   fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
   const commit = fixtureGit(path, "rev-parse", "HEAD");

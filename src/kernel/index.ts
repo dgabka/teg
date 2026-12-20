@@ -1,12 +1,12 @@
 import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
-import type { Checkout, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
+import type { CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, copyCommitFinished, reportOutcome } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
-import { checkoutFetched, createTask, requestWorkspace, workspaceCreated } from "./commands/task.ts";
+import { checkoutFinished, createTask, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateTask } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
 
@@ -37,7 +37,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     sandboxProbeFinished: (id: string, result: SandboxProbeResult) =>
       record.transaction(tx => sandboxProbeFinished(tx, id, result, options.clock)),
     createTask: (input: CreateTask) => record.transaction(tx => createTask(tx, input, options)),
-    checkoutFetched: (id: string, checkout: Checkout) => record.transaction(tx => checkoutFetched(tx, id, checkout, options)),
+    checkoutFinished: (id: string, result: CheckoutResult) => record.transaction(tx => checkoutFinished(tx, id, result, options)),
     reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) =>
       record.transaction(tx => reportOutcome(tx, identity, input, options)),
     applyReport: (identity: LaunchIdentity, input: JournalReport) =>

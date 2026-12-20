@@ -285,6 +285,70 @@ for (const [failure, probe] of [
   });
 }
 
+test("invalid Task sources finish on replay and on submission without blocking valid Tasks", { timeout: 10_000 }, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  await mkdir(paths.state, { recursive: true });
+  const { source, first } = await bareRepository(root);
+  const { host, blocks } = fakeHost();
+  const daemonOptions = { ...options(paths), host };
+  const input = { role: "engineer", repositories: [source], instructions: "edit", startCommit: first };
+  const record = openRecord(paths.record);
+  let replayId: string;
+  try {
+    const kernel = createKernel(record, { ...daemonOptions, agentDirectory: () => paths.piProfile,
+      workspaceDirectory: () => paths.state, newId: randomUUID, clock: fakeClock() });
+    const task = kernel.createTask({ ...input, startCommit: "a".repeat(40) });
+    assert.ok(task.ok);
+    replayId = task.value;
+  } finally { record.close(); }
+
+  const submit = async (repository: string, commit: string) => {
+    const { stdout } = await exec(process.execPath,
+      [programs.cli, "dev-create-task", input.role, repository, commit, input.instructions], {
+        env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+      });
+    const id = /^Task (\S+) created\n$/.exec(stdout)?.[1];
+    assert.ok(id);
+    return id;
+  };
+  const failed = new Map([[replayId, "missing-start-commit"]]);
+  const daemon = await startDaemon(daemonOptions);
+  try {
+    failed.set(await submit(source, "b".repeat(40)), "missing-start-commit");
+    failed.set(await submit(join(root, "missing.git"), first), "repository-unavailable");
+    failed.set(await submit(`file:///${root}/missing%XX`, first), "repository-unavailable");
+    const valid = await daemon.createTask(input);
+    assert.ok(valid.ok);
+    assert.ok(daemon.task(valid.value)?.attemptId);
+    assert.equal(blocks.size, 1);
+    const { stdout } = await status(paths);
+    for (const [id, error] of failed) {
+      assert.equal(daemon.task(id)?.state, "failed");
+      assert.equal(daemon.task(id)?.attemptId, null);
+      assert.ok(stdout.includes(`${id}: failed`));
+      assert.match(stdout, new RegExp(`${id}: failed[^\n]*${error}`));
+    }
+  } finally { await daemon.close(); }
+
+  const restarted = await startDaemon(daemonOptions);
+  try {
+    for (const [id] of failed) assert.equal(restarted.task(id)?.state, "failed");
+    const valid = await restarted.createTask(input);
+    assert.ok(valid.ok);
+    assert.ok(restarted.task(valid.value)?.attemptId);
+    assert.equal(blocks.size, 2);
+    const observed = openRecord(paths.record);
+    try {
+      assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout"));
+      const failures = observed.events().filter(event => event.kind === "checkout-failed");
+      assert.deepEqual(failures.map(({ taskId, error }) => [taskId, error]), [...failed]);
+    } finally { observed.close(); }
+  } finally { await restarted.close(); }
+});
+
 test("a recorded Workspace request survives a crash before Git runs and is fulfilled before launch", { timeout: 5000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));

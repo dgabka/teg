@@ -21,7 +21,8 @@ async function request<T extends TSchema>(command: object, schema: T, limit?: nu
 function printStatus({ tasks, agents, probe }: Status) {
   console.log("Tasks:");
   for (const task of tasks) {
-    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}`);
+    const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
+    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}`);
   }
   console.log("Agents:");
   for (const agent of agents) console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}`);

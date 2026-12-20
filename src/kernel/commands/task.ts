@@ -1,5 +1,5 @@
 import { maxFrameBytes } from "../../protocol/index.ts";
-import type { Checkout, Task, Tx, Workspace } from "../../record/index.ts";
+import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
@@ -21,18 +21,26 @@ export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
   return ok(id);
 }
 
-export function checkoutFetched(tx: Tx, id: string, checkout: Checkout, options: KernelOptions) {
+export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, options: KernelOptions) {
   const effect = tx.gitEffect(id);
-  if (effect?.request.kind !== "fetch-checkout" || !checkout.repository || !checkout.gitDir.startsWith("/") ||
-    (checkout.userCheckout !== undefined && !checkout.userCheckout.startsWith("/"))) {
-    return reject("invalid-message");
+  if (effect?.request.kind !== "fetch-checkout") return reject("invalid-message");
+  const { taskId } = effect.request;
+  const previous = effect.result;
+  const at = options.clock.now();
+  if ("error" in result) {
+    if (previous) return "error" in previous && previous.error === result.error ? ok(undefined) : reject("invalid-message");
+    tx.finishGit(id, result);
+    tx.finishTask(taskId, "failed");
+    tx.appendEvent({ kind: "checkout-failed", taskId, error: result.error, at });
+  } else {
+    if (!result.repository || !result.gitDir.startsWith("/") ||
+      (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
+    if (previous) return "repository" in previous && previous.repository === result.repository &&
+      previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout ? ok(undefined) : reject("invalid-message");
+    tx.finishGit(id, result);
+    tx.setCheckout(taskId, result);
+    tx.appendEvent({ kind: "checkout-fetched", taskId, at });
   }
-  if (effect.result) return "repository" in effect.result && effect.result.repository === checkout.repository &&
-    effect.result.gitDir === checkout.gitDir && effect.result.userCheckout === checkout.userCheckout
-    ? ok(undefined) : reject("invalid-message");
-  tx.finishGit(id, checkout);
-  tx.setCheckout(effect.request.taskId, checkout);
-  tx.appendEvent({ kind: "checkout-fetched", taskId: effect.request.taskId, at: options.clock.now() });
   return ok(undefined);
 }
 

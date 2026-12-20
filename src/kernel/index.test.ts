@@ -85,7 +85,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
   const checkout = { repository: "/source", gitDir: "/checkouts/source.git", userCheckout: "/source" };
-  assert.ok(kernel.checkoutFetched("fetch-1", checkout).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", checkout).ok);
 
   const launch = kernel.launch({ taskId: "task-1" });
   assert.ok(launch.ok);
@@ -119,7 +119,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   });
 
   assert.ok(kernel.createTask({ ...taskInput, repositories: ["file:///source"] }).ok);
-  assert.ok(kernel.checkoutFetched("fetch-2", checkout).ok);
+  assert.ok(kernel.checkoutFinished("fetch-2", checkout).ok);
   assert.deepEqual(kernel.requestWorkspace("task-2", "agent-1"), { ok: true, value: workspace });
   assert.deepEqual(record.pendingEffects().map(effect => effect.kind), ["create-block"]);
 });
@@ -127,7 +127,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
 test("failure to request a Workspace rolls back the launch and its event", t => {
   const { kernel, record } = setup(t, ["task-1", "duplicate", "agent-1", conversation, "duplicate"]);
   assert.ok(kernel.createTask({ ...taskInput, repositories: ["/source"] }).ok);
-  assert.ok(kernel.checkoutFetched("duplicate", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
+  assert.ok(kernel.checkoutFinished("duplicate", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
   const events = record.events();
   assert.throws(() => kernel.launch({ taskId: "task-1" }), /UNIQUE constraint failed: git_effects.id/);
   assert.equal(record.agent("agent-1"), undefined);
@@ -168,7 +168,7 @@ test("reporting done records copy intent; only acceptance completes the Task", t
   const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
     "workspace-1", "attempt-1", "message-1", "copy-1"]);
   assert.ok(kernel.createTask({ ...taskInput, repositories: ["/source"] }).ok);
-  assert.ok(kernel.checkoutFetched("fetch-1", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
   assert.ok(kernel.dispatch("task-1", []).ok);
   const identity = { agentId: "agent-1", launchNumber: 1 };
   const report = { attemptId: "attempt-1", result: "done" as const, commit: "2".repeat(40), summary: "Changed the file" };

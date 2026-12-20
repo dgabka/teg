@@ -11,9 +11,11 @@ export interface Host {
   createBlock(request: { id: string; sessionId: string; command: string[] }): Promise<string>;
 }
 
+type RepositoryUnavailable = { error: "repository-unavailable" };
+
 export interface Git {
-  identify(source: string): Promise<{ source: string; repository: string }>;
-  fetchCheckout(request: { source: string; gitDir: string }): Promise<void>;
+  identify(source: string): Promise<{ source: string; repository: string } | RepositoryUnavailable>;
+  fetchCheckout(request: { source: string; gitDir: string }): Promise<RepositoryUnavailable | undefined>;
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string }):
     Promise<{ path: string; gitDir: string; branch: string }>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;

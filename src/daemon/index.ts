@@ -240,15 +240,24 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "fetch-checkout": {
-              const { repository, source } = await git.identify(effect.source);
-              const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
-              await git.fetchCheckout({ source, gitDir });
               const base = record.task(effect.taskId)?.startCommit;
               if (!base) throw new Error("Checkout effect has no Task start commit");
+              const identified = await git.identify(effect.source);
+              if ("error" in identified) {
+                result = kernel.checkoutFinished(effect.id, identified);
+                break;
+              }
+              const { repository, source } = identified;
+              const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
+              const failure = await git.fetchCheckout({ source, gitDir });
+              if (failure) {
+                result = kernel.checkoutFinished(effect.id, failure);
+                break;
+              }
               const copied = await git.copyCommit({ id: effect.id, gitDir, kernelDir, commit: base, base });
-              if (copied.status !== "accepted") throw new Error("Could not copy the Task's start commit");
-              result = kernel.checkoutFetched(effect.id, { repository, gitDir,
-                ...(isAbsolute(source) ? { userCheckout: source } : {}) });
+              if (copied.status === "not-descendant") throw new Error("Task start commit must be its own ancestor");
+              result = kernel.checkoutFinished(effect.id, copied.status === "missing-commit" ? { error: "missing-start-commit" }
+                : { repository, gitDir, ...(isAbsolute(source) ? { userCheckout: source } : {}) });
               break;
             }
             case "create-workspace":
