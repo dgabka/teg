@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSession, listBlocks, rexHost } from "../adapters/host-rex/index.ts";
 import type { Clock, Host } from "../kernel/index.ts";
@@ -18,6 +19,28 @@ export function fakeHost() {
     },
   };
   return { host, blocks };
+}
+
+export function fixtureGit(cwd: string, ...args: string[]) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
+}
+
+export async function bareRepository(root: string) {
+  const source = join(root, "source.git");
+  const author = join(root, "author");
+  fixtureGit(root, "init", "--bare", "--initial-branch=main", source);
+  fixtureGit(root, "init", "--initial-branch=main", author);
+  fixtureGit(author, "config", "user.name", "Teg fixture");
+  fixtureGit(author, "config", "user.email", "teg@example.invalid");
+  const push = async (contents: string) => {
+    await writeFile(join(author, "file.txt"), contents);
+    fixtureGit(author, "add", "file.txt");
+    fixtureGit(author, "commit", "-m", contents);
+    fixtureGit(author, "push", source, "main");
+    return fixtureGit(author, "rev-parse", "HEAD");
+  };
+  return { source, author, first: await push("first"), push };
 }
 
 export async function startPrivateRex() {

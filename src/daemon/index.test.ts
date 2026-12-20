@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { test } from "node:test";
-import { programs, testPaths, testRootPrefix } from "../paths.ts";
+import { programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
 import { lines, messages, receive } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
-import { fakeClock, fakeHost } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeHost, fixtureGit } from "../testkit/index.ts";
 import { startDaemon } from "./index.ts";
 
 const roles = new Map([["engineer", { env: {} }]]);
@@ -54,6 +54,44 @@ test("the launcher socket rejects malformed messages and a hello for another lau
   }
 });
 
+test("a recorded Workspace request survives a crash before Git runs and is fulfilled before launch", { timeout: 5000 }, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime, { mode: 0o700 });
+  const { host } = fakeHost();
+  const { source, first } = await bareRepository(root);
+  const { gitDir, workspace } = repositoryPaths(paths.state, source);
+  const daemon = await startDaemon({ ...options(paths), host });
+  const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: first });
+  await daemon.close();
+  assert.ok(task.ok);
+
+  const ids = ["agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "workspace-1"];
+  const record = openRecord(paths.record);
+  try {
+    const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
+      workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
+      newId: () => ids.shift()!, clock: fakeClock() });
+    assert.ok(kernel.launch({ taskId: task.value }).ok);
+  } finally { record.close(); }
+  await assert.rejects(stat(workspace("agent-1")), { code: "ENOENT" });
+
+  const restarted = await startDaemon({ ...options(paths), host: { async createBlock(request) {
+    assert.equal(fixtureGit(workspace("agent-1"), "rev-parse", "HEAD"), first);
+    assert.equal(fixtureGit(workspace("agent-1"), "branch", "--show-current"), `teg/${task.value}/agent-1`);
+    const observed = openRecord(paths.record);
+    try { assert.equal(observed.workspace("agent-1", source)?.path, workspace("agent-1")); }
+    finally { observed.close(); }
+    return host.createBlock(request);
+  } } });
+  try {
+    const agent = restarted.agent("agent-1");
+    assert.ok(agent?.blockId);
+    assert.deepEqual(agent.spec.workspace, { path: workspace("agent-1"), gitDir });
+  } finally { await restarted.close(); }
+});
+
 test("daemon startup repeats an unfinished block effect and records the result", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);
@@ -65,10 +103,12 @@ test("daemon startup repeats an unfinished block effect and records the result",
     const record = openRecord(paths.record);
     try {
       const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
+        workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
         newId: () => ids.shift()!, clock: fakeClock() });
       assert.ok(kernel.launch({ role: "engineer" }).ok);
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
+      assert.equal(effect.kind, "create-block");
       await host.createBlock({ id: effect.id, sessionId: effect.sessionId,
         command: [process.execPath, programs.launcher, paths.launcherSocket, "agent-1", "1"] });
       assert.equal(record.agent("agent-1")?.blockId, null);

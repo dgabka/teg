@@ -1,0 +1,62 @@
+import type { Checkout, Task, Tx, Workspace } from "../../record/index.ts";
+import type { KernelOptions } from "./launch.ts";
+import { ok, reject } from "./result.ts";
+
+export type CreateTask = { role: string; repositories?: readonly string[]; instructions: string; startCommit?: string };
+
+export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
+  const { role, repositories = [], instructions, startCommit = null } = input;
+  const source = repositories[0] ?? null;
+  if (!options.roles.has(role) || repositories.length > 1 ||
+    (source === null ? startCommit !== null : !source || source.includes("\0") ||
+      startCommit === null || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit))) return reject("invalid-message");
+  const id = options.newId();
+  tx.insertTask({ id, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null });
+  tx.appendEvent({ kind: "task-created", taskId: id, at: options.clock.now() });
+  if (source !== null) tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId: id, source });
+  return ok(id);
+}
+
+export function checkoutFetched(tx: Tx, id: string, checkout: Checkout, options: KernelOptions) {
+  const effect = tx.gitEffect(id);
+  if (effect?.request.kind !== "fetch-checkout" || !checkout.repository || !checkout.gitDir.startsWith("/")) {
+    return reject("invalid-message");
+  }
+  if (effect.result) return "repository" in effect.result && effect.result.repository === checkout.repository &&
+    effect.result.gitDir === checkout.gitDir ? ok(undefined) : reject("invalid-message");
+  tx.finishGit(id, checkout);
+  tx.setCheckout(effect.request.taskId, checkout);
+  tx.appendEvent({ kind: "checkout-fetched", taskId: effect.request.taskId, at: options.clock.now() });
+  return ok(undefined);
+}
+
+export function planWorkspace(task: Task, checkout: Checkout, agentId: string, options: KernelOptions): Workspace {
+  return { path: options.workspaceDirectory(checkout.repository, agentId), gitDir: checkout.gitDir,
+    branch: `teg/${task.id}/${agentId}` };
+}
+
+export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: KernelOptions,
+  initial?: { launchNumber: number; workspace: Workspace }) {
+  const checkout = task.checkout;
+  if (!checkout || !task.resultCommit || tx.agent(agentId)?.role !== task.role) return reject("invalid-message");
+  const existing = tx.workspaceIntent(agentId, checkout.repository);
+  if (existing !== undefined) return ok(existing ?? undefined);
+  // A new Workspace goes into the initial launch specification, which cannot change later.
+  if (!initial) return reject("invalid-message");
+  tx.requestGit({ kind: "create-workspace", id: options.newId(), taskId: task.id, agentId,
+    repository: checkout.repository, commit: task.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber });
+  tx.appendEvent({ kind: "workspace-requested", taskId: task.id, agentId, at: options.clock.now() });
+  return ok(undefined);
+}
+
+export function workspaceCreated(tx: Tx, id: string, workspace: Workspace, options: KernelOptions) {
+  const effect = tx.gitEffect(id);
+  if (effect?.request.kind !== "create-workspace") return reject("invalid-message");
+  const { path, branch, gitDir, agentId, taskId, launchNumber } = effect.request;
+  if (workspace.path !== path || workspace.branch !== branch || workspace.gitDir !== gitDir) return reject("invalid-message");
+  if (effect.result) return ok(undefined);
+  tx.finishGit(id, { path, branch, gitDir });
+  tx.appendEvent({ kind: "workspace-created", taskId, agentId, at: options.clock.now() });
+  tx.requestBlock({ agentId, launchNumber, id: options.newId(), kind: "create-block", sessionId: options.rexSession });
+  return ok(undefined);
+}

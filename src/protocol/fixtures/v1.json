@@ -1,6 +1,8 @@
 [
   { "schema": "launchRequest", "line": "{\"version\":1,\"kind\":\"launch-request\",\"agentId\":\"agent-1\",\"launchNumber\":1}", "valid": true },
   { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"a11a1b37-7cea-4f4a-9a05-de7df8010303\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{\"HOME\":\"/tmp/teg-agent\"}}}", "valid": true },
+  { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"a11a1b37-7cea-4f4a-9a05-de7df8010303\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{}},\"workspace\":{\"path\":\"/state/workspace\",\"gitDir\":\"/state/checkout.git\"}}", "valid": true },
+  { "schema": "launchSpec", "line": "{\"version\":1,\"kind\":\"launch-spec\",\"sessionId\":\"a11a1b37-7cea-4f4a-9a05-de7df8010303\",\"agentDir\":\"/tmp/teg-agent\",\"confinement\":{\"env\":{}},\"workspace\":{\"path\":\"/state/workspace\",\"gitDir\":\"relative.git\"}}", "valid": false },
   { "schema": "hello", "line": "{\"version\":1,\"kind\":\"hello\",\"agentId\":\"agent-1\",\"launchNumber\":7}", "valid": true },
   { "schema": "helloReply", "line": "{\"version\":1,\"kind\":\"hello-reply\",\"agentId\":\"agent-1\",\"launchNumber\":7}", "valid": true },
   { "schema": "rejection", "line": "{\"version\":1,\"kind\":\"reject\",\"reason\":\"launch-mismatch\"}", "valid": true },

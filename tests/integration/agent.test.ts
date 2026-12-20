@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
-import { agentDirectory, programs } from "../../src/paths.ts";
+import { agentDirectory, programs, repositoryPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
 import { fakeClock, startPrivateRex } from "../../src/testkit/index.ts";
 
@@ -86,7 +86,8 @@ test("a stale launcher exits without starting Pi or creating its Conversation di
   let agentDir: string;
   try {
     const kernel = createKernel(record, { roles, rexSession, clock: fakeClock(), newId: () => ids.shift()!,
-      agentDirectory: id => agentDirectory(paths.state, id) });
+      agentDirectory: id => agentDirectory(paths.state, id),
+      workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent) });
     assert.ok(kernel.launch({ role: "engineer" }).ok);
     assert.ok(kernel.blockCreated("effect-1", "block:first").ok);
     assert.ok(kernel.launch({ agentId: "agent-1" }).ok);

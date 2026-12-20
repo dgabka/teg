@@ -1,40 +1,56 @@
 import { identitySchema, messages, validate, version } from "../../protocol/index.ts";
-import type { LaunchIdentity, RejectionReason } from "../../protocol/index.ts";
-import type { Tx } from "../../record/index.ts";
+import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
+import type { Task, Tx, Workspace } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
+import { ok, reject } from "./result.ts";
+import { planWorkspace, requestWorkspace } from "./task.ts";
 
-export type Launch = { role: string } | { agentId: string };
+export type Launch = { role: string } | { agentId: string } | { taskId: string };
 export type KernelOptions = {
   roles: ReadonlyMap<string, { env: Record<string, string> }>;
   clock: Clock;
   newId: () => string;
   agentDirectory: (conversationId: string) => string;
   rexSession: string;
+  workspaceDirectory: (repository: string, agentId: string) => string;
 };
-
-export const ok = <T>(value: T) => ({ ok: true as const, value });
-export const reject = (reason: RejectionReason) => ({ ok: false as const, reason });
 
 export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherConnected: boolean) {
   let identity: LaunchIdentity;
+  let initial: { task: Task; workspace: Workspace } | undefined;
   if ("agentId" in input) {
-    if (launcherConnected) return reject("launch-mismatch");
+    if (launcherConnected || tx.waitingForWorkspace(input.agentId)) return reject("launch-mismatch");
     const previous = tx.agent(input.agentId);
     if (!previous) return reject("launch-mismatch");
     identity = validate(identitySchema, { agentId: input.agentId, launchNumber: previous.launchNumber + 1 });
     tx.startLaunch(identity);
   } else {
-    const role = options.roles.get(input.role);
+    const task = "taskId" in input ? tx.task(input.taskId) : undefined;
+    if ("taskId" in input && (!task || (task.source !== null && !task.checkout))) return reject("invalid-message");
+    const roleName = "role" in input ? input.role : task?.role;
+    if (!roleName) return reject("invalid-message");
+    const role = options.roles.get(roleName);
     if (!role) return reject("invalid-message");
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
-    const spec = { sessionId, agentDir, confinement: { env: { ...role.env, HOME: agentDir } } };
+    const spec: LaunchSpec = { sessionId, agentDir, confinement: { env: { ...role.env, HOME: agentDir } } };
+    if (task?.checkout) {
+      const workspace = planWorkspace(task, task.checkout, identity.agentId, options);
+      initial = { task, workspace };
+      spec.workspace = { path: workspace.path, gitDir: workspace.gitDir };
+    }
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
-    tx.insertAgent({ ...identity, role: input.role, spec, state: "starting", blockId: null });
+    tx.insertAgent({ ...identity, role: roleName, spec, state: "starting", blockId: null });
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });
-  tx.requestBlock({ ...identity, id: options.newId(), kind: "create-block", sessionId: options.rexSession });
+  if (initial) {
+    const result = requestWorkspace(tx, initial.task, identity.agentId, options,
+      { launchNumber: identity.launchNumber, workspace: initial.workspace });
+    if (!result.ok) return result;
+  } else {
+    tx.requestBlock({ ...identity, id: options.newId(), kind: "create-block", sessionId: options.rexSession });
+  }
   return ok(identity);
 }
 
@@ -49,7 +65,7 @@ export function blockCreated(tx: Tx, id: string, blockId: string, clock: Clock) 
 
 export function hello(tx: Tx, { agentId, launchNumber }: LaunchIdentity, clock: Clock) {
   const agent = tx.agent(agentId);
-  if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
+  if (agent?.launchNumber !== launchNumber || tx.waitingForWorkspace(agentId)) return reject("launch-mismatch");
   if (agent.state === "starting") {
     tx.setIdle(agentId);
     tx.appendEvent({ agentId, launchNumber, kind: "agent-idle", at: clock.now() });

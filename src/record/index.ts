@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
+import { workspaces } from "./migrations/002-workspaces.ts";
 
 export type Agent = LaunchIdentity & {
   role: string;
@@ -10,7 +11,23 @@ export type Agent = LaunchIdentity & {
 };
 export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionId: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
-type Event = LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle"; at: number };
+export type Checkout = { repository: string; gitDir: string };
+export type Workspace = { path: string; gitDir: string; branch: string };
+export type Task = {
+  id: string; role: string; source: string | null; instructions: string;
+  startCommit: string | null; resultCommit: string | null; checkout: Checkout | null;
+};
+export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string };
+export type CreateWorkspaceEffect = Workspace & {
+  kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
+  commit: string; launchNumber: number;
+};
+type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect;
+type Event = { at: number } & (
+  | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" })
+  | { kind: "task-created" | "checkout-fetched"; taskId: string }
+  | { kind: "workspace-requested" | "workspace-created"; taskId: string; agentId: string }
+);
 
 export function openRecord(path: string) {
   const db = new DatabaseSync(path);
@@ -33,9 +50,44 @@ export function openRecord(path: string) {
     const { conversation_id, launch_spec, ...agent } = row;
     return { ...agent, spec: { ...JSON.parse(launch_spec) as Omit<LaunchSpec, "sessionId">, sessionId: conversation_id } };
   }
+  function task(id: string): Task | undefined {
+    const row = db.prepare(`SELECT id, role, source, instructions, start_commit AS startCommit,
+      result_commit AS resultCommit, checkout FROM tasks WHERE id = ?`).get(id) as
+      (Omit<Task, "checkout"> & { checkout: string | null }) | undefined;
+    if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
+  }
+  function workspaceIntent(agentId: string, repository: string) {
+    const row = db.prepare("SELECT result FROM git_effects WHERE agent_id = ? AND repository = ?")
+      .get(agentId, repository) as { result: string | null } | undefined;
+    if (row) return row.result === null ? null : JSON.parse(row.result) as Workspace;
+  }
+  function waitingForWorkspace(agentId: string) {
+    return !!db.prepare("SELECT 1 FROM git_effects WHERE agent_id = ? AND result IS NULL").get(agentId);
+  }
   const effectColumns = "id, kind, agent_id AS agentId, launch_number AS launchNumber, session_id AS sessionId";
   const tx = {
-    agent,
+    agent, task, workspaceIntent, waitingForWorkspace,
+    insertTask(task: Task) {
+      db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit);
+    },
+    setCheckout(taskId: string, checkout: Checkout) {
+      db.prepare("UPDATE tasks SET checkout = ? WHERE id = ?").run(JSON.stringify(checkout), taskId);
+    },
+    requestGit(effect: GitEffect) {
+      db.prepare("INSERT INTO git_effects (id, task_id, agent_id, repository, request) VALUES (?, ?, ?, ?, ?)")
+        .run(effect.id, effect.taskId, "agentId" in effect ? effect.agentId : null,
+          "repository" in effect ? effect.repository : null, JSON.stringify(effect));
+    },
+    gitEffect(id: string) {
+      const row = db.prepare("SELECT request, result FROM git_effects WHERE id = ?").get(id) as
+        { request: string; result: string | null } | undefined;
+      if (row) return { request: JSON.parse(row.request) as GitEffect,
+        result: row.result === null ? null : JSON.parse(row.result) as Checkout | Workspace };
+    },
+    finishGit(id: string, result: Workspace | Checkout) {
+      db.prepare("UPDATE git_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
+    },
     insertAgent(agent: Agent) {
       const { sessionId, ...spec } = agent.spec;
       db.prepare(`INSERT INTO agents (id, role, state, launch_number, conversation_id, launch_spec)
@@ -61,16 +113,18 @@ export function openRecord(path: string) {
       db.prepare("UPDATE agents SET state = 'idle' WHERE id = ?").run(agentId);
     },
     appendEvent(event: Event) {
-      db.prepare("INSERT INTO events (agent_id, launch_number, kind, at) VALUES (?, ?, ?, ?)")
-        .run(event.agentId, event.launchNumber, event.kind, event.at);
+      db.prepare("INSERT INTO events (agent_id, task_id, launch_number, kind, at) VALUES (?, ?, ?, ?, ?)")
+        .run("agentId" in event ? event.agentId : null, "taskId" in event ? event.taskId : null,
+          "launchNumber" in event ? event.launchNumber : null, event.kind, event.at);
     },
   };
   type Tx = typeof tx;
   try {
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
-      if (version === 0) db.exec(`${initial}\nPRAGMA user_version = 1;`);
-      else if (version !== 1) throw new Error(`Unsupported Record schema: ${version}`);
+      if (version === 0) db.exec(initial);
+      if (version === 0 || version === 1) db.exec(`${workspaces}\nPRAGMA user_version = 2;`);
+      else if (version !== 2) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -78,11 +132,17 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, transaction,
-    pendingEffects: () => db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL ORDER BY rowid`)
-      .all().map(row => ({ ...row }) as CreateBlockEffect),
-    events: () => db.prepare("SELECT kind, agent_id AS agentId, launch_number AS launchNumber, at FROM events ORDER BY sequence")
-      .all().map(row => ({ ...row }) as Event),
+    agent, task, transaction, waitingForWorkspace,
+    workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
+    pendingEffects: () => [
+      ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL ORDER BY rowid`)
+        .all().map(row => ({ ...row }) as CreateBlockEffect),
+      ...db.prepare("SELECT request FROM git_effects WHERE result IS NULL ORDER BY rowid")
+        .all().map(row => JSON.parse(row.request as string) as GitEffect),
+    ],
+    events: () => db.prepare(`SELECT kind, agent_id AS agentId, task_id AS taskId,
+      launch_number AS launchNumber, at FROM events ORDER BY sequence`)
+      .all().map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as Event),
     close: () => db.close(),
   };
 }

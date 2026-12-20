@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,15 @@ export function tegPaths(root?: string) {
 
 export function agentDirectory(state: string, conversationId: string): string {
   return join(state, "agents", conversationId);
+}
+
+export function repositoryPaths(state: string, repository: string) {
+  const key = createHash("sha256").update(repository).digest("hex");
+  const directory = join(state, "repositories", key);
+  return {
+    gitDir: join(directory, "checkout.git"),
+    workspace: (agentId: string) => join(directory, "workspaces", agentId),
+  };
 }
 
 export const programs = {

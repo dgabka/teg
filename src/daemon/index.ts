@@ -4,9 +4,10 @@ import { lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname } from "node:path";
+import { git } from "../adapters/git/index.ts";
 import { createKernel } from "../kernel/index.ts";
-import type { Host, Kernel, KernelOptions, Launch } from "../kernel/index.ts";
-import { agentDirectory, programs } from "../paths.ts";
+import type { CreateTask, Host, Kernel, KernelOptions, Launch } from "../kernel/index.ts";
+import { agentDirectory, programs, repositoryPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   encode, lines, messages, ProtocolError, receive, sameLaunch, version,
@@ -120,17 +121,38 @@ export async function startDaemon(options: DaemonOptions) {
   const kernel = createKernel(record, {
     ...options, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
     agentDirectory: id => agentDirectory(options.state, id),
+    workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
   });
   let effects = Promise.resolve();
   function runEffects() {
     effects = effects.then(async () => {
-      for (const effect of record.pendingEffects()) {
-        const blockId = await options.host.createBlock({
-          id: effect.id, sessionId: effect.sessionId,
-          command: [process.execPath, programs.launcher, options.launcherSocket, effect.agentId, String(effect.launchNumber)],
-        });
-        const result = kernel.blockCreated(effect.id, blockId);
-        if (!result.ok) throw new Error(`Block result rejected: ${result.reason}`);
+      let pending = record.pendingEffects();
+      while (pending.length) {
+        for (const effect of pending) {
+          let result;
+          switch (effect.kind) {
+            case "create-block": {
+              const blockId = await options.host.createBlock({
+                id: effect.id, sessionId: effect.sessionId,
+                command: [process.execPath, programs.launcher, options.launcherSocket, effect.agentId, String(effect.launchNumber)],
+              });
+              result = kernel.blockCreated(effect.id, blockId);
+              break;
+            }
+            case "fetch-checkout": {
+              const { repository, source } = await git.identify(effect.source);
+              const { gitDir } = repositoryPaths(options.state, repository);
+              await git.fetchCheckout({ source, gitDir });
+              result = kernel.checkoutFetched(effect.id, { repository, gitDir });
+              break;
+            }
+            case "create-workspace":
+              result = kernel.workspaceCreated(effect.id, await git.createWorkspace(effect));
+              break;
+          }
+          if (!result.ok) throw new Error(`${effect.kind} result rejected: ${result.reason}`);
+        }
+        pending = record.pendingEffects();
       }
     });
     return effects;
@@ -142,16 +164,20 @@ export async function startDaemon(options: DaemonOptions) {
       throw error;
     }
     let closing = false;
+    async function execute<T extends { ok: boolean }>(command: () => T) {
+      if (closing) throw new Error("Daemon is closing");
+      try {
+        const result = command();
+        if (result.ok) await runEffects();
+        return result;
+      } catch (error) { crash(error); }
+    }
     return {
       agent: record.agent,
-      async launch(input: Launch) {
-        if (closing) throw new Error("Daemon is closing");
-        try {
-          const result = kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId));
-          if (result.ok) await runEffects();
-          return result;
-        } catch (error) { crash(error); }
-      },
+      task: record.task,
+      workspace: record.workspace,
+      createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),
+      launch: (input: Launch) => execute(() => kernel.launch(input, "agentId" in input && listener.hasLauncher(input.agentId))),
       async close() {
         closing = true;
         try {

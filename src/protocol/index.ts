@@ -13,12 +13,14 @@ const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) =
   version: Type.Literal(version), kind: Type.Literal(kind), ...identitySchema.properties,
 });
 const exact = { additionalProperties: false };
+const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 export const messages = {
   launchRequest: Type.Object(launch("launch-request"), exact),
   launchSpec: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
     sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
-    agentDir: Type.String({ pattern: "^/[^\\u0000]+$" }),
+    agentDir: absolutePath,
+    workspace: Type.Optional(Type.Object({ path: absolutePath, gitDir: absolutePath }, exact)),
     confinement: Type.Object({
       env: Type.Record(Type.String({ pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }), Type.String({ pattern: "^[^\\u0000]*$" }), exact),
     }, exact),

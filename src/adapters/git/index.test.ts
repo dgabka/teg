@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { testRootPrefix } from "../../paths.ts";
+import { bareRepository, fixtureGit } from "../../testkit/index.ts";
+import { git } from "./index.ts";
+
+async function files(dir: string, prefix = ""): Promise<[string, string, number][]> {
+  const result: [string, string, number][] = [];
+  for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(dir, entry.name);
+    const name = join(prefix, entry.name);
+    if (entry.isDirectory()) result.push(...await files(path, name));
+    else result.push([name, await readFile(path, "hex"), (await stat(path)).nlink]);
+  }
+  return result;
+}
+
+test("Teg fetches into a private checkout and creates a repeatable worktree without writing to the source", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, author, first, push } = await bareRepository(root);
+  const gitDir = join(root, "state", "checkout.git");
+  const path = join(root, "state", "workspace");
+  const branch = "teg/task-1/agent-1";
+  // A source branch must not take up Teg's branch namespace.
+  fixtureGit(author, "push", source, "HEAD:refs/heads/teg");
+  const original = await files(source);
+  const named = await git.identify(source);
+  await git.fetchCheckout({ source: named.source, gitDir });
+  assert.deepEqual(await files(source), original);
+  assert.deepEqual(named, { repository: source, source });
+  const commit = await push("second");
+  const updated = await files(source);
+  await git.fetchCheckout({ source: named.source, gitDir });
+  const request = { gitDir, path, branch, commit };
+  assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
+  assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
+  assert.equal(fixtureGit(path, "rev-parse", "--path-format=absolute", "--git-common-dir"), gitDir);
+  assert.equal(fixtureGit(path, "branch", "--show-current"), branch);
+  assert.equal(fixtureGit(path, "rev-parse", "HEAD"), commit);
+  assert.equal(await readFile(join(path, "file.txt"), "utf8"), "second");
+  assert.deepEqual(await files(source), updated);
+  assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
+  await assert.rejects(stat(join(gitDir, "objects", "info", "alternates")), { code: "ENOENT" });
+
+  const older = join(root, "state", "older");
+  await git.createWorkspace({ ...request, path: older, branch: "teg/task-1/agent-2", commit: first });
+  assert.equal(fixtureGit(older, "rev-parse", "HEAD"), first);
+  assert.equal(fixtureGit(path, "rev-parse", "HEAD"), commit);
+
+  fixtureGit(author, "remote", "add", "origin", source);
+  const local = await git.identify(author);
+  assert.deepEqual(local, { source: author, repository: source });
+  const manual = await files(author);
+  await git.fetchCheckout({ source: local.source, gitDir });
+  assert.deepEqual(await files(author), manual);
+});

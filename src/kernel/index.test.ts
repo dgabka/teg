@@ -4,17 +4,91 @@ import { openRecord } from "../record/index.ts";
 import { fakeClock } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
 
-function setup(t: { after: (close: () => void) => void }, lastEffect = "effect-2") {
+const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
+const launchIds = ["agent-1", conversation, "effect-1"];
+
+function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"]) {
   const record = openRecord(":memory:");
   t.after(() => record.close());
   const roles = new Map([["engineer", { env: { PATH: "/bin" } }]]);
-  const ids = ["agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1", lastEffect];
   const kernel = createKernel(record, {
     roles, clock: fakeClock(42), newId: () => ids.shift()!, agentDirectory: () => "/agents/agent-1",
-    rexSession: "session:test",
+    rexSession: "session:test", workspaceDirectory: () => "/workspaces/agent-1",
   });
   return { record, roles, kernel };
 }
+
+const commit = "1".repeat(40);
+const taskInput = { role: "engineer", instructions: "Make a change", startCommit: commit };
+
+test("a Task naming two repositories leaves nothing in the Record", t => {
+  const { kernel, record } = setup(t);
+  assert.deepEqual(kernel.createTask({ ...taskInput, repositories: ["/first", "/second"] }),
+    { ok: false, reason: "invalid-message" });
+  assert.equal(record.task("agent-1"), undefined);
+  assert.deepEqual(record.events(), []);
+  assert.deepEqual(record.pendingEffects(), []);
+});
+
+test("launch waits for the recorded Workspace and reuses it for the same Agent and repository", t => {
+  const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "effect-1",
+    "task-2", "fetch-2"]);
+  const task = kernel.createTask({ ...taskInput, repositories: ["/source"] });
+  assert.ok(task.ok);
+  assert.deepEqual(record.task("task-1"), { id: "task-1", ...taskInput, source: "/source", resultCommit: commit, checkout: null });
+  assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source" }]);
+  assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
+  const checkout = { repository: "/source", gitDir: "/checkouts/source.git" };
+  assert.ok(kernel.checkoutFetched("fetch-1", checkout).ok);
+
+  const launch = kernel.launch({ taskId: "task-1" });
+  assert.ok(launch.ok);
+  const workspace = { path: "/workspaces/agent-1", gitDir: checkout.gitDir, branch: "teg/task-1/agent-1" };
+  assert.deepEqual(record.pendingEffects(), [{ kind: "create-workspace", id: "workspace-1", taskId: "task-1",
+    agentId: "agent-1", launchNumber: 1, repository: "/source", commit, ...workspace }]);
+  assert.equal(record.workspace("agent-1", "/source"), undefined);
+  assert.equal(kernel.launchSpec(launch.value).ok, false);
+  assert.deepEqual(kernel.requestWorkspace("task-1", "agent-1"), { ok: true, value: undefined });
+  assert.equal(record.pendingEffects().length, 1);
+
+  assert.equal(kernel.workspaceCreated("workspace-1", { ...workspace, branch: "wrong" }).ok, false);
+  assert.equal(record.workspace("agent-1", "/source"), undefined);
+  assert.equal(record.pendingEffects()[0]?.kind, "create-workspace");
+  assert.ok(kernel.workspaceCreated("workspace-1", workspace).ok);
+  assert.ok(kernel.workspaceCreated("workspace-1", workspace).ok);
+  assert.deepEqual(record.workspace("agent-1", "/source"), workspace);
+  assert.deepEqual(kernel.requestWorkspace("task-1", "agent-1"), { ok: true, value: workspace });
+  assert.deepEqual(record.pendingEffects(), [{ kind: "create-block", id: "effect-1", agentId: "agent-1",
+    launchNumber: 1, sessionId: "session:test" }]);
+  const spec = kernel.launchSpec(launch.value);
+  assert.ok(spec.ok);
+  assert.deepEqual(spec.value.workspace, { path: workspace.path, gitDir: workspace.gitDir });
+
+  assert.ok(kernel.createTask({ ...taskInput, repositories: ["file:///source"] }).ok);
+  assert.ok(kernel.checkoutFetched("fetch-2", checkout).ok);
+  assert.deepEqual(kernel.requestWorkspace("task-2", "agent-1"), { ok: true, value: workspace });
+  assert.deepEqual(record.pendingEffects().map(effect => effect.kind), ["create-block"]);
+});
+
+test("failure to request a Workspace rolls back the launch and its event", t => {
+  const { kernel, record } = setup(t, ["task-1", "duplicate", "agent-1", conversation, "duplicate"]);
+  assert.ok(kernel.createTask({ ...taskInput, repositories: ["/source"] }).ok);
+  assert.ok(kernel.checkoutFetched("duplicate", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
+  const events = record.events();
+  assert.throws(() => kernel.launch({ taskId: "task-1" }), /UNIQUE constraint failed: git_effects.id/);
+  assert.equal(record.agent("agent-1"), undefined);
+  assert.deepEqual(record.events(), events);
+  assert.deepEqual(record.pendingEffects(), []);
+});
+
+test("a Task without a repository requests no Git effects", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds]);
+  assert.ok(kernel.createTask({ role: "engineer", instructions: "Make a plan" }).ok);
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.ok(kernel.launch({ taskId: "task-1" }).ok);
+  assert.equal(record.agent("agent-1")?.spec.workspace, undefined);
+  assert.equal(record.pendingEffects()[0]?.kind, "create-block");
+});
 
 test("launch records an Agent and its intent before the block exists", t => {
   const { kernel, record } = setup(t);
@@ -58,7 +132,7 @@ test("a later launch keeps the stored spec and accepts only its own hello", t =>
 });
 
 test("failure to request a block rolls back the launch number and event", t => {
-  const { kernel, record } = setup(t, "effect-1");
+  const { kernel, record } = setup(t, [...launchIds, "effect-1"]);
   kernel.launch({ role: "engineer" });
   kernel.blockCreated("effect-1", "block:first");
   kernel.hello({ agentId: "agent-1", launchNumber: 1 });
