@@ -52,6 +52,14 @@ export const programs = {
   probe: fileURLToPath(new URL("./probe/index.ts", import.meta.url)),
 };
 
+export const tegInstallation = resolve(fileURLToPath(new URL("../", import.meta.url)));
+export const extensionRuntimePaths = [
+  programs.extension,
+  join(tegInstallation, "src/protocol/index.ts"),
+  join(tegInstallation, "package.json"),
+  join(tegInstallation, "node_modules/@sinclair/typebox"),
+];
+
 export const startupProbePrefix = () => join(tmpdir(), "teg-probe-");
 
 export function startupProbePaths(root: string) {

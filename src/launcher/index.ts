@@ -7,7 +7,7 @@ import type { Socket } from "node:net";
 import { delimiter, isAbsolute, join } from "node:path";
 import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
-import { programs } from "../paths.ts";
+import { extensionRuntimePaths, programs } from "../paths.ts";
 import {
   agentCommand, agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
   lines, maxFrameBytes, maxLaunchFrameBytes, messages, receive, sameLaunch, validate, version,
@@ -41,7 +41,10 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
     await writeLaunchFile(spec.agentDir, "mcp.json", JSON.stringify({ mcpServers }));
     argv.push("-e", "builtin:mcp");
   }
-  const sandbox = await buildSandbox(spec, argv, { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
+  // Load Teg's built-in extension without restoring the rest of the Checkout under HOME.
+  const confinement = { ...spec.confinement, readOnly: [...spec.confinement.readOnly, ...extensionRuntimePaths] };
+  const sandbox = await buildSandbox({ ...spec, confinement }, argv,
+    { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
   if (socket.destroyed) {
     sandbox.cleanup();
     throw new Error("Kernel channel closed before Pi started");

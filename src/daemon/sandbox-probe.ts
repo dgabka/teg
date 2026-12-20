@@ -6,7 +6,7 @@ import { prepareProbeWorkspace } from "../adapters/git/index.ts";
 import { runtimeWriteDefaults } from "../adapters/sandbox/index.ts";
 import { agentConfinement } from "../kernel/index.ts";
 import type { Sandbox } from "../kernel/index.ts";
-import { programs, startupProbePaths, startupProbePrefix } from "../paths.ts";
+import { programs, startupProbePaths, startupProbePrefix, tegInstallation } from "../paths.ts";
 import type { SandboxProbeResult } from "../protocol/index.ts";
 
 export async function runStartupProbe(sandbox: Sandbox,
@@ -24,6 +24,9 @@ export async function runStartupProbe(sandbox: Sandbox,
       const { gitDir, path } = p.workspace;
       const commands = await prepareProbeWorkspace(p.checkout, gitDir, p.kernelDir, path, { ...env, HOME: p.agentDir });
       const confinement = agentConfinement({ home: p.home, agentsDirectory: p.agents }, { env }, p.agentDir, p.workspace, p.checkout);
+      // Exercise the runtime carve-outs even when the disposable home does not contain Teg.
+      confinement.hidden.push(tegInstallation);
+      confinement.readOnly.push(programs.probe);
       const sockets = {
         "launcher socket": { path: launcherSocket, allowed: false },
         "user socket": { path: userSocket, allowed: false },
