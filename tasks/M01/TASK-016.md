@@ -1,6 +1,6 @@
 # TASK-016: The outcome tool returns the kernel's verdict
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

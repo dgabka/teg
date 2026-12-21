@@ -1,6 +1,6 @@
 # TASK-010: The kernel accepts a Task's commit into the kernel repository
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-003
 
 ## Objective

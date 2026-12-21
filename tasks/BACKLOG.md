@@ -2,6 +2,8 @@
 
 ## M1: One sandboxed Agent
 
+Accepted on 2026-12-21 at `f120537`. On Linux, the integration, conformance and scenario suites passed, and one manual run with a real model, following the README, completed its Task. Suggestions BR-06 to BR-09 in [M01-batch-review.md](../reviews/M01-batch-review.md) remain open and optional.
+
 Scope: [ROADMAP.md](../docs/ROADMAP.md) M1, including the contracts that exist from M1 on, with two findings from the second pass of [roadmap-review.md](../reviews/roadmap-review.md):
 
 - RR-09: the extension cancels every compaction from M1 ([TASK-008](M01/TASK-008.md)). Rotation and handoff notes are not in M1.
@@ -30,25 +32,25 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 
 | ID | Title | Status | Dependencies | Commit | Review |
 | --- | --- | --- | --- | --- | --- |
-| [TASK-001](M01/TASK-001.md) | The Teg extension talks to the kernel over an inherited descriptor | implemented | none | `6782745`, `f7c312e` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-015](M01/TASK-015.md) | The launcher runs Pi inside the sandbox | implemented | TASK-001 | `0ae6af1`, `3198b55` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-002](M01/TASK-002.md) | The kernel launches an Agent from the Record into a hidden Rex block | implemented | TASK-015 | `8e68c1d` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-003](M01/TASK-003.md) | A Workspace is a worktree of Teg's checkout | implemented | TASK-002 | `ab3003f`, `2e06a59`, `8b7846b` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-004](M01/TASK-004.md) | The Agent's sandbox confines it, proven by a probe | implemented | TASK-015, TASK-003 | `1dfae75` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-005](M01/TASK-005.md) | A failing startup probe prevents every launch | implemented | TASK-002, TASK-004 | `48d90aa`, `5abfaa3` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-006](M01/TASK-006.md) | The kernel issues model tokens to Agents | implemented | TASK-002 | `5b5d8c6`, `9f34ee2` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-007](M01/TASK-007.md) | The Task reaches its Agent as an acknowledged message | implemented | TASK-003, TASK-006 | `4f37b5d` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-008](M01/TASK-008.md) | The extension cancels every compaction | implemented | TASK-006 | `9964032` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-009](M01/TASK-009.md) | Pi's tools, extensions and MCP servers are confined | implemented | TASK-004, TASK-006 | `f21b585`, `5e04f8b`, `0874444` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-010](M01/TASK-010.md) | The kernel accepts a Task's commit into the kernel repository | implemented | TASK-003 | `752afee`, `0099648` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-011](M01/TASK-011.md) | The Agent reports its outcome over the channel | implemented | TASK-007, TASK-010 | `32b0400` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-012](M01/TASK-012.md) | `teg status` shows Tasks, Agents and accepted commits | implemented | TASK-005, TASK-010 | `f91c386` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-013](M01/TASK-013.md) | The kernel loads the user's checkouts and Roles from configuration | implemented | TASK-004, TASK-006, TASK-009 | `b590296` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-014](M01/TASK-014.md) | Give the kernel a Task and run M1 end to end | implemented | TASK-005, TASK-008, TASK-011, TASK-012, TASK-013 | `ad6d381` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-016](M01/TASK-016.md) | The outcome tool returns the kernel's verdict | implemented | none | `a1fc61f`, `1a19243` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-017](M01/TASK-017.md) | `teg status` shows the current attempt's outcome | implemented | none | `195c3e0` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-018](M01/TASK-018.md) | A failing token renewal backs off and shows in status | implemented | TASK-017 | `699715c` | [batch review](../reviews/M01-batch-review.md) |
-| [TASK-019](M01/TASK-019.md) | A launch failure is recorded as a Task event on a defined Agent state | implemented | none | `c4b0975` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-001](M01/TASK-001.md) | The Teg extension talks to the kernel over an inherited descriptor | accepted | none | `6782745`, `f7c312e` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-015](M01/TASK-015.md) | The launcher runs Pi inside the sandbox | accepted | TASK-001 | `0ae6af1`, `3198b55` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-002](M01/TASK-002.md) | The kernel launches an Agent from the Record into a hidden Rex block | accepted | TASK-015 | `8e68c1d` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-003](M01/TASK-003.md) | A Workspace is a worktree of Teg's checkout | accepted | TASK-002 | `ab3003f`, `2e06a59`, `8b7846b` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-004](M01/TASK-004.md) | The Agent's sandbox confines it, proven by a probe | accepted | TASK-015, TASK-003 | `1dfae75` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-005](M01/TASK-005.md) | A failing startup probe prevents every launch | accepted | TASK-002, TASK-004 | `48d90aa`, `5abfaa3` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-006](M01/TASK-006.md) | The kernel issues model tokens to Agents | accepted | TASK-002 | `5b5d8c6`, `9f34ee2` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-007](M01/TASK-007.md) | The Task reaches its Agent as an acknowledged message | accepted | TASK-003, TASK-006 | `4f37b5d` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-008](M01/TASK-008.md) | The extension cancels every compaction | accepted | TASK-006 | `9964032` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-009](M01/TASK-009.md) | Pi's tools, extensions and MCP servers are confined | accepted | TASK-004, TASK-006 | `f21b585`, `5e04f8b`, `0874444` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-010](M01/TASK-010.md) | The kernel accepts a Task's commit into the kernel repository | accepted | TASK-003 | `752afee`, `0099648` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-011](M01/TASK-011.md) | The Agent reports its outcome over the channel | accepted | TASK-007, TASK-010 | `32b0400` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-012](M01/TASK-012.md) | `teg status` shows Tasks, Agents and accepted commits | accepted | TASK-005, TASK-010 | `f91c386` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-013](M01/TASK-013.md) | The kernel loads the user's checkouts and Roles from configuration | accepted | TASK-004, TASK-006, TASK-009 | `b590296` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-014](M01/TASK-014.md) | Give the kernel a Task and run M1 end to end | accepted | TASK-005, TASK-008, TASK-011, TASK-012, TASK-013 | `ad6d381` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-016](M01/TASK-016.md) | The outcome tool returns the kernel's verdict | accepted | none | `a1fc61f`, `1a19243` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-017](M01/TASK-017.md) | `teg status` shows the current attempt's outcome | accepted | none | `195c3e0` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-018](M01/TASK-018.md) | A failing token renewal backs off and shows in status | accepted | TASK-017 | `699715c` | [batch review](../reviews/M01-batch-review.md) |
+| [TASK-019](M01/TASK-019.md) | A launch failure is recorded as a Task event on a defined Agent state | accepted | none | `c4b0975` | [batch review](../reviews/M01-batch-review.md) |
 
 ## Coverage
 

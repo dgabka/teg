@@ -2,7 +2,7 @@
 
 Review of the M1 implementation, `6782745` to `0874444` on top of the plan at `7f13153`, against [BACKLOG.md](../tasks/BACKLOG.md), the M1 tickets and the approved design. The corrections are `a1fc61f` to `1a19243`. Locations of corrected findings refer to `0874444`, and those of open findings to `1a19243`.
 
-Verdict: **approved**. BR-01 to BR-05 and BR-10 are corrected. M1 acceptance still requires the Linux integration, conformance and scenario suites to pass, including the Agent integration test for BR-01, and the manual run with a real model. BR-06 to BR-09 are optional.
+Verdict: **approved**. BR-01 to BR-05 and BR-10 are corrected. BR-06 to BR-09 are optional. M1's acceptance is recorded in [BACKLOG.md](../tasks/BACKLOG.md).
 
 ## Major
 
@@ -78,4 +78,4 @@ Verdict: **approved**. BR-01 to BR-05 and BR-10 are corrected. M1 acceptance sti
 
 ## Verification
 
-Type checking, lint, the architecture test and the unit tests under `src/` pass on macOS at `1a19243`; the Bun tests ran on Bun 1.4.5 from nixpkgs rather than the flake's pin. BR-01 to BR-04 were reproduced in process before correction, BR-10's regression test fails against the earlier daemon, and a populated Record upgrades from schema 11 to 12 with its events intact. `tests/integration`, `tests/conformance` and `tests/scenarios` need Linux and were not run, so ISO-1 to ISO-9, the hidden-block launch, the corrected report in a real Pi and the end-to-end scenario rest on reading the code and tests. The manual run with a real model is due at acceptance.
+Type checking, lint, the architecture test and the unit tests under `src/` pass on macOS at `1a19243`; the Bun tests ran on Bun 1.4.5 from nixpkgs rather than the flake's pin. BR-01 to BR-04 were reproduced in process before correction, BR-10's regression test fails against the earlier daemon, and a populated Record upgrades from schema 11 to 12 with its events intact. `tests/integration`, `tests/conformance` and `tests/scenarios` need Linux and were run there at M1 acceptance, together with the manual run with a real model.

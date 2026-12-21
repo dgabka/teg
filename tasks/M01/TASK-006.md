@@ -1,6 +1,6 @@
 # TASK-006: The kernel issues model tokens to Agents
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-002
 
 ## Objective

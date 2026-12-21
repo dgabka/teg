@@ -1,6 +1,6 @@
 # TASK-017: `teg status` shows the current attempt's outcome
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

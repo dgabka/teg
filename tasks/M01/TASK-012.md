@@ -1,6 +1,6 @@
 # TASK-012: `teg status` shows Tasks, Agents and accepted commits
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-005, TASK-010
 
 ## Objective

@@ -1,6 +1,6 @@
 # TASK-015: The launcher runs Pi inside the sandbox
 
-Status: implemented
+Status: accepted
 Assignee: escalation engineer
 Dependencies: TASK-001
 

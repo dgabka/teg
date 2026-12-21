@@ -1,6 +1,6 @@
 # TASK-019: A launch failure is recorded as a Task event on a defined Agent state
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

@@ -1,6 +1,6 @@
 # TASK-007: The Task reaches its Agent as an acknowledged message
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-003, TASK-006
 
 ## Objective

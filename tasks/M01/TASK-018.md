@@ -1,6 +1,6 @@
 # TASK-018: A failing token renewal backs off and shows in status
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-017
 
 ## Objective

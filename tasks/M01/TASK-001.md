@@ -1,6 +1,6 @@
 # TASK-001: The Teg extension talks to the kernel over an inherited descriptor
 
-Status: implemented
+Status: accepted
 Assignee: escalation engineer
 Dependencies: none
 

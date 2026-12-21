@@ -1,6 +1,6 @@
 # TASK-013: The kernel loads the user's checkouts and Roles from configuration
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-004, TASK-006, TASK-009
 
 ## Objective
