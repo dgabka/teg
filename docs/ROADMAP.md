@@ -38,7 +38,7 @@ Requirements: ISO-1–3, ISO-4 for the environment, ISO-5, ISO-6 for one Agent, 
 
 Chief turns a request into a Goal and a Task it manages, and the kernel delivers the result to GitHub.
 
-Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance and forge Gate waivers, EXE-10, GATE-7, GATE-10 for delivery, GATE-11, DLV-1–4, DLV-5 for CI logs, DLV-6–9, PLAT-4, PLAT-7, REC-9.
+Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance and forge Gate waivers, EXE-10, GATE-7, GATE-10 for delivery, GATE-11, DLV-1–4, DLV-5 for CI logs, DLV-6–10, PLAT-4, PLAT-7, REC-9.
 
 ## M3: Plans, Milestones and Gates
 

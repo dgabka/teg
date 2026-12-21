@@ -124,18 +124,20 @@ Pausing, cancelling or reassigning a Task takes effect only once its Agent has s
 
 ## Repositories
 
-Teg works on any repository the user points it at, by one of their checkouts or by its address. No repository is configured. The kernel identifies a repository by the address of its remote and takes the forge from that address's host. github.com is known as GitHub. Configuration lists other forge hosts with their kind, and can mark a host as mirror-only. A repository on a known forge host is delivered as a merge request where the Standing policies allow it. A repository on a mirror-only or unknown host is delivered as a local branch and never receives a merge request. The kernel reaches a forge with the user's own login: on GitHub, `gh` for the API and `git push` with the user's Git credentials.
+Teg works on any repository the user points it at, by one of their checkouts or by its address. No repository is configured. The kernel identifies a repository by the address of its remote and takes the forge from that address's host. github.com is known as GitHub. Configuration lists other forge hosts with their kind, and can mark a host as mirror-only. A repository on a known forge host is delivered as a merge request unless the user or a Standing policy keeps the work local. A repository on a mirror-only or unknown host is delivered as a local branch and never receives a merge request. Work that adds no commit delivers nothing. The kernel reaches a forge with the user's own login: on GitHub, `gh` for the API and `git push` with the user's Git credentials.
 
 For each repository Teg keeps two things:
 
 | | Written by | Purpose |
 | --- | --- | --- |
-| Checkout with worktrees | Agents and the kernel | Each Workspace is a worktree on the branch `teg/<operation>/<agent>`. |
+| Checkout with worktrees | Agents and the kernel | Each Workspace is a worktree on the branch `teg/<operation>/<agent>`, which never leaves Teg's checkout. |
 | Kernel repository | The kernel only | Holds every accepted commit. The result of an Operation is a commit recorded here. |
 
 Accepting a Task's commits is one step that can be repeated safely. The kernel records its intent, copies the commits into the kernel repository, checks that they build directly on the current result commit, and records the new result commit together with the Task's completion. A crash at any point leaves either the old result or the new one. Dependent Tasks are released only after that record.
 
 Gates, Workspaces for verification and pushes all use exact commit IDs from the kernel repository. Branches in the checkout are a convenience, and the kernel resets them from the Record. A push states the remote commit the kernel last pushed. If the remote holds something else, delivery stops and the user is told. A merge request is found by its branch name, which is unique to the Operation.
+
+A Task that names no start commit starts at the head of the default branch at its repository's address, and its merge request targets that branch. The Agent that titles a merge request also names its branch, in the repository's own style such as `fix/readme-typo`: the Director for an Operation, and Chief for a Task it manages. Such a Task's merge request takes Chief's title for the Goal, and the accepted attempt's summary as its description. To publish nothing that mentions Teg (DLV-10), Agents commit under the user's Git identity for the repository, which the kernel writes into the configuration of Teg's checkout. The kernel accepts no commit with another identity, or with a message that mentions Teg or its identifiers, and refuses such a branch name, title or description.
 
 The kernel records its intent before it creates a worktree, a branch or a merge request, and adopts what it finds on restart. It removes a Workspace only when nothing in it is uncommitted or untracked, apart from ignored files. Anything else is kept and reported.
 
@@ -160,7 +162,7 @@ The forge Gate fails when no result arrives within one time limit, 10 minutes by
 | Read and write | The Agent's Workspaces, the checkout's Git directory except as listed below, and a private directory holding its home, Conversation and temporary files |
 | Read only | The system, the user's checkouts, and the checkout's hooks, configuration and other Agents' worktree entries |
 | Hidden | The user's home directory apart from the checkouts and whatever the Role grants, and other Agents' private directories |
-| Local sockets | None, unless the Role grants them. An Agent with the grant can reach Rex and Docker and is trusted accordingly. |
+| Local sockets | None, unless the Role grants them. An Agent with the grant can reach Rex and Docker and is trusted accordingly. Chief's Role cannot have the grant, which would put the user socket in its reach. |
 | Environment | Built from the Role. Nothing is inherited from the user. |
 
 The sandbox is built with the library interface of Anthropic Sandbox Runtime at a pinned version, on both platforms. At start the kernel runs a probe inside the sandbox that attempts each forbidden action. If the probe fails, the kernel launches no Agent. A Role names the capabilities it needs, such as a browser, and is unavailable on a host where the probe for that capability has not passed.

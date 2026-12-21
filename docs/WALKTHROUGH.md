@@ -10,7 +10,7 @@ You have written three kinds of file:
 | --- | --- |
 | Roles | `planner`, `frontend-engineer`, `junior-engineer`, `reviewer`, `qa`, each with its model, skills and access |
 | Operation definition | `frontend-ticket`: one planner, up to two frontend engineers, one junior, one reviewer, one QA. Gates: `npm test`, a review, a QA pass. Limits: two retries per Task, three review cycles per Milestone. |
-| Standing policy | For `sageveil`: Teg may open pull requests, and every pull request needs a review. |
+| Standing policy | For `sageveil`: every pull request needs a review. |
 
 ## The run
 
@@ -20,7 +20,7 @@ You have written three kinds of file:
 4. **You look in.** From your phone, `teg status` shows Goal 12 with four of nine Tasks done and two Agents working. `teg attach` places one Engineer's pane beside yours, mid-response. You type "use the existing Button component" and detach. The Engineer keeps working, and before it finishes it tells the Director what you asked and whether that changed the scope.
 5. **The Milestone.** With Task 5 done, the kernel stops handing out Tasks and runs `npm test` itself on that exact commit. It launches a `reviewer` and a `qa` Agent on the same commit. The reviewer reports a failure with two findings. The Director adds two fix Tasks and the Engineers complete them. The kernel runs `npm test` again, QA runs again, and the same reviewer is resumed to check the fixes. All three pass on the new commit, and Tasks 6 to 9 start.
 6. **A reboot.** The machine restarts overnight. The kernel starts, compares the Record with what is running and relaunches each Agent into its own Conversation. Each is told that its last step may have been cut off and checks before repeating anything.
-7. **Delivery.** The final Milestone passes. The kernel pushes the result and opens a draft pull request through your forge login, with a title and description the Director wrote. CI fails on lint. The kernel passes the CI log to the Director, who adds a fix Task. Every Gate passes again on the fix, the kernel pushes again, CI passes and the kernel marks the pull request ready.
+7. **Delivery.** The final Milestone passes. The kernel pushes the result to a branch the Director named and opens a draft pull request through your forge login, with a title and description the Director wrote. CI fails on lint. The kernel passes the CI log to the Director, who adds a fix Task. Every Gate passes again on the fix, the kernel pushes again, CI passes and the kernel marks the pull request ready.
 8. **Teg calls you.** The Teg pane beside Chief reports that it is waiting on you: "Goal 12 ready: PR #57." You ask Chief why review took three rounds, and it answers from the Record. You ask for a smaller button: the Goal returns to open, the Engineer who built it is resumed with its Conversation, every Gate passes on the change and the pull request is updated. The Teg pane then offers "Accept Goal 12" and you confirm.
 9. **Afterwards.** The Agents are retired, their Workspaces removed and their Conversations archived for 30 days. The pull request stays open for you to merge. Chief saves a memory: "sageveil: reuse the existing Button component." Months later you ask why, and Chief finds that file.
 

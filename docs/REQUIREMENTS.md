@@ -113,6 +113,7 @@ Rationale: [ADR 0015](adr/0015-kernel-delivers.md), [ADR 0023](adr/0023-draft-un
 | DLV-7 | For a repository on a mirror-only or unknown host, and for work the user asked to keep local, the result stays as a branch in Teg's checkout and no merge request is opened. |
 | DLV-8 | If the remote branch holds a commit the kernel did not push, delivery stops and the user is told. |
 | DLV-9 | A Goal is ready only when all its work is ready, and returns to open when work is added. |
+| DLV-10 | Nothing Teg publishes mentions Teg or its identifiers: not branch names, commit messages, or merge request titles and descriptions. Every published commit has the user's Git identity for its repository as author and committer. |
 
 ## Recovery
 

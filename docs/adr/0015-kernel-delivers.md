@@ -1,6 +1,6 @@
 # The kernel delivers
 
-Delivery must not create duplicate merge requests after a restart, and Agents should hold no credentials that let them push. When the final Milestone's command and verdict Gates pass, the kernel pushes the Operation's result and opens or updates one merge request per repository through the user's existing forge login. An Agent writes the title and description. The kernel then reads CI ([ADR 0023](0023-draft-until-ci-passes.md)).
+Delivery must not create duplicate merge requests after a restart, and Agents should hold no credentials that let them push. When the final Milestone's command and verdict Gates pass, the kernel pushes the Operation's result and opens or updates one merge request per repository through the user's existing forge login. An Agent names the branch and writes the title and description. The kernel then reads CI ([ADR 0023](0023-draft-until-ci-passes.md)).
 
 ## Considered Options
 
