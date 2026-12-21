@@ -239,8 +239,14 @@ test("two running Agents due before expiry share one renewal command", async t =
   const paths = testPaths(root);
   await mkdir(paths.runtime);
   const clock = fakeClock();
-  const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 600_000 }));
-  const daemon = await startDaemon({ ...options(paths), clock, modelLogin, host: fakeHost().host });
+  let failRenewal = false;
+  const { modelLogin, requests } = fakeModelLogin(async () =>
+    failRenewal ? { error: "login unavailable" } : { expires: clock.now() + 600_000 });
+  const configuredRoles = new Map([
+    ["engineer", { env: {}, provider: "openai-codex" as const }],
+    ["reviewer", { env: {}, provider: "github-copilot" as const }],
+  ]);
+  const daemon = await startDaemon({ ...options(paths), roles: configuredRoles, clock, modelLogin, host: fakeHost().host });
   try {
     const agents = [];
     for (let i = 0; i < 2; i++) {
@@ -254,14 +260,32 @@ test("two running Agents due before expiry share one renewal command", async t =
       launcher.write(encode({ ...launch.value, kind: "hello", version }));
       await receive(messages.helloReply, reader);
     }
+    const other = await daemon.launch({ role: "reviewer" });
+    assert.ok(other.ok);
     clock.advance(239_999);
     await daemon.renewModelTokens();
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 3);
     clock.advance(1);
+    failRenewal = true;
     await Promise.all([daemon.renewModelTokens(), daemon.renewModelTokens()]);
-    assert.deepEqual(requests.slice(2), [{ provider: "openai-codex", minimumValidityMs: 420_000,
+    assert.deepEqual(requests.slice(3), [{ provider: "openai-codex", minimumValidityMs: 420_000,
       agentDirs: agents.map(agent => daemon.agent(agent)!.spec.agentDir) }]);
-    assert.deepEqual(agents.map(agent => daemon.agent(agent)?.modelExpires), [840_000, 840_000]);
+    const { stdout } = await status(paths);
+    for (const agent of agents) {
+      assert.ok(stdout.split("\n").some(line => line.startsWith(`  ${agent}:`) &&
+        line.endsWith(" | Renewal error: login unavailable")), stdout);
+    }
+    assert.ok(stdout.split("\n").some(line => line.startsWith(`  ${other.value.agentId}:`) &&
+      !line.includes("Renewal error")), stdout);
+    clock.advance(4_999);
+    await daemon.renewModelTokens();
+    assert.equal(requests.length, 4);
+    clock.advance(1);
+    failRenewal = false;
+    await daemon.renewModelTokens();
+    assert.equal(requests.length, 5);
+    assert.deepEqual(agents.map(agent => daemon.agent(agent)?.modelExpires), [845_000, 845_000]);
+    assert.doesNotMatch((await status(paths)).stdout, /Renewal error/);
   } finally { await daemon.close(); }
 });
 

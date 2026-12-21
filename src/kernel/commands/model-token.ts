@@ -35,6 +35,11 @@ export function renewModelTokens(tx: Tx, running: readonly string[], clock: Cloc
   const now = clock.now();
   for (const [provider, agents] of providers) {
     if (!agents.some(agent => (agent.modelExpires ?? 0) <= now + renewBeforeMs) || tx.hasPendingRenewal(provider)) continue;
+    // Seven consecutive failures reach the cap (5, 10, 20, 40, 80, 160, 300 seconds).
+    const completions = tx.renewalCompletions(provider, 7);
+    const success = completions.findIndex(completion => completion.error === null);
+    const failures = success < 0 ? completions.length : success;
+    if (failures && now < completions[0].at + Math.min(300_000, 5_000 * 2 ** (failures - 1))) continue;
     const targets: LaunchIdentity[] = agents.map(({ agentId, launchNumber }) => ({ agentId, launchNumber }));
     request(tx, { id: newId(), kind: "model-token", provider, targets, blockEffectId: null }, now);
   }

@@ -63,6 +63,7 @@ export const messages = {
       ...identitySchema.properties,
       state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"), Type.Literal("failed")]),
       launchError: Type.Optional(Type.Literal("model-login-failed")),
+      renewalError: Type.Optional(Type.String()),
     }, exact)),
     probe: Type.Union([sandboxProbeResult, Type.Null()]),
   }, exact),

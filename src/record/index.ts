@@ -133,6 +133,11 @@ export function openRecord(path: string) {
     return { ...data, kind: "model-token" as const, targets: JSON.parse(targets) as LaunchIdentity[],
       result: result === null ? null : JSON.parse(result) as ModelTokenResult };
   }
+  function renewalCompletions(provider: ModelProvider, limit: number) {
+    return db.prepare(`SELECT e.at, e.error FROM events e JOIN model_effects m ON m.id = e.model_effect_id
+      WHERE m.provider = ? AND m.block_effect_id IS NULL AND e.kind IN ('model-token-issued', 'model-token-failed')
+      ORDER BY e.sequence DESC LIMIT ?`).all(provider, limit) as { at: number; error: string | null }[];
+  }
   function launchModelStatus({ agentId, launchNumber }: LaunchIdentity) {
     const row = db.prepare(`SELECT m.result FROM model_effects m JOIN effects b ON b.id = m.block_effect_id
       WHERE b.agent_id = ? AND b.launch_number = ?`).get(agentId, launchNumber);
@@ -208,6 +213,7 @@ export function openRecord(path: string) {
     retryModelToken(id: string) {
       db.prepare("UPDATE model_effects SET result = NULL WHERE id = ?").run(id);
     },
+    renewalCompletions,
     hasPendingRenewal(provider: ModelProvider) {
       return !!db.prepare("SELECT 1 FROM model_effects WHERE provider = ? AND block_effect_id IS NULL AND result IS NULL")
         .get(provider);
@@ -309,8 +315,17 @@ export function openRecord(path: string) {
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
       .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
-    agentStatuses: () => db.prepare(`SELECT ${agentStatus} FROM agents ORDER BY rowid`).all()
-      .map(row => row.state === "failed" ? { ...row, launchError: "model-login-failed" } : { ...row }) as Status["agents"],
+    agentStatuses: () => {
+      const agents = db.prepare(`SELECT ${agentStatus}, provider FROM agents ORDER BY rowid`).all() as
+        (Status["agents"][number] & { provider: ModelProvider })[];
+      const errors = new Map<ModelProvider, string | null>();
+      return agents.map(({ provider, ...agent }): Status["agents"][number] => {
+        if (!errors.has(provider)) errors.set(provider, renewalCompletions(provider, 1)[0]?.error ?? null);
+        const renewalError = errors.get(provider) ?? null;
+        return { ...agent, ...(agent.state === "failed" ? { launchError: "model-login-failed" } : {}),
+          ...(renewalError === null ? {} : { renewalError }) };
+      });
+    },
     readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' ORDER BY rowid")
       .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,

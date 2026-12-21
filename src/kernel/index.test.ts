@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { testRootPrefix } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import { fakeClock, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
@@ -55,6 +58,58 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
   });
   assert.deepEqual(record.events(), events);
   assert.deepEqual(record.pendingEffects(), effects);
+});
+
+test("renewal backoff doubles to five minutes, survives restart, and resets after success", t => {
+  const root = mkdtempSync(testRootPrefix());
+  const path = join(root, "record.sqlite");
+  let record = openRecord(path);
+  t.after(() => { record.close(); rmSync(root, { recursive: true, force: true }); });
+  const clock = fakeClock();
+  let nextId = 0;
+  const ids = ["probe-1", "agent-1", conversation, "launch-token"];
+  const options: KernelOptions = {
+    roles: new Map([["engineer", { env: {} }]]), clock, newId: () => ids.shift() ?? String(++nextId),
+    agentDirectory: () => "/agents/agent-1", workspaceDirectory: () => "/workspaces/agent-1",
+    home: "/home/user", agentsDirectory: "/agents",
+  };
+  let kernel = createKernel(record, options);
+  passStartupProbe(kernel);
+  const launch = kernel.launch({ role: "engineer" });
+  assert.ok(launch.ok);
+  assert.ok(kernel.modelTokenFinished("launch-token", { expires: 600_000 }).ok);
+  clock.advance(240_000);
+  const renew = () => {
+    assert.ok(kernel.renewModelTokens([launch.value.agentId]).ok);
+    return record.pendingEffects().find(effect => effect.kind === "model-token" && effect.blockEffectId === null);
+  };
+  const error = "login unavailable";
+  let effect = renew();
+  assert.ok(effect);
+  for (const interval of [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000]) {
+    assert.ok(kernel.modelTokenFinished(effect.id, { error }).ok);
+    if (interval === 20_000) {
+      record.close();
+      record = openRecord(path);
+      kernel = createKernel(record, options);
+    }
+    clock.advance(interval - 1);
+    const events = record.events();
+    assert.equal(renew(), undefined);
+    assert.deepEqual(record.events(), events);
+    clock.advance(1);
+    effect = renew();
+    assert.ok(effect);
+  }
+  assert.ok(kernel.modelTokenFinished(effect.id, { expires: clock.now() + 600_000 }).ok);
+  clock.advance(240_000);
+  effect = renew();
+  assert.ok(effect);
+  assert.ok(kernel.modelTokenFinished(effect.id, { error }).ok);
+  clock.advance(4_999);
+  assert.equal(renew(), undefined);
+  clock.advance(1);
+  assert.ok(renew());
 });
 
 test("startup settles an assignment left open by a previously recorded launch failure", t => {
