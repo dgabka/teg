@@ -1,6 +1,6 @@
 # TASK-003: A Workspace is a worktree of Teg's checkout
 
-Status: ready
+Status: implemented
 Dependencies: TASK-002
 
 ## Objective

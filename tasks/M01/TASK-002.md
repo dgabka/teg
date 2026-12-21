@@ -1,6 +1,6 @@
 # TASK-002: The kernel launches an Agent from the Record into a hidden Rex block
 
-Status: ready
+Status: implemented
 Dependencies: TASK-015
 
 ## Objective

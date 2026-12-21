@@ -1,6 +1,6 @@
 # TASK-005: A failing startup probe prevents every launch
 
-Status: ready
+Status: implemented
 Dependencies: TASK-002, TASK-004
 
 ## Objective

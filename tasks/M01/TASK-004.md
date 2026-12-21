@@ -1,6 +1,6 @@
 # TASK-004: The Agent's sandbox confines it, proven by a probe
 
-Status: ready
+Status: implemented
 Dependencies: TASK-015, TASK-003
 
 ## Objective

@@ -1,6 +1,6 @@
 # TASK-011: The Agent reports its outcome over the channel
 
-Status: ready
+Status: implemented
 Dependencies: TASK-007, TASK-010
 
 ## Objective

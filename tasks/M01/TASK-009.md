@@ -1,6 +1,6 @@
 # TASK-009: Pi's tools, extensions and MCP servers are confined
 
-Status: ready
+Status: implemented
 Dependencies: TASK-004, TASK-006
 
 ## Objective

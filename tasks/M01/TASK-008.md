@@ -1,6 +1,6 @@
 # TASK-008: The extension cancels every compaction
 
-Status: ready
+Status: implemented
 Dependencies: TASK-006
 
 ## Objective

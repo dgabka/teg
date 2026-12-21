@@ -1,6 +1,6 @@
 # TASK-014: Give the kernel a Task and run M1 end to end
 
-Status: ready
+Status: implemented
 Dependencies: TASK-005, TASK-008, TASK-011, TASK-012, TASK-013
 
 ## Objective
