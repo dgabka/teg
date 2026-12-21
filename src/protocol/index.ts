@@ -17,9 +17,12 @@ const exact = { additionalProperties: false };
 const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const commitId = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
+const reportResult = Type.Union([Type.Literal("done"), Type.Literal("failed"), Type.Literal("blocked")]);
+const copyRejection = Type.Union([Type.Literal("missing-commit"), Type.Literal("not-descendant")]);
+export type CopyRejection = Static<typeof copyRejection>;
 export const reportOutcome = Type.Object({
   attemptId: id,
-  result: Type.Union([Type.Literal("done"), Type.Literal("failed"), Type.Literal("blocked")]),
+  result: reportResult,
   summary: Type.String({ minLength: 1, maxLength: 1000 }),
   commit: Type.Optional(commitId),
 }, exact);
@@ -53,6 +56,8 @@ export const messages = {
       id, role: Type.String(), state: taskState,
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
+      reportedResult: Type.Union([reportResult, Type.Null()]),
+      outcome: Type.Union([reportResult, copyRejection, Type.Null()]),
     }, exact)),
     agents: Type.Array(Type.Object({
       ...identitySchema.properties,

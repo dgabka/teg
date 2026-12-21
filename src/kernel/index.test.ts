@@ -48,7 +48,8 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
   const events = record.events();
   const effects = record.pendingEffects();
   assert.deepEqual(kernel.status(), {
-    tasks: [{ id: "task-1", state: "ready", role: "engineer", agentId: null, attemptId: null, resultCommit: null }],
+    tasks: [{ id: "task-1", state: "ready", role: "engineer", agentId: null, attemptId: null,
+      resultCommit: null, reportedResult: null, outcome: null }],
     agents: [{ agentId: "agent-1", state: "starting", launchNumber: 1 }],
     probe: result,
   });
@@ -232,6 +233,8 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
   assert.equal(record.attempt(report.attemptId)?.outcome, "done");
   assert.equal(state(), "done");
   assert.equal(record.task("task-1")?.resultCommit, report.commit);
+  assert.deepEqual(kernel.status().tasks[0], { id: "task-1", role: "engineer", state: "done",
+    agentId: "agent-1", attemptId: "attempt-1", resultCommit: report.commit, reportedResult: "done", outcome: "done" });
   const events = record.events();
   assert.ok(kernel.applyReport(identity, entry).ok);
   assert.ok(kernel.reportOutcome(identity, report).ok);
@@ -260,9 +263,26 @@ test("only a Specialist may report its own current attempt, and blocked is recor
   assert.ok(kernel.applyReport(engineer, { ...report, attemptId: "attempt-1" }).ok);
   assert.equal(record.attempt("attempt-1")?.outcome, "blocked");
   assert.deepEqual(record.attempt("attempt-1")?.reported, { result: "blocked", summary: "Need input" });
-  assert.equal(record.task("task-1")?.state, "assigned");
+  assert.deepEqual(kernel.status().tasks[0], { id: "task-1", role: "engineer", state: "assigned",
+    agentId: "agent-1", attemptId: "attempt-1", resultCommit: null, reportedResult: "blocked", outcome: "blocked" });
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit"));
 });
+
+for (const outcome of ["missing-commit", "not-descendant"] as const) {
+  test(`status shows ${outcome} without changing the Task state or result commit`, t => {
+    const { kernel } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
+      "workspace-1", "attempt-1", "message-1", "copy-1"]);
+    assert.ok(kernel.createTask({ ...taskInput, repositories: ["/source"] }).ok);
+    assert.ok(kernel.checkoutFinished("fetch-1", { repository: "/source", gitDir: "/checkouts/source.git" }).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 }, {
+      attemptId: "attempt-1", result: "done", commit: "2".repeat(40), summary: "Changed the file",
+    }).ok);
+    assert.ok(kernel.copyCommitFinished("copy-1", { status: outcome }).ok);
+    assert.deepEqual(kernel.status().tasks[0], { id: "task-1", role: "engineer", state: "assigned",
+      agentId: "agent-1", attemptId: "attempt-1", resultCommit: commit, reportedResult: "done", outcome });
+  });
+}
 
 test("journal replay across launches confirms without changing the Record", t => {
   const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1", "effect-2"]);

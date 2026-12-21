@@ -605,6 +605,9 @@ test("a non-descendant or missing commit does not change the Task or its result"
       assert.ok((await daemon.reportOutcome({ agentId, launchNumber }, report)).ok);
       assert.equal(daemon.attempt(attempt.id)?.outcome, rejection);
       assert.deepEqual(daemon.task(task.value), before);
+      const { stdout } = await status(paths);
+      const line = stdout.split("\n").find(line => line.startsWith(`  ${task.value}: assigned`));
+      assert.ok(line?.includes(` | Reported: done | Outcome: ${rejection}`), stdout);
     }
   } finally { await daemon.close(); }
 });

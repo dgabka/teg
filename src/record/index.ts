@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CheckoutError, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status, TaskMessage, TaskState,
+  CheckoutError, CopyRejection, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
+  TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
@@ -40,7 +41,6 @@ export type Task = {
   state: TaskState;
 };
 type OutcomeReport = Omit<ReportOutcome, "attemptId">;
-type CopyRejection = "missing-commit" | "not-descendant";
 export type CopyCommitResult = { status: "accepted" | CopyRejection };
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
@@ -304,7 +304,8 @@ export function openRecord(path: string) {
   return {
     agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
-      t.attempt_id AS attemptId, t.result_commit AS resultCommit, e.error AS checkoutError FROM tasks t
+      t.attempt_id AS attemptId, t.result_commit AS resultCommit, e.error AS checkoutError,
+      json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
       .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],

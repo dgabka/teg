@@ -22,7 +22,9 @@ function printStatus({ tasks, agents, probe }: Status) {
   console.log("Tasks:");
   for (const task of tasks) {
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
-    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}`);
+    const attempt = task.reportedResult || task.outcome
+      ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
+    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt}`);
   }
   console.log("Agents:");
   for (const agent of agents) {
