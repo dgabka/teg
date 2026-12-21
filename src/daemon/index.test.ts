@@ -416,6 +416,61 @@ test("invalid Task sources finish on replay and on submission without blocking v
   } finally { await restarted.close(); }
 });
 
+test("the kernel provisions a repository with more than 1 MiB of branch names across restart", { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  await mkdir(paths.state, { recursive: true });
+  const { source, first } = await bareRepository(root);
+  const refs = Array.from({ length: 6000 }, (_, i) => `refs/heads/${"long".repeat(45)}-${String(i).padStart(4, "0")}`);
+  assert.ok(Buffer.byteLength(refs.join("\n")) > 1024 * 1024);
+  // Pack the disposable fixture's branches in one write rather than spawning Git for each ref.
+  await writeFile(join(source, "packed-refs"), refs.map(ref => `${first} ${ref}\n`).join(""));
+  const last = refs.at(-1)!;
+  assert.equal(fixtureGit(source, "rev-parse", last), first);
+
+  const { host, blocks } = fakeHost();
+  const wiring = { ...options(paths), host };
+  const input = { role: "engineer", repositories: [source], instructions: "Edit file.txt.", startCommit: first };
+  const record = openRecord(paths.record);
+  let taskId: string;
+  try {
+    const kernel = createKernel(record, { ...wiring, agentDirectory: () => paths.piProfile,
+      workspaceDirectory: () => paths.state, newId: randomUUID, clock: fakeClock() });
+    const task = kernel.createTask(input);
+    assert.ok(task.ok);
+    taskId = task.value;
+    assert.equal(record.pendingEffects()[0]?.kind, "fetch-checkout");
+  } finally { record.close(); }
+
+  const daemon = await startDaemon(wiring);
+  const { gitDir } = repositoryPaths(paths.state, source);
+  try {
+    const task = daemon.task(taskId)!;
+    assert.equal(task.state, "assigned");
+    const attempt = daemon.attempt(task.attemptId!)!;
+    const agent = daemon.agent(attempt.agentId)!;
+    assert.ok(agent.blockId);
+    assert.equal(fixtureGit(agent.spec.workspace!.path, "rev-parse", "HEAD"), first);
+    assert.equal(fixtureGit(gitDir, "rev-parse", `refs/teg-source/${last.slice("refs/".length)}`), first);
+    assert.equal(fixtureGit(gitDir, "for-each-ref", "--format=%(refname)", "refs/heads"), `refs/heads/teg/${taskId}/${attempt.agentId}`);
+  } finally { await daemon.close(); }
+
+  const restarted = await startDaemon(wiring);
+  try {
+    assert.equal(restarted.task(taskId)?.state, "assigned");
+    assert.equal(blocks.size, 1);
+    const later = await restarted.createTask(input);
+    assert.ok(later.ok);
+    assert.equal(restarted.task(later.value)?.state, "assigned");
+    assert.equal(blocks.size, 2);
+    const observed = openRecord(paths.record);
+    try { assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout")); }
+    finally { observed.close(); }
+  } finally { await restarted.close(); }
+});
+
 test("a recorded Workspace request survives a crash before Git runs and is fulfilled before launch", { timeout: 5000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));

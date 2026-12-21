@@ -1,23 +1,52 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import type { StdioOptions } from "node:child_process";
+import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Git } from "../../kernel/index.ts";
 
-function run(args: string[], input?: string, baseEnv = process.env) {
+function gitEnv(baseEnv = process.env) {
   const env = { ...baseEnv, GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh" } as NodeJS.ProcessEnv;
   for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) delete env[key];
+  return env;
+}
+
+const gitFlags = ["-c", "core.hooksPath=/dev/null"];
+function gitFailure(args: string[], code: unknown) {
   const operation = args[0] === "-C" ? args[2] : args[0].startsWith("--git-dir=") ? args[1] : args[0];
+  // Git diagnostics can contain the source URL and its credentials.
+  return Object.assign(new Error(`Git ${operation} failed (${code})`), { code });
+}
+
+function run(args: string[], input?: string, baseEnv = process.env) {
   return new Promise<string>((resolve, reject) => {
-    const child = execFile("git", ["-c", "core.hooksPath=/dev/null", ...args], { env }, (error, stdout) => {
-      // Git diagnostics can contain the source URL and its credentials.
-      if (error) reject(Object.assign(new Error(`Git ${operation} failed (${error.code})`), { code: error.code }));
+    const child = execFile("git", [...gitFlags, ...args], { env: gitEnv(baseEnv) }, (error, stdout) => {
+      if (error) reject(gitFailure(args, error.code));
       else resolve(stdout.replace(/\n$/, ""));
     });
     child.stdin?.on("error", reject);
     child.stdin?.end(input);
   });
+}
+
+function startGit(args: string[], stdio: StdioOptions) {
+  const child = spawn("git", [...gitFlags, ...args], { env: gitEnv(), stdio });
+  const done = once(child, "close").then(([code, signal]) => {
+    if (code !== 0) throw gitFailure(args, code ?? signal);
+  }, (error: NodeJS.ErrnoException) => { throw gitFailure(args, error.code); });
+  return { child, done };
+}
+
+async function removeClonedBranches(clone: string) {
+  const gitDir = `--git-dir=${clone}`;
+  const list = startGit([gitDir, "for-each-ref", "--format=delete %(refname)", "refs/heads"], ["ignore", "pipe", "ignore"]);
+  const remove = startGit([gitDir, "update-ref", "--stdin"], ["pipe", "ignore", "ignore"]);
+  // Stream the inventory and wait for both processes before the clone can be moved or removed.
+  const results = await Promise.allSettled([remove.done, list.done, pipeline(list.child.stdout!, remove.child.stdin!)]);
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 const unavailable = { error: "repository-unavailable" } as const;
@@ -92,7 +121,8 @@ async function hasCommit(inRepository: string, commit: string) {
 }
 
 async function sourceCommand(args: string[]) {
-  return run(args).catch(error => {
+  // Fetch can emit one diagnostic per ref; the caller only needs its exit status.
+  return startGit(args, "ignore").done.catch(error => {
     if (typeof error.code === "number") return unavailable;
     throw error;
   });
@@ -123,11 +153,8 @@ export const git: Git = {
         const clone = join(temporary, "checkout.git");
         const cloned = await sourceCommand(["clone", "--bare", "--no-local", "--template=", "--", source, clone]);
         if (cloned === unavailable) return unavailable;
-        const inClone = [`--git-dir=${clone}`];
-        const branches = await run([...inClone, "for-each-ref", "--format=%(refname)", "refs/heads"]);
         // Reserve local branches for Teg; fetch source refs into a separate namespace.
-        if (branches) await run([...inClone, "update-ref", "--stdin"],
-          branches.split("\n").map(ref => `delete ${ref}\n`).join(""));
+        await removeClonedBranches(clone);
         await rename(clone, gitDir);
       } finally {
         await rm(temporary, { recursive: true, force: true });
