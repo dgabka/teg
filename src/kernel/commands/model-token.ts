@@ -64,6 +64,7 @@ function settleFailedAssignment(tx: Tx, agentId: string, at: number) {
   tx.finishOutcome(attempt.id, "failed");
   tx.finishTask(attempt.taskId, "failed");
   tx.cancelTaskDelivery(agentId, attempt.id, at);
+  tx.appendEvent({ kind: "task-launch-failed", taskId: attempt.taskId, agentId, error: "model-login-failed", at });
 }
 
 export function recoverFailedLaunches(tx: Tx, clock: Clock) {

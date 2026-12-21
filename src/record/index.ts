@@ -14,6 +14,7 @@ import { rexSessionLabel } from "./migrations/008-rex-session-label.ts";
 import { checkoutFailures } from "./migrations/009-checkout-failures.ts";
 import { cancelledDelivery } from "./migrations/010-cancelled-delivery.ts";
 import { taskStates } from "./migrations/011-task-states.ts";
+import { taskLaunchFailures } from "./migrations/012-task-launch-failures.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -26,7 +27,7 @@ export type Agent = LaunchIdentity & {
   roleKind: RoleKind;
   provider: ModelProvider;
   modelExpires: number | null;
-  state: "starting" | "idle" | "working" | "failed";
+  state: "starting" | "idle" | "working" | "stopped";
   spec: LaunchSpec;
   blockId: string | null;
 };
@@ -59,6 +60,7 @@ type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
   | { kind: "task-created" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
+  | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected"; taskId: string; agentId: string }
   | (LaunchIdentity & { kind: "message-send-requested" | "message-sent" | "message-acknowledged"; messageId: string })
@@ -85,7 +87,7 @@ export function openRecord(path: string) {
     WHERE b.agent_id = agents.id AND b.launch_number = agents.launch_number
     AND b.block_id IS NULL AND json_extract(m.result, '$.error') IS NOT NULL)`;
   const agentStatus = `id AS agentId, launch_number AS launchNumber,
-    CASE WHEN ${failedLaunch} THEN 'failed' WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
+    CASE WHEN ${failedLaunch} THEN 'stopped' WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
   function agent(id: string): Agent | undefined {
     const row = db.prepare(`SELECT ${agentStatus}, role, role_kind AS roleKind,
       provider, model_expires AS modelExpires,
@@ -300,7 +302,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 8) db.exec(checkoutFailures);
       if (typeof version === "number" && version >= 0 && version <= 9) db.exec(cancelledDelivery);
       if (typeof version === "number" && version >= 0 && version <= 10) db.exec(taskStates);
-      else if (version !== 11) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 11) db.exec(taskLaunchFailures);
+      else if (version !== 12) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -316,13 +319,13 @@ export function openRecord(path: string) {
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
       .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
     agentStatuses: () => {
-      const agents = db.prepare(`SELECT ${agentStatus}, provider FROM agents ORDER BY rowid`).all() as
-        (Status["agents"][number] & { provider: ModelProvider })[];
+      const agents = db.prepare(`SELECT ${agentStatus}, provider, ${failedLaunch} AS launchFailed
+        FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];
       const errors = new Map<ModelProvider, string | null>();
-      return agents.map(({ provider, ...agent }): Status["agents"][number] => {
+      return agents.map(({ provider, launchFailed, ...agent }): Status["agents"][number] => {
         if (!errors.has(provider)) errors.set(provider, renewalCompletions(provider, 1)[0]?.error ?? null);
         const renewalError = errors.get(provider) ?? null;
-        return { ...agent, ...(agent.state === "failed" ? { launchError: "model-login-failed" } : {}),
+        return { ...agent, ...(launchFailed ? { launchError: "model-login-failed" } : {}),
           ...(renewalError === null ? {} : { renewalError }) };
       });
     },

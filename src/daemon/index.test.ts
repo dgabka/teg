@@ -199,7 +199,7 @@ test("model login failure settles an automatically dispatched Task and its deliv
     assert.equal(blocks.size, 0);
     const observed = (await status(paths)).stdout;
     assert.ok(observed.includes(`${taskId}: failed`));
-    assert.ok(observed.includes(`${agentId}: failed | Launch: 1 | Error: model-login-failed`));
+    assert.ok(observed.includes(`${agentId}: stopped | Launch: 1 | Error: model-login-failed`));
     const record = openRecord(paths.record);
     try { assert.deepEqual(record.pendingEffects(), []); }
     finally { record.close(); }
@@ -208,7 +208,7 @@ test("model login failure settles an automatically dispatched Task and its deliv
   const restarted = await startDaemon(wiring);
   try {
     assert.equal(restarted.task(taskId)?.state, "failed");
-    assert.equal(restarted.agent(agentId)?.state, "failed");
+    assert.equal(restarted.agent(agentId)?.state, "stopped");
     assert.equal(blocks.size, 0);
     const launch = await restarted.launch({ agentId });
     assert.ok(launch.ok);

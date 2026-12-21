@@ -61,7 +61,8 @@ export const messages = {
     }, exact)),
     agents: Type.Array(Type.Object({
       ...identitySchema.properties,
-      state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"), Type.Literal("failed")]),
+      state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"),
+        Type.Literal("waiting-on-user"), Type.Literal("stopped"), Type.Literal("retired")]),
       launchError: Type.Optional(Type.Literal("model-login-failed")),
       renewalError: Type.Optional(Type.String()),
     }, exact)),
