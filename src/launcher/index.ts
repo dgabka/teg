@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import type { Socket } from "node:net";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -34,7 +34,13 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
   if (spec.instructions !== undefined) {
     argv.push("--append-system-prompt", await writeLaunchFile(spec.agentDir, "role-instructions.md", spec.instructions));
   }
-  for (const extension of spec.extensions ?? []) argv.push("-e", extension);
+  const extensions = spec.extensions ?? [];
+  for (const extension of extensions) {
+    if (await realpath(extension) !== extension || !(await lstat(extension)).isFile()) {
+      throw new Error(`Role extension is no longer a regular file at its configured path: ${extension}`);
+    }
+    argv.push("-e", extension);
+  }
   const servers = Object.entries(spec.mcpServers ?? {});
   if (servers.length) {
     const mcpServers = Object.fromEntries(servers.map(([name, config]) => [name, { ...config, type: "stdio", exposure: "direct" }]));
@@ -43,7 +49,19 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
   }
   // Load Teg's built-in extension without restoring the rest of the Checkout under HOME.
   const confinement = { ...spec.confinement, readOnly: [...spec.confinement.readOnly, ...extensionRuntimePaths] };
-  const sandbox = await buildSandbox({ ...spec, confinement }, argv,
+  // Pi can continue after an inaccessible extension, so check the sandbox's view before starting it.
+  const command = extensions.length ? ["/bin/sh", "-c", `
+    while [ "$1" != -- ]; do
+      if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+        printf 'Teg launcher: Role extension is not readable in the sandbox: %s\\n' "$1" >&2
+        exit 1
+      fi
+      shift
+    done
+    shift
+    exec "$@"
+  `, "sh", ...extensions, "--", ...argv] : argv;
+  const sandbox = await buildSandbox({ ...spec, confinement }, command,
     { [channelEnv]: String(channelFd), [launchEnv]: JSON.stringify(identity) });
   if (socket.destroyed) {
     sandbox.cleanup();

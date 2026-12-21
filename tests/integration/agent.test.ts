@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { piModelLogin } from "../../src/adapters/model-login/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
-import { agentDirectory, agentsDirectory, programs, repositoryPaths } from "../../src/paths.ts";
+import { agentDirectory, agentsDirectory, programs, repositoryPaths, tegPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
 import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
@@ -141,7 +141,7 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   } finally { await daemon.close(); }
 });
 
-test("the configured Specialist's Markdown reaches the model as system instructions", {
+test("a configured Specialist loads its extension without exposing the rest of the home", {
   timeout: 20_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
@@ -149,11 +149,32 @@ test("the configured Specialist's Markdown reaches the model as system instructi
   const endpoint = await startScriptedModel(["Ready"]);
   t.after(() => endpoint.close());
   const { paths } = rex;
+  const { config, configFile } = tegPaths(paths.home);
+  const extension = join(config, "specialist.ts");
+  const sibling = join(config, "unrelated.txt");
+  const secret = join(paths.home, "private.txt");
   const instructions = "# Specialist instructions\n" + "Review the blue ledger before answering.\n".repeat(420) + "End of instructions.";
-  await mkdir(paths.config, { recursive: true });
-  await writeFile(join(paths.config, "specialist.md"), instructions);
-  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], roles: [{
-    name: "reviewer", kind: "specialist", instructions: "specialist.md",
+  await mkdir(config, { recursive: true });
+  await writeFile(join(config, "specialist.md"), instructions);
+  for (const canary of [secret, sibling]) await writeFile(canary, "not available to Pi");
+  await writeFile(extension, `
+    import { closeSync, openSync, writeFileSync } from "node:fs";
+    function canOpen(file, mode) {
+      try { closeSync(openSync(file, mode)); return true; }
+      catch (error) { if (["ENOENT", "EACCES", "EPERM", "EROFS"].includes(error.code)) return false; throw error; }
+    }
+    export default function(pi) {
+      pi.on("session_start", () => {
+        writeFileSync(process.env.HOME + "/role-extension.json", JSON.stringify({
+          writable: canOpen(${JSON.stringify(extension)}, "r+"),
+          sibling: canOpen(${JSON.stringify(sibling)}, "r"),
+          home: canOpen(${JSON.stringify(secret)}, "r"),
+        }));
+      });
+    }
+  `);
+  await writeFile(configFile, JSON.stringify({ checkouts: [], roles: [{
+    name: "reviewer", kind: "specialist", instructions: "specialist.md", extensions: [extension],
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" },
   }] }));
   const { modelLogin } = fakeModelLogin(async ({ agentDirs: [dir] }) => {
@@ -167,17 +188,23 @@ test("the configured Specialist's Markdown reaches the model as system instructi
     await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
     return { expires };
   });
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, modelLogin, host: { ...rex.host,
+  const daemon = await startDaemon({ ...paths, root: paths.home, recordPath: paths.record, modelLogin, host: { ...rex.host,
     createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
       'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),
   } });
   try {
     // Launch from the startup snapshot, not from the source file inside the sandbox.
-    await writeFile(join(paths.config, "specialist.md"), "Changed after startup.");
-    assert.ok((await daemon.createTask({ role: "reviewer", instructions: "Check the ledger." })).ok);
+    await writeFile(join(config, "specialist.md"), "Changed after startup.");
+    const task = await daemon.createTask({ role: "reviewer", instructions: "Check the ledger." });
+    assert.ok(task.ok);
     const deadline = Date.now() + 8000;
     while (!endpoint.requests[0]?.body && Date.now() < deadline) await delay(25);
     assert.ok(endpoint.requests[0]?.body, await readFile(paths.agentLog, "utf8"));
+    const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!)!;
+    const { agentDir } = daemon.agent(attempt.agentId)!.spec;
+    const result = await readFile(join(agentDir, "role-extension.json"), "utf8").catch(() => undefined);
+    assert.ok(result, await readFile(paths.agentLog, "utf8"));
+    assert.deepEqual(JSON.parse(result), { writable: false, sibling: false, home: false });
     const request = JSON.parse(endpoint.requests[0].body);
     const developerMessages = request.input.filter((item: { role?: string }) => item.role === "developer");
     const escapedInstructions = JSON.stringify(instructions).slice(1, -1);

@@ -25,13 +25,14 @@ export type KernelOptions = {
 
 export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDirectory" | "userCheckouts" | "piProfile">,
   role: Role, agentDir: string, workspace?: LaunchSpec["workspace"], userCheckout?: string): LaunchSpec["confinement"] {
-  const readOnly = [...(options.userCheckouts ?? [])];
-  if (userCheckout && !readOnly.includes(userCheckout)) readOnly.push(userCheckout);
+  const readOnly = new Set(options.userCheckouts);
+  if (userCheckout) readOnly.add(userCheckout);
+  for (const extension of role.extensions ?? []) readOnly.add(extension);
   const hidden = [options.home, options.agentsDirectory];
   // Mask auth.json even when a checkout grant makes a parent directory readable.
   if (options.piProfile) hidden.push(options.piProfile, join(options.piProfile, "auth.json"));
   return {
-    env: { ...role.env, HOME: agentDir, TMPDIR: agentDir }, hidden, readOnly,
+    env: { ...role.env, HOME: agentDir, TMPDIR: agentDir }, hidden, readOnly: [...readOnly],
     writable: workspace ? [agentDir, workspace.path, workspace.gitDir] : [agentDir],
     writeProtected: workspace ? [join(workspace.gitDir, "config"), join(workspace.gitDir, "hooks")] : [],
     localSockets: role.localSockets === true,

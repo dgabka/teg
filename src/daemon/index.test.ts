@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -37,6 +37,7 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   await writeFile(join(paths.config, "engineer.md"), instructions);
   const model = { provider: "github-copilot", id: "gpt-5.4", thinking: "high" };
   const extensions = [join(checkout, "extension.ts")];
+  await writeFile(extensions[0], "export default function () {}\n");
   const mcpServers = { tools: { command: "node", args: [join(checkout, "server.ts")] } };
   await writeFile(join(paths.config, "config.json"), JSON.stringify({ checkouts: [checkout], roles: [
     { name: "reviewer", kind: "specialist", model, instructions: "engineer.md", extensions, mcpServers, localSockets: true },
@@ -54,7 +55,7 @@ test("startup loads the configured Specialist and Checkout into the launch speci
     assert.equal(agent.spec.instructions, instructions);
     assert.deepEqual(agent.spec.extensions, extensions);
     assert.deepEqual(agent.spec.mcpServers, mcpServers);
-    assert.deepEqual(agent.spec.confinement.readOnly, [checkout]);
+    assert.deepEqual(agent.spec.confinement.readOnly, [checkout, ...extensions]);
     assert.equal(agent.spec.confinement.localSockets, true);
   } finally { await daemon.close(); }
 });
@@ -63,13 +64,17 @@ test("invalid configuration prevents startup and identifies the field", async t 
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = testPaths(root);
-  await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
+  await Promise.all([paths.runtime, paths.config, paths.piProfile].map(path => mkdir(path, { recursive: true })));
   await writeFile(join(paths.config, "role.md"), "# Specialist\n");
+  const alias = join(paths.config, "profile.ts");
+  const privateFile = join(paths.piProfile, "private.json");
+  await writeFile(privateFile, "{}");
+  await symlink(privateFile, alias);
   await writeFile(join(paths.config, "oversize.md"), "x".repeat(1024 * 1024));
   const role = { name: "reviewer", kind: "specialist", instructions: "role.md",
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" } };
   const { roles: _roles, ...wiring } = options(paths);
-  const startup = { ...wiring, root, host: fakeHost().host };
+  const startup = { ...wiring, root, piProfile: paths.piProfile, host: fakeHost().host };
   await assert.rejects(startDaemon(startup), /config\.json.*ENOENT/);
   for (const [json, diagnostic] of [
     ["{", /Invalid JSON/],
@@ -77,6 +82,9 @@ test("invalid configuration prevents startup and identifies the field", async t 
     [JSON.stringify({ checkouts: [], roles: [{ ...role, model: undefined }] }), /\/roles\/0\/model/],
     [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "missing.md" }] }), /\/roles\/0\/instructions/],
     [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "oversize.md" }] }), /\/roles\/0.*Too large/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [join(root, "missing.ts")] }] }), /\/roles\/0\/extensions\/0/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [paths.config] }] }), /\/roles\/0\/extensions\/0/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [alias] }] }), /\/roles\/0\/extensions\/0.*protected directory/],
     [JSON.stringify({ checkouts: ["missing-checkout"], roles: [role] }), /\/checkouts\/0/],
     [JSON.stringify({ checkouts: ["role.md"], roles: [role] }), /\/checkouts\/0/],
     [JSON.stringify({ checkouts: [], roles: [role, role] }), /\/roles\/1\/name/],
