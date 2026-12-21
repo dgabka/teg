@@ -229,4 +229,14 @@ export const git: Git = {
     await copyGit([destination, "update-ref", ref, commit]);
     return { status: "accepted" };
   },
+  async deliverBranch({ kernelDir, gitDir, branch, commit }) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(`--git-dir=${kernelDir}`, commit)) {
+      throw new Error("Branch delivery requires an exact commit from the kernel repository");
+    }
+    const checkout = `--git-dir=${gitDir}`;
+    await copyGit([checkout, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-maintenance",
+      "--no-write-fetch-head", "--", pathToFileURL(kernelDir).href, commit]);
+    await copyGit([checkout, "update-ref", "--no-deref", `refs/heads/${branch}`, commit]);
+    return { branch, gitDir, commit };
+  },
 };

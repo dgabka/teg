@@ -195,12 +195,12 @@ test("a configured Specialist loads its extension without exposing the rest of t
   try {
     // Launch from the startup snapshot, not from the source file inside the sandbox.
     await writeFile(join(config, "specialist.md"), "Changed after startup.");
-    const task = await daemon.createTask({ role: "reviewer", instructions: "Check the ledger." });
+    const task = await daemon.createGoal({ title: "Check the ledger", role: "reviewer", instructions: "Check the ledger." });
     assert.ok(task.ok);
     const deadline = Date.now() + 8000;
     while (!endpoint.requests[0]?.body && Date.now() < deadline) await delay(25);
     assert.ok(endpoint.requests[0]?.body, await readFile(paths.agentLog, "utf8"));
-    const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!)!;
+    const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!)!;
     const { agentDir } = daemon.agent(attempt.agentId)!.spec;
     const result = await readFile(join(agentDir, "role-extension.json"), "utf8").catch(() => undefined);
     assert.ok(result, await readFile(paths.agentLog, "utf8"));
@@ -234,12 +234,12 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
     reportedCommit = toolResult?.output.trim().split("\n").at(-1);
     assert.ok(attemptId);
     assert.match(reportedCommit ?? "", /^[a-f0-9]{40}$/);
-    return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file.txt" } };
+    return { tool: "report_task_outcome", args: { attemptId: "wrong-attempt", result: "done", summary: "Updated file.txt" } };
   }, body => {
     const request = JSON.parse(body);
     const rejected = request.input.find((item: { type: string; call_id?: string }) =>
       item.type === "function_call_output" && item.call_id === "fixture_1");
-    assert.match(rejected?.output ?? "", /Task outcome rejected: commit-required/);
+    assert.match(rejected?.output ?? "", /Task outcome rejected: not-current-attempt/);
     return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file.txt", commit: reportedCommit } };
   }, "Task reported"]);
   t.after(() => endpoint.close());
@@ -271,9 +271,10 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
   const record = openRecord(paths.record);
   try {
     const instructions = "Update file.txt and report the commit.";
-    const task = await daemon.createTask({ role: "engineer", repositories: [source], startCommit: first, instructions });
+    const task = await daemon.createGoal({ title: "Update file.txt", role: "engineer", instructions,
+      repository: { address: source, startCommit: first, branch: "fix/file" } });
     assert.ok(task.ok);
-    const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!);
+    const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!);
     assert.ok(attempt);
     const agent = daemon.agent(attempt.agentId)!;
     const [block, ...extra] = await rex.listBlocks(rexSession);
@@ -304,7 +305,7 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
       await delay(20);
     }
     assert.ok(endpoint.requests[0]?.body.includes(instructions));
-    assert.ok(endpoint.requests[0].body.includes(task.value));
+    assert.ok(endpoint.requests[0].body.includes(task.value.taskId));
     assert.ok(endpoint.requests[0].body.includes(attempt.id));
     assert.ok(endpoint.requests[0].body.includes(agent.spec.workspace!.path));
     while (!record.events().some(event => event.kind === "outcome-reported")) {
@@ -313,15 +314,15 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
     }
     const entries = readFileSync(conversationFile, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
     assert.deepEqual(entries.filter(entry => entry.type === "custom" && entry.customType === "teg-report").map(entry => entry.data),
-      [{ version: 1, kind: "report-outcome", sequence: 1, attemptId: attempt.id,
+      [{ version: 1, kind: "report-outcome", sequence: 1, attemptId: "wrong-attempt",
         result: "done", summary: "Updated file.txt" },
       { version: 1, kind: "report-outcome", sequence: 2, attemptId: attempt.id,
         result: "done", summary: "Updated file.txt", commit: reportedCommit }]);
-    while (daemon.task(task.value)?.state !== "done") {
+    while (daemon.task(task.value.taskId)?.state !== "done") {
       assert.ok(Date.now() < deadline, "the kernel did not accept the commit");
       await delay(20);
     }
-    const completed = daemon.task(task.value)!;
+    const completed = daemon.task(task.value.taskId)!;
     assert.ok(reportedCommit);
     assert.notEqual(reportedCommit, first);
     assert.equal(completed.resultCommit, reportedCommit);

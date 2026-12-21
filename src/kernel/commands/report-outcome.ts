@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { messages, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
-import type { CopyCommitResult, Tx } from "../../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 
@@ -44,9 +44,7 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (!task || task.attemptId !== attemptId) return reject("not-current-attempt");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
     ? ok(undefined) : reject("already-reported");
-  if (result === "done" && task.source !== null && !commit) return reject("commit-required");
-  if (task.state !== "assigned" || (commit !== undefined && !task.checkout) ||
-    (result === "done" && task.source !== null && (!task.checkout || !task.resultCommit))) {
+  if (task.state !== "assigned" || (commit !== undefined && (!task.checkout || !task.resultCommit))) {
     return reject("invalid-message");
   }
   tx.setReported(attemptId, report);
@@ -58,7 +56,12 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
     tx.finishOutcome(attemptId, result);
     if (result !== "blocked") tx.finishTask(task.id, result);
   }
-  tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at: options.clock.now() });
+  const at = options.clock.now();
+  tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
+  if (result === "done" && !commit && tx.goalForTask(task.id)) {
+    tx.readyGoal(task.id, null);
+    tx.appendEvent({ kind: "goal-ready", taskId: task.id, at });
+  }
   return ok(undefined);
 }
 
@@ -67,7 +70,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   if (effect?.request.kind !== "copy-commit") return reject("invalid-message");
   if (effect.result) return "status" in effect.result && effect.result.status === result.status
     ? ok(undefined) : reject("invalid-message");
-  const { attemptId, taskId, commit, base } = effect.request;
+  const { attemptId, taskId, repository, gitDir, commit, base } = effect.request;
   const task = tx.task(taskId);
   const attempt = tx.attempt(attemptId);
   if (task?.attemptId !== attemptId || task.state !== "assigned" || task.resultCommit !== base ||
@@ -79,8 +82,29 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const accepted = status === "accepted";
   tx.finishGit(id, result);
   tx.finishOutcome(attemptId, accepted ? "done" : status);
-  if (accepted) tx.finishTask(taskId, "done", commit);
+  if (accepted) {
+    tx.finishTask(taskId, "done", commit);
+    const goal = tx.goalForTask(taskId);
+    if (goal?.branch) tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId,
+      repository, gitDir, branch: goal.branch, commit });
+  }
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
+  return ok(undefined);
+}
+
+export function branchDelivered(tx: Tx, id: string, result: BranchDelivery, options: KernelOptions) {
+  const effect = tx.gitEffect(id);
+  if (effect?.request.kind !== "deliver-branch") return reject("invalid-message");
+  const { taskId, branch, gitDir, commit } = effect.request;
+  if (result.branch !== branch || result.gitDir !== gitDir || result.commit !== commit) return reject("invalid-message");
+  if (effect.result) return ok(undefined);
+  const task = tx.task(taskId);
+  if (task?.state !== "done" || task.resultCommit !== commit || tx.goalForTask(taskId)?.state !== "open") {
+    return reject("invalid-message");
+  }
+  tx.finishGit(id, result);
+  tx.readyGoal(taskId, gitDir);
+  tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
   return ok(undefined);
 }

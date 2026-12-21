@@ -72,7 +72,7 @@ test("failed source clone and fetch return a repository failure without damaging
   assert.equal(fixtureGit(gitDir, "show-ref"), refs);
 });
 
-test("the kernel repository copies an unreferenced commit by ID and retains it for replay", async t => {
+test("the kernel repository retains an unreferenced commit for repeatable branch delivery", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { source, first } = await bareRepository(root);
@@ -91,4 +91,13 @@ test("the kernel repository copies an unreferenced commit by ID and retains it f
   assert.equal(fixtureGit(kernelDir, "rev-list", commit), `${commit}\n${first}`);
   await rm(gitDir, { recursive: true });
   assert.deepEqual(await git.copyCommit(request), { status: "accepted" });
+
+  assert.equal(await git.fetchCheckout({ source, gitDir }), undefined);
+  assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", commit));
+  const branch = "fix/integration-tests";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.deepEqual(await git.deliverBranch({ kernelDir, gitDir, branch, commit }), { gitDir, branch, commit });
+    assert.equal(fixtureGit(gitDir, "rev-parse", `refs/heads/${branch}`), commit);
+  }
+  assert.equal(fixtureGit(source, "branch", "--list", branch), "");
 });

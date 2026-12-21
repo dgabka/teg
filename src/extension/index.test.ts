@@ -129,9 +129,9 @@ test("journaled reports wait for their own receipt even while a Task message awa
     const verdict = appended.next();
     channel.write(encode(receipt(3)));
     assert.equal(await Promise.race([verdict.then(() => "settled"), delay(100, "pending")]), "pending");
-    const rejection = { ...receipt(4), status: "rejected", reason: "commit-required" };
+    const rejection = { ...receipt(4), status: "rejected", reason: "not-current-attempt" };
     channel.write(encode(rejection));
-    assert.equal((await verdict).value, "Task outcome rejected: commit-required");
+    assert.equal((await verdict).value, "Task outcome rejected: not-current-attempt");
     assert.deepEqual(await receive(messages.reportOutcome, appended), report(5));
     await appendFile(conversation, entry("teg-report", report(5)));
     assert.deepEqual(await receive(messages.reportOutcome, reader), report(5));

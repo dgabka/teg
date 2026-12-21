@@ -34,16 +34,17 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    node src/daemon/index.ts --rex-socket "$REX_SOCKET"
    ```
 
-3. In a second shell from the Teg Checkout, define `teg` and submit a Task against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. The example passes Git's absolute path because the Agent does not inherit your shell's `PATH` or Git identity.
+3. In a second shell from the Teg Checkout, define `teg` and submit a Goal against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. Pass the result branch after the start commit; the first line of instructions is the Goal title. The Agent does not inherit your shell's `PATH` or Git identity.
 
    ```sh
    teg() { node src/cli/index.ts "$@"; }
    repo=/absolute/path/to/scratch-checkout
    git_bin=$(command -v git)
    start=$(git -C "$repo" rev-parse HEAD)
-   teg dev-create-task engineer "$repo" "$start" \
-     "Create hello.txt containing 'hello'. Stage it and commit using $git_bin with -c user.name=Teg -c user.email=teg@example.invalid. Report the exact commit."
+   teg dev-create-task engineer "$repo" "$start" example/add-hello \
+     "Create hello.txt
+   Write 'hello', stage it and commit using $git_bin with -c user.name=Teg -c user.email=teg@example.invalid. Report the exact commit."
    teg status
    ```
 
-4. Repeat `teg status` until the Task is `done` and shows its accepted result commit. If the startup probe failed, status lists the failed checks and the Task remains unassigned. Stop the foreground kernel with Ctrl+C.
+4. Repeat `teg status` until the Goal is `ready` and shows its accepted result commit, branch and Teg's checkout. If the startup probe failed, status lists the failed checks and the Task remains unassigned. Stop the foreground kernel with Ctrl+C.

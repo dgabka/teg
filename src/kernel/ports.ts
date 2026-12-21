@@ -1,5 +1,5 @@
 import type { LaunchSpec } from "../protocol/index.ts";
-import type { CopyCommitResult, ModelProvider, ModelTokenResult } from "../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, ModelProvider, ModelTokenResult } from "../record/index.ts";
 
 export interface Sandbox {
   runtimeVersion(): string | null;
@@ -19,6 +19,7 @@ export interface Git {
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string }):
     Promise<{ path: string; gitDir: string; branch: string }>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
+  deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery>;
 }
 
 export interface ModelLogin {

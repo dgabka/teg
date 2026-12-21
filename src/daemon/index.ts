@@ -9,13 +9,13 @@ import { rexHost } from "../adapters/host-rex/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
-import type { CreateTask, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
+import type { Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
-import type { Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
+import type { CreateGoalRequest, Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { loadConfiguration } from "./configuration.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
 
@@ -152,7 +152,8 @@ async function listenForLauncher(path: string, kernel: Kernel, runEffects: () =>
   };
 }
 
-function listenForUser(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
+function listenForUser(path: string, kernel: Kernel,
+  createGoal: (input: CreateGoalRequest) => Promise<ReturnType<Kernel["createGoal"]>>, runEffects: () => Promise<void>) {
   return listen(path, async socket => {
     let command;
     try {
@@ -166,14 +167,11 @@ function listenForUser(path: string, kernel: Kernel, runEffects: () => Promise<v
       socket.end(encode({ version, kind: "status-reply", ...kernel.status() }));
       return;
     }
-    const { role, repository, instructions, startCommit } = command;
-    const result = kernel.createTask({ role, repositories: [repository], instructions, startCommit });
-    if (!result.ok) {
-      socket.end(encode({ version, kind: "reject", reason: result.reason }));
-      return;
-    }
-    socket.end(encode({ version, kind: "task-created", taskId: result.value }));
-    void runEffects().catch(crash);
+    const { title, role, repository, instructions } = command;
+    const result = await createGoal({ title, role, repository, instructions });
+    if (socket.writable) socket.end(encode(result.ok ? { version, kind: "goal-created", ...result.value }
+      : { version, kind: "reject", reason: result.reason }));
+    if (result.ok) void runEffects().catch(crash);
   });
 }
 
@@ -211,6 +209,15 @@ export async function startDaemon(options: DaemonOptions) {
   });
   let effects = Promise.resolve();
   let closing = false;
+  async function createGoal({ repository, ...input }: CreateGoalRequest) {
+    if (closing) return { ok: false, reason: "invalid-message" } as const;
+    if (!repository) return kernel.createGoal(input);
+    const { address, branch, startCommit } = repository;
+    const identified = await git.identify(address);
+    if (closing) return { ok: false, reason: "invalid-message" } as const;
+    return kernel.createGoal({ ...input, repository: { branch, startCommit,
+      ...("error" in identified ? { source: address, ...identified } : identified) } });
+  }
   function runEffects(): Promise<void> {
     if (closing) return effects;
     effects = effects.then(async () => {
@@ -221,7 +228,7 @@ export async function startDaemon(options: DaemonOptions) {
         }
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
         const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
-          (kernel.launchesAllowed() && (effect.kind !== "send-message" || listener.deliveryChannel(effect.agentId))));
+          effect.kind === "deliver-branch" || (kernel.launchesAllowed() && (effect.kind !== "send-message" || listener.deliveryChannel(effect.agentId))));
         if (!pending.length) return;
         for (const effect of pending) {
           let result;
@@ -247,7 +254,9 @@ export async function startDaemon(options: DaemonOptions) {
             case "fetch-checkout": {
               const base = record.task(effect.taskId)?.startCommit;
               if (!base) throw new Error("Checkout effect has no Task start commit");
-              const identified = await git.identify(effect.source);
+              // Only effects written before Goal creation moved identification into preflight need this lookup.
+              const identified = effect.repository === undefined ? await git.identify(effect.source) :
+                { repository: effect.repository, source: effect.source };
               if ("error" in identified) {
                 result = kernel.checkoutFinished(effect.id, identified);
                 break;
@@ -271,6 +280,11 @@ export async function startDaemon(options: DaemonOptions) {
             case "copy-commit": {
               const { kernelDir } = repositoryPaths(options.state, effect.repository);
               result = kernel.copyCommitFinished(effect.id, await git.copyCommit({ ...effect, kernelDir }));
+              break;
+            }
+            case "deliver-branch": {
+              const { kernelDir } = repositoryPaths(options.state, effect.repository);
+              result = kernel.branchDelivered(effect.id, await git.deliverBranch({ ...effect, kernelDir }));
               break;
             }
             case "send-message": {
@@ -302,7 +316,7 @@ export async function startDaemon(options: DaemonOptions) {
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
     try {
-      closeUser = await listenForUser(options.userSocket, kernel, runEffects);
+      closeUser = await listenForUser(options.userSocket, kernel, createGoal, runEffects);
       const intent = kernel.requestSandboxProbe();
       const outcome = await runStartupProbe(options.sandbox ?? sandbox, options);
       if (!kernel.sandboxProbeFinished(intent.value, outcome).ok) throw new Error("Startup probe result rejected");
@@ -333,7 +347,11 @@ export async function startDaemon(options: DaemonOptions) {
       attempt: record.attempt,
       workspace: record.workspace,
       sandboxProbe: record.sandboxProbe,
-      createTask: (input: CreateTask) => execute(() => kernel.createTask(input)),
+      async createGoal(input: CreateGoalRequest) {
+        const result = await createGoal(input);
+        if (result.ok) await runEffects().catch(crash);
+        return result;
+      },
       reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) => execute(() => kernel.reportOutcome(identity, input)),
       renewModelTokens,
       async launch(input: Launch) {

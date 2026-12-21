@@ -42,16 +42,24 @@ export const modelCombination = Type.Object({
 }, exact);
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
-  Type.Literal("not-current-attempt"), Type.Literal("commit-required"), Type.Literal("already-reported")]);
+  Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
+  Type.Literal("invalid-title"), Type.Literal("invalid-branch"), Type.Literal("branch-in-use")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 export const messages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
-  createTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-task"),
-    role: id, repository: Type.String({ pattern: "^[^\\u0000]+$" }), instructions: Type.String(), startCommit: commitId,
+  createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
+    title: Type.String(), role: id, instructions: Type.String(),
+    repository: Type.Optional(Type.Object({ address: Type.String({ pattern: "^[^\\u0000]+$" }),
+      branch: Type.String(), startCommit: commitId }, exact)),
   }, exact),
-  taskCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("task-created"), taskId: id }, exact),
+  goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), goalId: id, taskId: id }, exact),
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
+    goals: Type.Array(Type.Object({
+      id, title: Type.String(), taskId: id, state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
+      resultCommit: Type.Union([commitId, Type.Null()]),
+      delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
+    }, exact)),
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState,
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
@@ -105,9 +113,10 @@ export const messages = {
   ]),
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
-export const userCommand = Type.Union([messages.statusRequest, messages.createTask]);
+export const userCommand = Type.Union([messages.statusRequest, messages.createGoal]);
 export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);
-export const createTaskResponse = Type.Union([messages.taskCreated, messages.rejection]);
+export const createGoalResponse = Type.Union([messages.goalCreated, messages.rejection]);
+export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" | "version">;
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
 export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.rejection]);

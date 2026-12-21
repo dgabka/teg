@@ -15,6 +15,7 @@ import { checkoutFailures } from "./migrations/009-checkout-failures.ts";
 import { cancelledDelivery } from "./migrations/010-cancelled-delivery.ts";
 import { taskStates } from "./migrations/011-task-states.ts";
 import { taskLaunchFailures } from "./migrations/012-task-launch-failures.ts";
+import { goals } from "./migrations/013-goals.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -46,7 +47,8 @@ export type CopyCommitResult = { status: "accepted" | CopyRejection };
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
 export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string; message: TaskMessage };
-export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string };
+// Effects from Records predating Goals lack the resolved repository.
+export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string; repository?: string };
 export type CreateWorkspaceEffect = Workspace & {
   kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
   commit: string; launchNumber: number;
@@ -55,10 +57,14 @@ type CopyCommitEffect = {
   kind: "copy-commit"; id: string; taskId: string; attemptId: string; repository: string;
   gitDir: string; commit: string; base: string;
 };
-type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect;
+export type BranchDelivery = { branch: string; gitDir: string; commit: string };
+type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; repository: string };
+type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect;
+type GitResult = Workspace | CheckoutResult | CopyCommitResult | BranchDelivery;
+type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
-  | { kind: "task-created" | "checkout-fetched"; taskId: string }
+  | { kind: "task-created" | "goal-created" | "goal-ready" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" |
@@ -233,6 +239,23 @@ export function openRecord(path: string) {
     finishSandboxProbe(id: string, result: SandboxProbeResult) {
       db.prepare("UPDATE sandbox_probes SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
+    insertGoal(goal: Goal) {
+      db.prepare("INSERT INTO goals (id, task_id, title, repository, branch) VALUES (?, ?, ?, ?, ?)")
+        .run(goal.id, goal.taskId, goal.title, goal.repository, goal.branch);
+    },
+    goalForTask(taskId: string) {
+      return db.prepare("SELECT branch, state FROM goals WHERE task_id = ?")
+        .get(taskId) as { branch: string | null; state: "open" | "ready" } | undefined;
+    },
+    branchReserved(repository: string, branch: string) {
+      // Git cannot store both a ref and a directory of refs under that name.
+      return !!db.prepare(`SELECT 1 FROM goals WHERE repository = ? AND (branch = ? OR
+        substr(branch, 1, length(?) + 1) = ? || '/' OR substr(?, 1, length(branch) + 1) = branch || '/')`)
+        .get(repository, branch, branch, branch, branch);
+    },
+    readyGoal(taskId: string, checkout: string | null) {
+      db.prepare("UPDATE goals SET state = 'ready', delivered_checkout = ? WHERE task_id = ?").run(checkout, taskId);
+    },
     insertTask(task: Omit<Task, "attemptId">) {
       db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit, state)
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit, task.state);
@@ -249,9 +272,9 @@ export function openRecord(path: string) {
       const row = db.prepare("SELECT request, result FROM git_effects WHERE id = ?").get(id) as
         { request: string; result: string | null } | undefined;
       if (row) return { request: JSON.parse(row.request) as GitEffect,
-        result: row.result === null ? null : JSON.parse(row.result) as CheckoutResult | Workspace | CopyCommitResult };
+        result: row.result === null ? null : JSON.parse(row.result) as GitResult };
     },
-    finishGit(id: string, result: Workspace | CheckoutResult | CopyCommitResult) {
+    finishGit(id: string, result: GitResult) {
       db.prepare("UPDATE git_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
     insertAgent(agent: Agent) {
@@ -303,7 +326,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 9) db.exec(cancelledDelivery);
       if (typeof version === "number" && version >= 0 && version <= 10) db.exec(taskStates);
       if (typeof version === "number" && version >= 0 && version <= 11) db.exec(taskLaunchFailures);
-      else if (version !== 12) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 12) db.exec(goals);
+      else if (version !== 13) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
   } catch (error) {
@@ -312,6 +336,12 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    goalStatuses: (): Status["goals"] => (db.prepare(`SELECT g.id, g.title, g.state, g.task_id AS taskId,
+      g.branch, g.delivered_checkout AS checkout,
+      CASE WHEN a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS resultCommit
+      FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY g.rowid`).all() as
+      (Omit<Status["goals"][number], "delivery"> & { branch: string | null; checkout: string | null })[])
+      .map(({ branch, checkout, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null })),
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t

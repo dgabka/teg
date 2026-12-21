@@ -67,9 +67,10 @@ for (const { tool, localSockets } of cases) {
       assert.fail(`Missing ${description}: ${await readFile(paths.agentLog, "utf8").catch(() => "no Agent log")}`);
     }
     try {
-      const task = await daemon.createTask({ role: "engineer", repositories: [p.checkout], startCommit: p.first, instructions: "Get ready" });
+      const task = await daemon.createGoal({ title: "Get ready", role: "engineer", instructions: "Get ready",
+        repository: { address: p.checkout, startCommit: p.first, branch: "probe-result" } });
       assert.ok(task.ok);
-      const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!)!;
+      const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!)!;
       const { agentId, launchNumber, spec, blockId } = daemon.agent(attempt.agentId)!;
       const sessions = join(spec.agentDir, "sessions");
       const sessionFile = await waitFor("persisted Conversation", async () => {

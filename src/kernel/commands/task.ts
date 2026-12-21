@@ -1,25 +1,56 @@
 import { maxFrameBytes } from "../../protocol/index.ts";
+import type { CreateGoalRequest } from "../../protocol/index.ts";
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
 
-export type CreateTask = { role: string; repositories?: readonly string[]; instructions: string; startCommit?: string };
+export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
+  repository?: { source: string; branch: string; startCommit: string } &
+    ({ repository: string } | { error: "repository-unavailable" });
+};
 
-export function createTask(tx: Tx, input: CreateTask, options: KernelOptions) {
-  const { role, repositories = [], instructions, startCommit = null } = input;
-  const source = repositories[0] ?? null;
+const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
+
+function validBranch(branch: string) {
+  // The rules for refs/heads/<branch>, plus Git's restrictions on branch shorthand.
+  // eslint-disable-next-line no-control-regex -- Git forbids ASCII control characters and spaces in refs.
+  const invalid = /[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{/;
+  return branch !== "HEAD" && !branch.startsWith("-") && !branch.endsWith(".") && !invalid.test(branch) &&
+    branch.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
+  const { title, role, repository, instructions } = input;
+  if (typeof title !== "string" || !title.trim() || title.includes("\0") || mentionsTeg.test(title)) return reject("invalid-title");
+  const specialist = options.roles.get(role);
   // Reserve room in the Task frame for the Workspace and IDs, after JSON escaping.
   if (typeof instructions !== "string" || Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2 ||
-    !options.roles.has(role) || repositories.length > 1 ||
-    (source === null ? startCommit !== null : !source || source.includes("\0") ||
-      startCommit === null || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit))) return reject("invalid-message");
-  const id = options.newId();
-  tx.insertTask({ id, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
-    state: source === null ? "ready" : "pending" });
-  tx.appendEvent({ kind: "task-created", taskId: id, at: options.clock.now() });
-  if (source !== null) tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId: id, source });
-  return ok(id);
+    !specialist || (specialist.kind ?? "specialist") !== "specialist") return reject("invalid-message");
+  const source = repository?.source ?? null;
+  const startCommit = repository?.startCommit ?? null;
+  const identity = repository && "repository" in repository ? repository.repository : null;
+  if (repository) {
+    const { branch } = repository;
+    if (!source || source.includes("\0") || !startCommit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit) ||
+      identity === "" || identity?.includes("\0")) return reject("invalid-message");
+    if (typeof branch !== "string" || !validBranch(branch) || mentionsTeg.test(branch)) return reject("invalid-branch");
+    if (identity !== null && tx.branchReserved(identity, branch)) return reject("branch-in-use");
+  }
+  const goalId = options.newId();
+  const taskId = options.newId();
+  const failure = repository && "error" in repository ? repository.error : undefined;
+  const at = options.clock.now();
+  tx.insertTask({ id: taskId, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
+    state: failure ? "failed" : source === null ? "ready" : "pending" });
+  tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
+  tx.appendEvent({ kind: "goal-created", taskId, at });
+  tx.appendEvent({ kind: "task-created", taskId, at });
+  if (failure) tx.appendEvent({ kind: "checkout-failed", taskId, error: failure, at });
+  if (source !== null && identity !== null) {
+    tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId, source, repository: identity });
+  }
+  return ok({ goalId, taskId });
 }
 
 export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, options: KernelOptions) {
@@ -35,7 +66,8 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
     tx.finishTask(taskId, "failed");
     tx.appendEvent({ kind: "checkout-failed", taskId, error: result.error, at });
   } else {
-    if (!result.repository || !result.gitDir.startsWith("/") ||
+    if (!result.repository || (effect.request.repository !== undefined && result.repository !== effect.request.repository) ||
+      !result.gitDir.startsWith("/") ||
       (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
     if (previous) return "repository" in previous && previous.repository === result.repository &&
       previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout ? ok(undefined) : reject("invalid-message");

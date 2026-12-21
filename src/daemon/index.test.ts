@@ -21,6 +21,11 @@ const status = (paths: ReturnType<typeof testPaths>) => exec(process.execPath, [
   env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
 });
 
+const plan = { role: "engineer", title: "Make a plan", instructions: "Make a plan" };
+const editGoal = (address: string, startCommit: string, branch = "fix/file") => ({
+  role: "engineer", title: "Edit file.txt.", instructions: "Edit file.txt.", repository: { address, startCommit, branch },
+});
+
 function options(paths: ReturnType<typeof testPaths>) {
   return { roles, launcherSocket: paths.launcherSocket, userSocket: paths.userSocket, rexSocket: paths.rexSocket,
     state: paths.state, recordPath: paths.record, home: paths.home, agentsDirectory: agentsDirectory(paths.state),
@@ -111,12 +116,12 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     assert.match(stdout, /^- write Record$/m);
     const { source, first } = await bareRepository(root);
     const submit = (role: string) => exec(process.execPath,
-      [programs.cli, "dev-create-task", role, source, first, "Edit file.txt."], {
+      [programs.cli, "dev-create-task", role, source, first, "fix/file", "Edit file.txt."], {
         env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
       });
     await assert.rejects(submit("unknown"), { code: 1, stderr: /invalid-message/ });
     const { stdout: submitted } = await submit("engineer");
-    const taskId = /^Task (\S+) created\n$/.exec(submitted)?.[1];
+    const taskId = /^Task (\S+) created$/m.exec(submitted)?.[1];
     assert.ok(taskId);
     await daemon.renewModelTokens(); // Drain the Checkout effect queued by submission.
     assert.match((await status(paths)).stdout, new RegExp(`${taskId}: ready \\| Role: engineer \\| Agent: —`));
@@ -127,6 +132,38 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status\n" });
+});
+
+test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, author, first } = await bareRepository(root);
+  fixtureGit(author, "remote", "add", "origin", source);
+  const daemon = await startDaemon({ ...options(paths), host: fakeHost().host });
+  const submit = (repository: string) => exec(process.execPath, [programs.cli, "dev-create-task", "engineer",
+    repository, first, "fix/integration-tests", "Fix integration tests\nMore instructions."], {
+    env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+  });
+  try {
+    const results = await Promise.allSettled([submit(author), submit(source)]);
+    const [accepted] = results.filter(result => result.status === "fulfilled");
+    const [refused] = results.filter(result => result.status === "rejected");
+    assert.ok(accepted && refused);
+    const ids = /^Goal (\S+) created\nTask (\S+) created\n$/.exec(accepted.value.stdout);
+    assert.ok(ids);
+    assert.match(refused.reason.stderr, /branch-in-use/);
+    for (const address of [author, source]) await assert.rejects(submit(address), { stderr: /branch-in-use/ });
+    await daemon.renewModelTokens();
+    const observed = openRecord(paths.record);
+    try {
+      assert.equal(observed.events().filter(event => event.kind === "task-created").length, 1);
+      assert.equal(observed.task(ids[2])?.checkout?.repository, source);
+    } finally { observed.close(); }
+    assert.ok((await status(paths)).stdout.includes(`${ids[1]}: open | Title: Fix integration tests | Task: ${ids[2]}`));
+  } finally { await daemon.close(); }
 });
 
 test("the kernel creates the teg Rex session once and puts every Agent's block there", async t => {
@@ -183,10 +220,10 @@ test("model login failure settles an automatically dispatched Task and its deliv
   let agentId: string;
   try {
     const { stdout } = await exec(process.execPath,
-      [programs.cli, "dev-create-task", "engineer", source, first, "Edit file.txt."], {
+      [programs.cli, "dev-create-task", "engineer", source, first, "fix/file", "Edit file.txt."], {
         env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
       });
-    const submitted = /^Task (\S+) created\n$/.exec(stdout)?.[1];
+    const submitted = /^Task (\S+) created$/m.exec(stdout)?.[1];
     assert.ok(submitted);
     taskId = submitted;
     await daemon.renewModelTokens(); // Drain the effects queued by the user socket.
@@ -222,9 +259,9 @@ test("model login failure settles an automatically dispatched Task and its deliv
     await restarted.renewModelTokens();
     launcher.write(encode({ version, kind: "message-ack", id: "unknown" }));
     assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
-    const next = await restarted.createTask({ role: "engineer", instructions: "Make a plan" });
+    const next = await restarted.createGoal(plan);
     assert.ok(next.ok);
-    assert.ok(restarted.task(next.value)?.attemptId);
+    assert.ok(restarted.task(next.value.taskId)?.attemptId);
     assert.equal(blocks.size, 2);
     assert.equal(restarted.task(taskId)?.state, "failed");
     const record = openRecord(paths.record);
@@ -312,15 +349,15 @@ test("the daemon sends a Task to the already connected idle Specialist", { timeo
       launcher.write(encode({ version, kind: "message-ack", id: "unknown" }));
       return message;
     });
-    const task = await daemon.createTask({ role: "engineer", instructions: "Make a plan" });
+    const task = await daemon.createGoal(plan);
     assert.ok(task.ok);
     const message = await delivery;
-    assert.equal(message.taskId, task.value);
+    assert.equal(message.taskId, task.value.taskId);
     assert.equal(message.instructions, "Make a plan");
     assert.equal(blocks.size, 1);
     assert.equal(daemon.attempt(message.attemptId)?.agentId, launch.value.agentId);
     assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
-    assert.ok((await status(paths)).stdout.includes(`${task.value}: assigned | Role: engineer | Agent: ${launch.value.agentId}`));
+    assert.ok((await status(paths)).stdout.includes(`${task.value.taskId}: assigned | Role: engineer | Agent: ${launch.value.agentId}`));
     const record = openRecord(paths.record);
     try { assert.notEqual(record.message(message.id)?.acknowledgedAt ?? null, null); }
     finally { record.close(); }
@@ -436,35 +473,36 @@ test("invalid Task sources finish on replay and on submission without blocking v
   const { source, first } = await bareRepository(root);
   const { host, blocks } = fakeHost();
   const daemonOptions = { ...options(paths), host };
-  const input = { role: "engineer", repositories: [source], instructions: "edit", startCommit: first };
+  const input = editGoal(source, first);
   const record = openRecord(paths.record);
   let replayId: string;
   try {
     const kernel = createKernel(record, { ...daemonOptions, agentDirectory: () => paths.piProfile,
       workspaceDirectory: () => paths.state, newId: randomUUID, clock: fakeClock() });
-    const task = kernel.createTask({ ...input, startCommit: "a".repeat(40) });
+    const task = kernel.createGoal({ ...input, repository: { source, repository: source,
+      branch: "fix/replay", startCommit: "a".repeat(40) } });
     assert.ok(task.ok);
-    replayId = task.value;
+    replayId = task.value.taskId;
   } finally { record.close(); }
 
-  const submit = async (repository: string, commit: string) => {
+  const submit = async (repository: string, commit: string, branch: string) => {
     const { stdout } = await exec(process.execPath,
-      [programs.cli, "dev-create-task", input.role, repository, commit, input.instructions], {
+      [programs.cli, "dev-create-task", input.role, repository, commit, branch, input.instructions], {
         env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
       });
-    const id = /^Task (\S+) created\n$/.exec(stdout)?.[1];
+    const id = /^Task (\S+) created$/m.exec(stdout)?.[1];
     assert.ok(id);
     return id;
   };
   const failed = new Map([[replayId, "missing-start-commit"]]);
   const daemon = await startDaemon(daemonOptions);
   try {
-    failed.set(await submit(source, "b".repeat(40)), "missing-start-commit");
-    failed.set(await submit(join(root, "missing.git"), first), "repository-unavailable");
-    failed.set(await submit(`file:///${root}/missing%XX`, first), "repository-unavailable");
-    const valid = await daemon.createTask(input);
+    failed.set(await submit(source, "b".repeat(40), "fix/missing-start"), "missing-start-commit");
+    failed.set(await submit(join(root, "missing.git"), first, "fix/missing-repo"), "repository-unavailable");
+    failed.set(await submit(`file:///${root}/missing%XX`, first, "fix/malformed-url"), "repository-unavailable");
+    const valid = await daemon.createGoal(input);
     assert.ok(valid.ok);
-    assert.ok(daemon.task(valid.value)?.attemptId);
+    assert.ok(daemon.task(valid.value.taskId)?.attemptId);
     assert.equal(blocks.size, 1);
     const { stdout } = await status(paths);
     for (const [id, error] of failed) {
@@ -478,9 +516,9 @@ test("invalid Task sources finish on replay and on submission without blocking v
   const restarted = await startDaemon(daemonOptions);
   try {
     for (const [id] of failed) assert.equal(restarted.task(id)?.state, "failed");
-    const valid = await restarted.createTask(input);
+    const valid = await restarted.createGoal(editGoal(source, first, "fix/another"));
     assert.ok(valid.ok);
-    assert.ok(restarted.task(valid.value)?.attemptId);
+    assert.ok(restarted.task(valid.value.taskId)?.attemptId);
     assert.equal(blocks.size, 2);
     const observed = openRecord(paths.record);
     try {
@@ -507,23 +545,28 @@ test("the kernel provisions a repository with more than 1 MiB of branch names ac
 
   const { host, blocks } = fakeHost();
   const wiring = { ...options(paths), host };
-  const input = { role: "engineer", repositories: [source], instructions: "Edit file.txt.", startCommit: first };
+  const input = editGoal(source, first);
   const record = openRecord(paths.record);
   let taskId: string;
   try {
     const kernel = createKernel(record, { ...wiring, agentDirectory: () => paths.piProfile,
       workspaceDirectory: () => paths.state, newId: randomUUID, clock: fakeClock() });
-    const task = kernel.createTask(input);
+    const task = kernel.createGoal({ ...input, repository: { source, repository: source, branch: input.repository.branch, startCommit: first } });
     assert.ok(task.ok);
-    taskId = task.value;
+    taskId = task.value.taskId;
     assert.equal(record.pendingEffects()[0]?.kind, "fetch-checkout");
   } finally { record.close(); }
 
+  // A changed origin must not change the identity recorded by the creation command.
+  const changedOrigin = join(root, "different.git");
+  fixtureGit(source, "remote", "add", "origin", changedOrigin);
+  assert.deepEqual(await git.identify(source), { source, repository: changedOrigin });
   const daemon = await startDaemon(wiring);
   const { gitDir } = repositoryPaths(paths.state, source);
   try {
     const task = daemon.task(taskId)!;
     assert.equal(task.state, "assigned");
+    assert.equal(task.checkout?.repository, source);
     const attempt = daemon.attempt(task.attemptId!)!;
     const agent = daemon.agent(attempt.agentId)!;
     assert.ok(agent.blockId);
@@ -536,9 +579,10 @@ test("the kernel provisions a repository with more than 1 MiB of branch names ac
   try {
     assert.equal(restarted.task(taskId)?.state, "assigned");
     assert.equal(blocks.size, 1);
-    const later = await restarted.createTask(input);
+    fixtureGit(source, "remote", "remove", "origin");
+    const later = await restarted.createGoal(editGoal(source, first, "fix/another"));
     assert.ok(later.ok);
-    assert.equal(restarted.task(later.value)?.state, "assigned");
+    assert.equal(restarted.task(later.value.taskId)?.state, "assigned");
     assert.equal(blocks.size, 2);
     const observed = openRecord(paths.record);
     try { assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout")); }
@@ -555,7 +599,7 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   const { source, first } = await bareRepository(root);
   const { gitDir, workspace } = repositoryPaths(paths.state, source);
   const daemon = await startDaemon({ ...options(paths), host, sandbox: fakeSandbox(async () => ["test probe failure"]) });
-  const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: first });
+  const task = await daemon.createGoal(editGoal(source, first));
   await daemon.close();
   assert.ok(task.ok);
 
@@ -566,13 +610,13 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
       workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
       newId: () => ids.shift()!, clock: fakeClock() });
     passStartupProbe(kernel);
-    assert.ok(kernel.dispatch(task.value, []).ok);
+    assert.ok(kernel.dispatch(task.value.taskId, []).ok);
   } finally { record.close(); }
   await assert.rejects(stat(workspace("agent-1")), { code: "ENOENT" });
 
   const restarted = await startDaemon({ ...options(paths), host: { ...host, async createBlock(request) {
     assert.equal(fixtureGit(workspace("agent-1"), "rev-parse", "HEAD"), first);
-    assert.equal(fixtureGit(workspace("agent-1"), "branch", "--show-current"), `teg/${task.value}/agent-1`);
+    assert.equal(fixtureGit(workspace("agent-1"), "branch", "--show-current"), `teg/${task.value.taskId}/agent-1`);
     const observed = openRecord(paths.record);
     try { assert.equal(observed.workspace("agent-1", source)?.path, workspace("agent-1")); }
     finally { observed.close(); }
@@ -585,8 +629,8 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   } finally { await restarted.close(); }
 });
 
-for (const copyBeforeRestart of [false, true]) {
-  test(`acceptance restarts ${copyBeforeRestart ? "after the copy" : "before the copy"} and records the result once`, async t => {
+for (const restartAt of ["before copy", "after copy", "after branch delivery"] as const) {
+  test(`local delivery replays ${restartAt} and records the result once`, async t => {
     const root = await realpath(await mkdtemp(testRootPrefix()));
     t.after(() => rm(root, { recursive: true, force: true }));
     const paths = testPaths(root);
@@ -595,18 +639,19 @@ for (const copyBeforeRestart of [false, true]) {
     const daemonOptions = { ...options(paths), host: fakeHost().host };
     const { kernelDir, gitDir, workspace } = repositoryPaths(paths.state, source);
     const daemon = await startDaemon(daemonOptions);
-    const { taskId, identity, report } = await (async () => {
+    const branch = "fix/delivery";
+    const { taskId, goalId, identity, report } = await (async () => {
       try {
-        const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: first });
+        const task = await daemon.createGoal(editGoal(source, first, branch));
         assert.ok(task.ok);
         assert.equal(fixtureGit(kernelDir, "cat-file", "-t", first), "commit");
-        const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!)!;
+        const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!)!;
         const { agentId, launchNumber } = daemon.agent(attempt.agentId)!;
         const path = workspace(agentId);
         fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
         const commit = fixtureGit(path, "rev-parse", "HEAD");
         fixtureGit(path, "reset", "--hard", first);
-        return { taskId: task.value, identity: { agentId, launchNumber },
+        return { ...task.value, identity: { agentId, launchNumber },
           report: { attemptId: attempt.id, result: "done" as const, summary: "Changed", commit } };
       } finally { await daemon.close(); }
     })();
@@ -615,16 +660,22 @@ for (const copyBeforeRestart of [false, true]) {
       const kernel = createKernel(record, { ...daemonOptions, agentDirectory: () => paths.piProfile,
         workspaceDirectory: () => workspace(identity.agentId), newId: randomUUID, clock: fakeClock() });
       assert.ok(kernel.reportOutcome(identity, report).ok);
-      if (copyBeforeRestart) {
+      if (restartAt !== "before copy") {
         const effect = record.pendingEffects().find(effect => effect.kind === "copy-commit")!;
-        assert.deepEqual(await git.copyCommit({ ...effect, kernelDir }), { status: "accepted" });
+        const result = await git.copyCommit({ ...effect, kernelDir });
+        assert.deepEqual(result, { status: "accepted" });
         fixtureGit(gitDir, "reflog", "expire", "--expire=now", "--all");
         fixtureGit(gitDir, "gc", "--prune=now");
         assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", report.commit));
+        if (restartAt === "after branch delivery") {
+          assert.ok(kernel.copyCommitFinished(effect.id, result).ok);
+          const delivery = record.pendingEffects().find(effect => effect.kind === "deliver-branch")!;
+          await git.deliverBranch({ ...delivery, kernelDir });
+          assert.equal(fixtureGit(gitDir, "rev-parse", `refs/heads/${branch}`), report.commit);
+        }
       }
-      assert.equal(record.task(taskId)?.state, "assigned");
-      assert.equal(record.task(taskId)?.resultCommit, first);
-      assert.equal(record.attempt(report.attemptId)?.outcome, null);
+      assert.equal(kernel.status().goals[0].state, "open");
+      assert.equal(kernel.status().goals[0].delivery, null);
     } finally { record.close(); }
 
     const restarted = await startDaemon(daemonOptions);
@@ -633,12 +684,12 @@ for (const copyBeforeRestart of [false, true]) {
       assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
       assert.equal(restarted.attempt(report.attemptId)?.outcome, "done");
       assert.equal(fixtureGit(kernelDir, "rev-list", report.commit), `${report.commit}\n${first}`);
-      if (copyBeforeRestart) {
-        const { stdout } = await status(paths);
-        assert.ok(stdout.includes(`${taskId}: done | Role: engineer | Agent: ${identity.agentId} | Attempt: ${report.attemptId} | Result commit: ${report.commit}`));
-        assert.ok(stdout.includes(`${identity.agentId}: starting | Launch: ${identity.launchNumber}`));
-        assert.match(stdout, /Startup probe: passed \(test-runtime\)/);
-      }
+      assert.equal(fixtureGit(gitDir, "rev-parse", `refs/heads/${branch}`), report.commit);
+      const { stdout } = await status(paths);
+      assert.ok(stdout.includes(`${goalId}: ready | Title: Edit file.txt. | Task: ${taskId} | Result commit: ${report.commit} | Branch: ${branch} | Teg checkout: ${gitDir}`));
+      assert.ok(stdout.includes(`${taskId}: done | Role: engineer | Agent: ${identity.agentId} | Attempt: ${report.attemptId} | Result commit: ${report.commit}`));
+      assert.ok(stdout.includes(`${identity.agentId}: starting | Launch: ${identity.launchNumber}`));
+      assert.match(stdout, /Startup probe: passed \(test-runtime\)/);
       fixtureGit(workspace(identity.agentId), "switch", "--detach");
       fixtureGit(gitDir, "update-ref", "-d", `refs/heads/teg/${taskId}/${identity.agentId}`);
       assert.ok((await restarted.reportOutcome(identity, report)).ok);
@@ -647,7 +698,8 @@ for (const copyBeforeRestart of [false, true]) {
       try {
         assert.equal(observed.events().filter(event => event.kind === "outcome-reported").length, 1);
         assert.equal(observed.events().filter(event => event.kind === "outcome-accepted").length, 1);
-        assert.ok(!observed.pendingEffects().some(effect => effect.kind === "copy-commit"));
+        assert.equal(observed.events().filter(event => event.kind === "goal-ready").length, 1);
+        assert.ok(!observed.pendingEffects().some(effect => effect.kind === "copy-commit" || effect.kind === "deliver-branch"));
       } finally { observed.close(); }
     } finally { await restarted.close(); }
   });
@@ -663,17 +715,17 @@ test("a non-descendant or missing commit does not change the Task or its result"
   const daemon = await startDaemon({ ...options(paths), host: fakeHost().host });
   try {
     for (const [commit, rejection] of [[first, "not-descendant"], ["f".repeat(40), "missing-commit"]]) {
-      const task = await daemon.createTask({ role: "engineer", repositories: [source], instructions: "edit", startCommit: base });
+      const task = await daemon.createGoal(editGoal(source, base, `fix/${rejection}`));
       assert.ok(task.ok);
-      const before = daemon.task(task.value)!;
+      const before = daemon.task(task.value.taskId)!;
       const attempt = daemon.attempt(before.attemptId!)!;
       const { agentId, launchNumber } = daemon.agent(attempt.agentId)!;
       const report = { attemptId: attempt.id, result: "done" as const, summary: "Changed", commit };
       assert.ok((await daemon.reportOutcome({ agentId, launchNumber }, report)).ok);
       assert.equal(daemon.attempt(attempt.id)?.outcome, rejection);
-      assert.deepEqual(daemon.task(task.value), before);
+      assert.deepEqual(daemon.task(task.value.taskId), before);
       const { stdout } = await status(paths);
-      const line = stdout.split("\n").find(line => line.startsWith(`  ${task.value}: assigned`));
+      const line = stdout.split("\n").find(line => line.startsWith(`  ${task.value.taskId}: assigned`));
       assert.ok(line?.includes(` | Reported: done | Outcome: ${rejection}`), stdout);
     }
   } finally { await daemon.close(); }

@@ -46,7 +46,9 @@ Two consequences matter most. The kernel can be tested with no Rex, sandbox, Git
 
 ## Commands and effects
 
-Every change to the Record is a **command**. Every action outside the kernel is an **effect**. Nothing else changes state.
+Every change to the Record is a **command**. Every action outside the kernel is an **effect**, except the read-only repository identification preflight for Goal creation. Git mutations remain effects.
+
+The daemon calls `Git.identify()` before the command and passes the resolved repository and source to the kernel. The command checks branch uniqueness and creates the Goal and Task in one transaction. Checkout preparation uses the recorded identity.
 
 A command is a synchronous function. It validates its input against the caller and the current state, then either rejects with a reason from `protocol`, or writes the state change, its event and any effects it requests in one transaction.
 

@@ -56,7 +56,7 @@ async function scratch(t: TestContext) {
     cwd: paths.root, env, timeout: 5000,
   })).stdout;
   return { rex, paths, env, checkout, daemonEntry, source, first, cli, async submit() {
-    const taskId = /^Task (\S+) created\n$/.exec(await cli("dev-create-task", "engineer", "./source.git", first, instructions))?.[1];
+    const taskId = /^Task (\S+) created$/m.exec(await cli("dev-create-task", "engineer", "./source.git", first, "fix/file", instructions))?.[1];
     assert.ok(taskId, "the CLI must return the new Task ID");
     return taskId;
   } };

@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { createTaskResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
+import { createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -18,7 +18,11 @@ async function request<T extends TSchema>(command: object, schema: T, limit?: nu
   } finally { socket.destroy(); }
 }
 
-function printStatus({ tasks, agents, probe }: Status) {
+function printStatus({ goals, tasks, agents, probe }: Status) {
+  console.log("Goals:");
+  for (const goal of goals) {
+    console.log(`  ${goal.id}: ${goal.state} | Title: ${goal.title} | Task: ${goal.taskId} | Result commit: ${goal.resultCommit ?? "—"} | Branch: ${goal.delivery?.branch ?? "—"} | Teg checkout: ${goal.delivery?.checkout ?? "—"}`);
+  }
   console.log("Tasks:");
   for (const task of tasks) {
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
@@ -49,16 +53,18 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "status-request" }, statusResponse, Infinity);
       if (reply.kind === "reject") throw new Error(reply.reason);
       printStatus(reply);
-    } else if (command === "dev-create-task" && args.length === 4) {
-      const [role, address, startCommit, instructions] = args;
+    } else if (command === "dev-create-task" && args.length === 5) {
+      const [role, address, startCommit, branch, instructions] = args;
       // Resolve local paths in the caller's shell, not the kernel's working directory.
-      const repository = address && !/^[^/]+:/.test(address) ? resolve(address) : address;
-      const task = validate(messages.createTask, { version, kind: "create-task", role, repository, startCommit, instructions });
-      const reply = await request(task, createTaskResponse);
+      const source = address && !/^[^/]+:/.test(address) ? resolve(address) : address;
+      const title = instructions.split(/\r?\n/, 1)[0];
+      const goal = validate(messages.createGoal, { version, kind: "create-goal", title, role, instructions,
+        repository: { address: source, branch, startCommit } });
+      const reply = await request(goal, createGoalResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
-      console.log(`Task ${reply.taskId} created`);
+      console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status | teg dev-create-task ROLE REPOSITORY START_COMMIT INSTRUCTIONS");
+      throw new Error("Usage: teg status");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

@@ -57,9 +57,10 @@ test("a launch confines host access while the disposable Workspace can use Git",
     piProfile: paths.piProfile, userCheckouts: [configuredCheckout], host: fakeHost().host,
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() });
   t.after(() => daemon.close());
-  const task = await daemon.createTask({ role: "engineer", repositories: [checkout], instructions: "test", startCommit: first });
+  const task = await daemon.createGoal({ title: "Test the sandbox", role: "engineer", instructions: "test",
+    repository: { address: checkout, startCommit: first, branch: "probe-result" } });
   assert.ok(task.ok);
-  const attempt = daemon.attempt(daemon.task(task.value)!.attemptId!);
+  const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!);
   assert.ok(attempt);
   const spec = daemon.agent(attempt.agentId)!.spec;
   const config = join(spec.workspace!.gitDir, "config");
