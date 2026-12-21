@@ -2,14 +2,12 @@
 
 ## M1: One sandboxed Agent
 
-Accepted on 2026-12-21 at `f120537`. On Linux, the integration, conformance and scenario suites passed, and one manual run with a real model, following the README, completed its Task. Suggestions BR-06 to BR-09 in [M01-batch-review.md](../reviews/M01-batch-review.md) remain open and optional.
+Accepted on 2026-12-21 at `f120537`. On Linux, the integration, conformance and scenario suites passed, and one manual run with a real model, following the README, completed its Task. Suggestions BR-06 to BR-09 in [M01-batch-review.md](../reviews/M01-batch-review.md) were set aside.
 
 Scope: [ROADMAP.md](../docs/ROADMAP.md) M1, including the contracts that exist from M1 on, with two findings from the second pass of [roadmap-review.md](../reviews/roadmap-review.md):
 
 - RR-09: the extension cancels every compaction from M1 ([TASK-008](M01/TASK-008.md)). Rotation and handoff notes are not in M1.
 - RR-10: M1 proves only the single-Agent part of ISO-6, that hooks and configuration are read-only ([TASK-004](M01/TASK-004.md)). Protecting an earlier Agent's worktree entry is M4; repairing an entry is M6.
-
-ROADMAP.md does not yet record RR-09 to RR-12 for later milestones. That edit is outside this plan.
 
 The plan was revised after [M01-plan-review.md](../reviews/M01-plan-review.md). Its decisions on configuration and the `teg` Rex session are recorded in ARCHITECTURE.md. Its decision on the Task entry is recorded in [TASK-014](M01/TASK-014.md).
 

@@ -181,7 +181,7 @@ query($owner:String!,$repo:String!,$n:Int!,$sha:GitObjectID!) {
 
 [GitHub's merge requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) also accept `skipped` and `neutral` and require both a check run and a legacy commit status to pass if they share a required name. Merge eligibility alone is not evidence that a job ran and succeeded.
 
-GitHub exposes `markPullRequestReadyForReview` with the PR's `node_id`; the CLI equivalent is `gh pr ready -R "$R" "$N"`. The [documented defaults](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) for `pull_request` are `opened`, `synchronize` and `reopened`. `ready_for_review` is a separate, opt-in activity type.
+GitHub exposes `markPullRequestReadyForReview` with the PR's `node_id`; the CLI equivalent is `gh pr ready -R "$R" "$N"`. The [documented defaults](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) for `pull_request` are `opened`, `synchronize` and `reopened`. Marking a draft ready emits `ready_for_review`, a separate activity type that a workflow runs on only if it lists it, so under the default triggers marking a draft ready starts no new runs.
 
 ## Relevant precedents
 
@@ -193,7 +193,6 @@ GitHub exposes `markPullRequestReadyForReview` with the PR's `node_id`; the CLI 
 
 - Test abrupt host loss separately from orderly restart. Can recovery verify the same restrictions on each supported platform?
 - Does a remote MCP server work inside the sandbox without exposing unrelated credentials?
-- On GitHub, verify whether marking a draft ready starts new runs with default workflow triggers.
-- On Gitea and GitLab, which API results prove that the required checks ran on the delivered commit? Replay stale, downstream and merged-results pipeline records.
+- On Gitea and GitLab, which API results prove that every CI result attached to the delivered commit, or to a merge result built from it, ran and passed? Replay stale, downstream and merged-results pipeline records.
 - On macOS, which sandbox permissions does Chrome need to start, and can they be granted to one Role without opening the checkouts to writes?
 - On macOS, do Pi's model requests and Node-based tools work through the sandbox runtime's proxy, for example with `NODE_USE_ENV_PROXY`?

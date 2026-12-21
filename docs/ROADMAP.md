@@ -9,11 +9,11 @@ Linux and GitHub come first, as PLAT-2 and PLAT-3 require, and are complete when
 | Milestone | Depends on | Blocked by |
 | --- | --- | --- |
 | M1 One sandboxed Agent | — | — |
-| M2 Chief to a pull request | M1 | Check evidence on GitHub: which API results prove that required checks ran on the delivered commit |
+| M2 Chief to a pull request | M1 | — |
 | M3 Plans, Milestones and Gates | M2 | — |
 | M4 Parallel work under Standing policies | M3 | — |
 | M5 Intervention and attention | M3 | — |
-| M6 Recovery and upgrade | M5 | Abrupt host loss and re-verified restrictions on Linux |
+| M6 Recovery and upgrade | M4, M5 | Abrupt host loss and re-verified restrictions on Linux |
 | M7 Roles, models and Limits | M6 | A remote MCP server in the sandbox without unrelated credentials |
 | M8 Memory and Chief continuity | M3 | — |
 | M9 macOS Agents | M1 | Pi's model requests and Node-based tools through the sandbox runtime's proxy |
@@ -32,25 +32,25 @@ The kernel, launcher, sandbox and extension working together on Linux, without C
 
 From M1 on, the kernel–extension protocol and the Record carry launch numbers, Task attempts, message IDs with acknowledgement and the report journal, and the kernel records intent before it creates a worktree, branch or merge request. M5 and M6 prove these contracts under intervention and failure.
 
-Requirements: ISO-1–3, ISO-4 for the environment, ISO-5–9, EXE-5–6.
+Requirements: ISO-1–3, ISO-4 for the environment, ISO-5, ISO-6 for one Agent, ISO-7–9, EXE-3 for no compaction, EXE-5–6.
 
 ## M2: Chief to a pull request
 
 Chief turns a request into a Goal and a Task it manages, and the kernel delivers the result to GitHub.
 
-Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance, EXE-10, GATE-7, DLV-1–4, DLV-6–9, PLAT-4, REC-9.
+Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance, EXE-10, GATE-7, GATE-10 for delivery, GATE-11, DLV-1–4, DLV-6–9, PLAT-4, PLAT-7, REC-9.
 
 ## M3: Plans, Milestones and Gates
 
 Chief starts an Operation. A Director accepts a Planner's Plan, one Engineer works through its Tasks, and command and verdict Gates verify each Milestone before the next segment starts.
 
-Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer. Requirements: GOV-1–2, GOV-5, GOV-6 for waivers and loosened Limits, EXE-1, EXE-4, EXE-7–9, GATE-1–6, GATE-8–10, DLV-5, and LIM-1 and LIM-3 for review cycles.
+Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer. Requirements: GOV-1–2, GOV-5, GOV-6 for waivers and loosened Limits, EXE-1, EXE-4, EXE-7–9, GATE-1–6, GATE-8–9, GATE-10 for verification, DLV-5, and LIM-1 and LIM-3 for review cycles.
 
 ## M4: Parallel work under Standing policies
 
 Several Agents work at once within the Operation's staffing. Standing policies bound every Operation and every Task that Chief manages, and authority beyond them takes effect only on the user's approval.
 
-Exit: WALKTHROUGH steps 1 and 3, including a commit sent back to update and resolve, and its small request, which a review policy forces into an Operation. Requirements: EXE-2, GOV-3, GOV-4 for policy checks, GOV-6 for authority beyond the policies, LIM-1 for Agents working at once.
+Exit: WALKTHROUGH steps 1 and 3, including a commit sent back to update and resolve, and its small request, which a review policy forces into an Operation. Requirements: EXE-2, EXE-3 for rotation and handoff, GOV-3, GOV-4 for policy checks, GOV-6 for authority beyond the policies, ISO-6 for an earlier Agent's worktree entry, LIM-1 for Agents working at once.
 
 ## M5: Intervention and attention
 
@@ -62,13 +62,13 @@ Exit: WALKTHROUGH steps 4 and 8, from the Rex phone app. Requirements: PLAT-5, H
 
 No restart or crash of the kernel, Rex, Pi or the host loses work or repeats a step. The Home Manager module runs the kernel as a supervised service.
 
-Exit: every failure-injection case in TESTING.md, WALKTHROUGH step 6 and "Return after interruption" after both a reboot and abrupt host loss, and `teg upgrade` while an Agent is mid-Task. Requirements: HOST-2–4, HOST-6, REC-1–8, LIM-1 for retries.
+Exit: every failure-injection case in TESTING.md, WALKTHROUGH step 6 and "Return after interruption" after both a reboot and abrupt host loss, and `teg upgrade` while an Agent is mid-Task. Requirements: HOST-2–4, HOST-6, ISO-6 for repairing a worktree entry, REC-1–8, LIM-1 for retries.
 
 ## M7: Roles, models and Limits
 
 Each Agent runs with exactly its Role's grants and model combinations, within its time and token Limits.
 
-Exit: "Fix a defect" and "Deliver a frontend feature", with a QA Role that uses a browser on Linux, and an Operation refused when it needs a capability the host has not proven. Requirements: PLAT-6, ISO-4 for Role credentials, GOV-8, EXE-3, MOD-1–3, LIM-1–4 for time and tokens.
+Exit: "Fix a defect" and "Deliver a frontend feature", with a QA Role that uses a browser on Linux, and an Operation refused when it needs a capability the host has not proven. Requirements: PLAT-6, ISO-4 for Role credentials, GOV-8, MOD-1–3, LIM-1–4 for time and tokens.
 
 ## M8: Memory and Chief continuity
 
