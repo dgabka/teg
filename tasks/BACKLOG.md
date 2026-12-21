@@ -24,7 +24,7 @@ Test seams, per [TESTING.md](../docs/TESTING.md):
 
 Out of scope: Chief, Goals, forges and delivery, Supervisor reports, attach and steering, relaunch and reconnection, Role credentials, model enforcement, rotation and Limits.
 
-## Tickets
+### Tickets
 
 Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest integration: launcher, sandbox, Pi and the inherited channel to the kernel. TASK-001 and TASK-015 are assigned to the escalation engineer.
 
@@ -50,7 +50,7 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 | [TASK-018](M01/TASK-018.md) | A failing token renewal backs off and shows in status | accepted | TASK-017 | `699715c` | [batch review](../reviews/M01-batch-review.md) |
 | [TASK-019](M01/TASK-019.md) | A launch failure is recorded as a Task event on a defined Agent state | accepted | none | `c4b0975` | [batch review](../reviews/M01-batch-review.md) |
 
-## Coverage
+### Coverage
 
 | Requirement or contract | Tickets |
 | --- | --- |
@@ -78,7 +78,11 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 
 ## M2: Chief to a pull request
 
-Not yet planned. Decided while preparing it, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [ADR 0023](../docs/adr/0023-draft-until-ci-passes.md) record:
+Planned on 2026-12-21. Scope: [ROADMAP.md](../docs/ROADMAP.md) M2.
+
+### Decisions
+
+Decided while preparing M2, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [ADR 0023](../docs/adr/0023-draft-until-ci-passes.md) record:
 
 - M2 tells the user only through `teg status`. The Teg pane takes over in M5.
 - The kernel puts no cap on CI reruns and send-backs before the retry Limit arrives in M6.
@@ -87,3 +91,73 @@ Not yet planned. Decided while preparing it, beyond what REQUIREMENTS.md, ARCHIT
 - Reading a GitHub workflow's triggers needs a YAML parser. The `yaml` package, which reads `on:` as a key, becomes a runtime dependency.
 - A failure notice carries the last 200 lines of each failing job's log in a file in the recipient's private directory, because messages are capped at 16 KiB.
 - The kernel polls CI about every 30 seconds. It has no public address for webhooks.
+
+### Scope
+
+- A Goal holds exactly one Task, which Chief supervises. Operations and Directors are M3.
+- GOV-4: the Task carries no Gate from a definition, and no Limit applies to it in M2. Each default Limit arrives with the milestone that enforces it: review cycles in M3, Agents at once in M4, retries in M6, time and tokens in M7.
+- Chief asks the user for a waiver in conversation. A recorded request for a user-only action, and the Teg pane that lists it, are M5.
+- The kernel relaunches Chief into its Conversation when it starts. Reconnecting and relaunching Specialists are M6, so a kernel restart still ends their work.
+- Out of scope: Operations, Plans, command and verdict Gates, Standing policies, pause and cancel, attach, Memory and Chief's brief, Gitea and GitLab, and merging.
+
+### Test seams
+
+| Layer | Seam |
+| --- | --- |
+| Kernel logic | M1's, plus the fake Forge |
+| Git | Local bare repositories as remotes. Git's `url.<base>.insteadOf` points github.com addresses at them. |
+| Forge adapter | Recorded `gh` responses through an injected runner, taken from a scratch repository or GitHub's documented examples. The manual check in TASK-035 confirms them. |
+| Agent integration | M1's, with Chief's block in a window of the `teg` session |
+| Scenarios | The kernel runner injects the fake Forge. |
+
+### Tickets
+
+Work in the order listed. TASK-021, TASK-024 and TASK-035 carry the riskiest integration: Chief's visible tab, its journaled commands and the whole flow. They are assigned to the escalation engineer.
+
+| ID | Title | Status | Dependencies | Commit | Review |
+| --- | --- | --- | --- | --- | --- |
+| [TASK-020](M02/TASK-020.md) | A Goal holds its Task, and its result is delivered as a local branch | ready | none | | |
+| [TASK-021](M02/TASK-021.md) | Chief runs in a visible tab of the `teg` session | ready | none | | |
+| [TASK-022](M02/TASK-022.md) | A Task without a start commit starts at its repository's default branch | ready | TASK-020 | | |
+| [TASK-036](M02/TASK-036.md) | Agents commit as the user, and the kernel accepts no commit that mentions Teg | ready | TASK-020 | | |
+| [TASK-023](M02/TASK-023.md) | `teg accept` accepts a Goal, retires its Agents and removes their Workspaces | ready | TASK-020 | | |
+| [TASK-024](M02/TASK-024.md) | Chief creates a Goal from its tab | ready | TASK-021, TASK-022 | | |
+| [TASK-025](M02/TASK-025.md) | Chief is told about the Tasks it supervises | ready | TASK-020, TASK-021 | | |
+| [TASK-026](M02/TASK-026.md) | Chief sends a Task back to its Agent | ready | TASK-024 | | |
+| [TASK-027](M02/TASK-027.md) | Delivery pushes the result to the repository's forge | ready | TASK-026, TASK-036 | | |
+| [TASK-028](M02/TASK-028.md) | Delivery opens one draft pull request | ready | TASK-027 | | |
+| [TASK-029](M02/TASK-029.md) | A delivered commit without CI is marked ready at once | ready | TASK-028 | | |
+| [TASK-030](M02/TASK-030.md) | CI results decide the forge Gate | ready | TASK-029 | | |
+| [TASK-031](M02/TASK-031.md) | The GitHub adapter reports CI results for a commit | ready | TASK-028 | | |
+| [TASK-032](M02/TASK-032.md) | A failed forge Gate reaches Chief with the failing logs | ready | TASK-025, TASK-030, TASK-031 | | |
+| [TASK-033](M02/TASK-033.md) | Chief reruns failed CI jobs | ready | TASK-030, TASK-031 | | |
+| [TASK-034](M02/TASK-034.md) | The user waives a failed forge Gate | ready | TASK-030 | | |
+| [TASK-035](M02/TASK-035.md) | Run M2 end to end | ready | TASK-023, TASK-032, TASK-033, TASK-034 | | |
+
+### Coverage
+
+| Requirement or contract | Tickets |
+| --- | --- |
+| CHF-3 | TASK-021 |
+| GOV-4 for no Gates | TASK-020 |
+| GOV-6, GOV-7 for acceptance | TASK-023 |
+| GOV-6, GOV-7 for forge Gate waivers | TASK-034 |
+| EXE-10 | TASK-025, TASK-032 |
+| GATE-7 | TASK-030, TASK-031 |
+| GATE-10 for delivery | TASK-020, TASK-027 |
+| GATE-11 | TASK-029, TASK-030 |
+| DLV-1 | TASK-027, TASK-028 |
+| DLV-2 | TASK-035 |
+| DLV-3 | TASK-027, TASK-028 |
+| DLV-4 | TASK-026, TASK-029, TASK-030, TASK-032 to TASK-034 |
+| DLV-5 for CI logs | TASK-032 |
+| DLV-6 | TASK-029 |
+| DLV-7 | TASK-020, TASK-027 |
+| DLV-8 | TASK-027 |
+| DLV-9 | TASK-020, TASK-026 |
+| DLV-10 | TASK-020, TASK-024, TASK-028, TASK-036, TASK-035 |
+| PLAT-4 | TASK-027 |
+| PLAT-7 | TASK-020, TASK-022, TASK-024, TASK-027 |
+| REC-9 | TASK-023 |
+| Intent before a merge request | TASK-028 |
+| Exit: scenario, manual GitHub check and manual run with a real model | TASK-035 |
