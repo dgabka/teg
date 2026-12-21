@@ -37,6 +37,10 @@ export const modelCombination = Type.Object({
   thinking: Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"),
     Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")]),
 }, exact);
+const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
+  Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
+  Type.Literal("not-current-attempt"), Type.Literal("commit-required"), Type.Literal("already-reported")]);
+const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 export const messages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   createTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-task"),
@@ -88,13 +92,11 @@ export const messages = {
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
-  reportReceipt: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence,
-    status: Type.Union([Type.Literal("applied"), Type.Literal("rejected")]) }, exact),
-  rejection: Type.Object({
-    version: Type.Literal(version), kind: Type.Literal("reject"),
-    reason: Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
-      Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed")]),
-  }, exact),
+  reportReceipt: Type.Union([
+    Type.Object({ ...receipt, status: Type.Literal("applied") }, exact),
+    Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
+  ]),
+  rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 export const userCommand = Type.Union([messages.statusRequest, messages.createTask]);
 export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);
@@ -105,6 +107,7 @@ export const agentDelivery = Type.Union([messages.taskMessage, messages.reportRe
 export const agentCommand = Type.Union([messages.messageAck, messages.reportOutcome]);
 export type ReportOutcome = Static<typeof reportOutcome>;
 export type JournalReport = Static<typeof messages.reportOutcome>;
+export type ReportReceipt = Static<typeof messages.reportReceipt>;
 export type TaskMessage = Static<typeof messages.taskMessage>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;

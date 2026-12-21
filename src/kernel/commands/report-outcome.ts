@@ -39,13 +39,14 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   allowDuplicate = false) {
   const { result, commit } = report;
   const attempt = tx.attempt(attemptId);
-  if (!attempt || attempt.agentId !== agentId) return reject("invalid-message");
+  if (!attempt || attempt.agentId !== agentId) return reject("not-current-attempt");
   const task = tx.task(attempt.taskId);
-  if (!task || task.attemptId !== attemptId) return reject("invalid-message");
+  if (!task || task.attemptId !== attemptId) return reject("not-current-attempt");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
-    ? ok(undefined) : reject("invalid-message");
+    ? ok(undefined) : reject("already-reported");
+  if (result === "done" && task.source !== null && !commit) return reject("commit-required");
   if (task.state !== "assigned" || (commit !== undefined && !task.checkout) ||
-    (result === "done" && task.source !== null && (!commit || !task.checkout || !task.resultCommit))) {
+    (result === "done" && task.source !== null && (!task.checkout || !task.resultCommit))) {
     return reject("invalid-message");
   }
   tx.setReported(attemptId, report);

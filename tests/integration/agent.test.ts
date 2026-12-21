@@ -214,12 +214,13 @@ test("a configured Specialist loads its extension without exposing the rest of t
   } finally { await daemon.close(); }
 });
 
-test("a hidden Specialist receives a Task, journals its report and delivers a Workspace commit", {
+test("a hidden Specialist corrects a rejected report and delivers a Workspace commit", {
   timeout: 20_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   let reportedCommit: string | undefined;
+  let attemptId: string | undefined;
   const endpoint = await startScriptedModel([{ tool: "bash", args: {
     command: "set -e; printf 'updated\\n' >file.txt; git add file.txt; " +
       "git -c user.name=Teg -c user.email=teg@example.invalid commit -m 'Update file'; git rev-parse HEAD",
@@ -228,11 +229,17 @@ test("a hidden Specialist receives a Task, journals its report and delivers a Wo
     const messages = request.input.filter((item: { role?: string }) => item.role === "user");
     const text = messages.flatMap((item: { content: { text?: string }[] }) => item.content)
       .map((part: { text?: string }) => part.text).join("\n");
-    const attemptId = /^Attempt: (.+)$/m.exec(text)?.[1];
+    attemptId = /^Attempt: (.+)$/m.exec(text)?.[1];
     const toolResult = request.input.find((item: { type: string }) => item.type === "function_call_output");
     reportedCommit = toolResult?.output.trim().split("\n").at(-1);
     assert.ok(attemptId);
     assert.match(reportedCommit ?? "", /^[a-f0-9]{40}$/);
+    return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file.txt" } };
+  }, body => {
+    const request = JSON.parse(body);
+    const rejected = request.input.find((item: { type: string; call_id?: string }) =>
+      item.type === "function_call_output" && item.call_id === "fixture_1");
+    assert.match(rejected?.output ?? "", /Task outcome rejected: commit-required/);
     return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file.txt", commit: reportedCommit } };
   }, "Task reported"]);
   t.after(() => endpoint.close());
@@ -307,6 +314,8 @@ test("a hidden Specialist receives a Task, journals its report and delivers a Wo
     const entries = readFileSync(conversationFile, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
     assert.deepEqual(entries.filter(entry => entry.type === "custom" && entry.customType === "teg-report").map(entry => entry.data),
       [{ version: 1, kind: "report-outcome", sequence: 1, attemptId: attempt.id,
+        result: "done", summary: "Updated file.txt" },
+      { version: 1, kind: "report-outcome", sequence: 2, attemptId: attempt.id,
         result: "done", summary: "Updated file.txt", commit: reportedCommit }]);
     while (daemon.task(task.value)?.state !== "done") {
       assert.ok(Date.now() < deadline, "the kernel did not accept the commit");

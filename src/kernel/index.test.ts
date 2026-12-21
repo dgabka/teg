@@ -204,8 +204,21 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
   assert.equal(kernel.reportOutcome({ ...identity, launchNumber: 2 }, report).ok, false);
   assert.equal(kernel.reportOutcome(identity, { ...report, attemptId: "unknown" }).ok, false);
   assert.equal(record.attempt(report.attemptId)?.reported, null);
-  const entry = { ...report, version: 1, kind: "report-outcome", sequence: 1 } as const;
+  const entry = { ...report, version: 1, kind: "report-outcome", sequence: 3 } as const;
+  const { commit: _, ...withoutCommit } = entry;
+  const snapshot = () => ({ status: kernel.status(), events: record.events(),
+    attempt: record.attempt(report.attemptId), effects: record.pendingEffects() });
+  const before = snapshot();
+  assert.deepEqual(kernel.applyReport(identity, { ...entry, sequence: 1, attemptId: "unknown" }),
+    { ok: false, reason: "not-current-attempt" });
+  assert.deepEqual(kernel.applyReport(identity, { ...withoutCommit, sequence: 2 }),
+    { ok: false, reason: "commit-required" });
+  assert.deepEqual(snapshot(), before);
   assert.ok(kernel.applyReport(identity, entry).ok);
+  const applied = snapshot();
+  assert.deepEqual(kernel.applyReport(identity, { ...entry, sequence: 4 }),
+    { ok: false, reason: "already-reported" });
+  assert.deepEqual(snapshot(), applied);
   assert.deepEqual(record.attempt(report.attemptId)?.reported,
     { result: "done", commit: report.commit, summary: report.summary });
   assert.equal(record.attempt(report.attemptId)?.outcome, null);

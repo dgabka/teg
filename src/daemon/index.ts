@@ -67,7 +67,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
         if (!result.ok && result.reason === "launch-mismatch") { reject(result.reason); return; }
         // Confirm the committed command, not the result of its copy-commit effect.
         socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
-          status: result.ok ? "applied" : "rejected" }));
+          ...(result.ok ? { status: "applied" } : { status: "rejected", reason: result.reason }) }));
         if (result.ok) await runEffects();
       } else {
         const result = kernel.acknowledgeMessage(connection.identity, command.id);

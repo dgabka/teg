@@ -6,7 +6,7 @@ import {
   agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema,
   launchEnv, lines, messages, receive, reportOutcome, sameLaunch, validate, version,
 } from "../protocol/index.ts";
-import type { JournalReport, ReportOutcome } from "../protocol/index.ts";
+import type { JournalReport, ReportOutcome, ReportReceipt } from "../protocol/index.ts";
 
 const customType = "teg-task";
 const reportType = "teg-report";
@@ -116,7 +116,7 @@ export default async function teg(pi: Pi) {
       async execute(_id, input) {
         if (!submit) throw new Error("No Teg Conversation is open");
         await submit(validate(reportOutcome, input));
-        return { content: [{ type: "text", text: "Task outcome journaled and sent to the kernel." }] };
+        return { content: [{ type: "text", text: "Task outcome applied by the kernel." }] };
       },
     });
     pi.on("session_start", (_event, { sessionManager }) => {
@@ -134,8 +134,15 @@ export default async function teg(pi: Pi) {
         await Promise.all([...pending.values()].sort((a, b) => a.sequence - b.sequence).map(send));
       });
       void reporting.catch(error => { if (!signal.aborted) fail(error); });
-      submit = outcome => {
+      const waiters = new Map<number, (receipt: ReportReceipt) => void>();
+      submit = async outcome => {
+        signal.throwIfAborted();
+        const receipt = Promise.withResolvers<ReportReceipt>();
+        const disconnected = () => receipt.reject(new Error("Teg channel closed before the outcome receipt"));
+        signal.addEventListener("abort", disconnected, { once: true });
+        let ownSequence: number | undefined;
         reporting = reporting.then(async () => {
+          signal.throwIfAborted();
           const report = validate(messages.reportOutcome, { ...outcome, version, kind: "report-outcome", sequence: ++sequence });
           pi.appendEntry(reportType, report);
           // Pi can buffer Conversation entries before its first write.
@@ -147,37 +154,52 @@ export default async function teg(pi: Pi) {
             if (persisted) break;
             await delay(50, undefined, { signal });
           }
-          pending.set(sequence, report);
+          ownSequence = report.sequence;
+          pending.set(ownSequence, report);
+          waiters.set(ownSequence, receipt.resolve);
           await send(report);
         });
-        return reporting;
+        try {
+          const [, verdict] = await Promise.all([reporting, receipt.promise]);
+          if (verdict.status === "rejected") throw new Error(`Task outcome rejected: ${verdict.reason}`);
+        } finally {
+          signal.removeEventListener("abort", disconnected);
+          if (ownSequence !== undefined) waiters.delete(ownSequence);
+        }
       };
-      async function deliver() {
+      const persisted = new Set<string>();
+      let delivering = Promise.resolve();
+      async function readChannel() {
         await loaded;
-        const persisted = new Set<string>();
         for await (const line of reader) {
           const message = decode(agentDelivery, line);
           if (message.kind === "reject") throw new Error(`Message rejected: ${message.reason}`);
           if (message.kind === "report-receipt") {
             if (pending.delete(message.sequence)) pi.appendEntry(receiptType, message);
-            if (message.status === "rejected") console.error(`Teg: kernel rejected report ${message.sequence}`);
+            waiters.get(message.sequence)?.(message);
+            if (message.status === "rejected") console.error(`Teg: kernel rejected report ${message.sequence}: ${message.reason}`);
             continue;
           }
-          const { id, taskId, attemptId, workspace, instructions } = message;
-          if (!persisted.has(id)) {
-            if (!await onDisk(sessionManager.getSessionFile(), id)) {
-              pi.sendMessage({ customType, display: true, details: { id },
-                content: `Task: ${taskId}\nAttempt: ${attemptId}\nWorkspace: ${workspace ?? "none"}\n\n${instructions}`,
-              }, { deliverAs: "followUp", triggerTurn: true });
-              // Pi signals message_end before appending, and defers the first Conversation write.
-              while (!await onDisk(sessionManager.getSessionFile(), id)) await delay(50, undefined, { signal });
+          // Pi can persist this message after a model turn that itself waits for a receipt.
+          delivering = delivering.then(async () => {
+            signal.throwIfAborted();
+            const { id, taskId, attemptId, workspace, instructions } = message;
+            if (!persisted.has(id)) {
+              if (!await onDisk(sessionManager.getSessionFile(), id)) {
+                pi.sendMessage({ customType, display: true, details: { id },
+                  content: `Task: ${taskId}\nAttempt: ${attemptId}\nWorkspace: ${workspace ?? "none"}\n\n${instructions}`,
+                }, { deliverAs: "followUp", triggerTurn: true });
+                // Pi signals message_end before appending, and defers the first Conversation write.
+                while (!await onDisk(sessionManager.getSessionFile(), id)) await delay(50, undefined, { signal });
+              }
+              persisted.add(id);
             }
-            persisted.add(id);
-          }
-          await send({ kind: "message-ack", version, id });
+            await send({ kind: "message-ack", version, id });
+          });
+          void delivering.catch(error => { if (!signal.aborted) fail(error); });
         }
       }
-      void deliver().catch(error => { if (!signal.aborted) fail(error); });
+      void readChannel().then(() => stop.abort(), error => { if (!signal.aborted) fail(error); });
     });
   } catch (error) {
     fail(error);
