@@ -75,3 +75,15 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 | Demonstration point 3 | TASK-001, TASK-007, TASK-011 |
 | Demonstration point 4 | TASK-010 to TASK-012 |
 | Exit: scenario and manual run with a real model | TASK-014 |
+
+## M2: Chief to a pull request
+
+Not yet planned. Decided while preparing it, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [ADR 0023](../docs/adr/0023-draft-until-ci-passes.md) record:
+
+- M2 tells the user only through `teg status`. The Teg pane takes over in M5.
+- The kernel puts no cap on CI reruns and send-backs before the retry Limit arrives in M6.
+- `dev-create-task` stays as a hidden development command and creates a Goal holding its Task.
+- `gh` joins the Nix dev shell.
+- Reading a GitHub workflow's triggers needs a YAML parser. The `yaml` package, which reads `on:` as a key, becomes a runtime dependency.
+- A failure notice carries the last 200 lines of each failing job's log in a file in the recipient's private directory, because messages are capped at 16 KiB.
+- The kernel polls CI about every 30 seconds. It has no public address for webhooks.

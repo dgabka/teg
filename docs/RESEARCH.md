@@ -119,6 +119,8 @@ The sandbox runtime expresses the same protections with one exception. Its deny 
 
 GitLab exposes [merge request pipelines](https://docs.gitlab.com/api/merge_requests/#list-merge-request-pipelines) but omits `head_pipeline` without pipeline visibility. [Merged results pipelines](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/) test a synthetic commit, so comparing pipeline SHA to source SHA alone can reject valid evidence. Missing evidence cannot establish green CI.
 
+A manual job defined outside `rules` defaults to `allow_failure: true`: it is optional and does not affect the pipeline's status. Inside `rules` it defaults to blocking, and the pipeline stays `blocked` until someone runs it ([manual jobs](https://docs.gitlab.com/ci/jobs/job_control/#create-a-job-that-must-be-run-manually)).
+
 ### GitHub check results
 
 **The SHA that owns a check is not necessarily the SHA the job tested.** In a private GitHub Free repository, both `push` and `pull_request` (`opened`, then `synchronize`) ran while the PR was a draft. Both workflows' run records and check runs reported the PR head as `head_sha`. The jobs read the test file at `$GITHUB_SHA` and logged that SHA and `$GITHUB_REF`: `push` tested the head at `refs/heads/probe`, and `pull_request` tested GitHub's synthetic commit at `refs/pull/<number>/merge`. GitHub returned no check or workflow runs indexed under the synthetic SHA. The synthetic commit's second parent was the delivered head.
@@ -182,6 +184,8 @@ query($owner:String!,$repo:String!,$n:Int!,$sha:GitObjectID!) {
 [GitHub's merge requirements](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks) also accept `skipped` and `neutral` and require both a check run and a legacy commit status to pass if they share a required name. Merge eligibility alone is not evidence that a job ran and succeeded.
 
 GitHub exposes `markPullRequestReadyForReview` with the PR's `node_id`; the CLI equivalent is `gh pr ready -R "$R" "$N"`. The [documented defaults](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) for `pull_request` are `opened`, `synchronize` and `reopened`. Marking a draft ready emits `ready_for_review`, a separate activity type that a workflow runs on only if it lists it, so under the default triggers marking a draft ready starts no new runs.
+
+A workflow run concludes `skipped` only when every one of its jobs was skipped ([GitHub staff](https://github.com/actions/github-script/issues/147)), so jobs skipped by their `if:` do not change a run that otherwise succeeds. A job with `continue-on-error: true` that fails is reported as a `failure` check run while its workflow run concludes `success` ([1](https://github.com/karlkfi/claude-pr-sentinel/issues/32), [2](https://github.com/MarcusJellinghaus/mcp-workspace/issues/207)). Only Actions sets the check-run statuses `waiting`, `requested` and `pending` ([check runs](https://docs.github.com/en/rest/checks/runs)). A job held by an environment's required reviewer or wait timer reports `waiting` and can wait up to 30 days ([observed](https://www.runners.io/blog/github-actions-stuck-queued-pending-waiting)). On GitHub Free, Pro and Team, required reviewers and wait timers exist only in public repositories ([environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)).
 
 ## Relevant precedents
 

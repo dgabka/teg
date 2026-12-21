@@ -98,8 +98,8 @@ Agents act only through tools that the extension provides. Each tool is one type
 
 | Role kind | Commands |
 | --- | --- |
-| Chief | Create a Goal, start an Operation, compose an Operation definition, create a Task outside an Operation, request a user-only action, write and search Memory, query the Record. |
-| Director | Accept or amend a Plan, report the Operation's outcome, escalate. |
+| Chief | Create a Goal, start an Operation, compose an Operation definition, create a Task outside an Operation, send such a Task back to its Agent, rerun failed CI jobs, waive the forge Gate where a Standing policy allows it, request a user-only action, write and search Memory, query the Record. |
+| Director | Accept or amend a Plan, rerun failed CI jobs, waive the forge Gate where its Operation definition or a Standing policy allows it, report the Operation's outcome, escalate. |
 | Specialist | Report a Task outcome, submit a Plan, report a verdict, escalate. |
 
 An outcome names the attempt, the result (done, failed or blocked), a short summary and, for code, the commit. The kernel rejects an outcome from a stopped attempt, and one from a Workspace with uncommitted changes. It puts a concise notice in the Supervisor's inbox. Details stay in the Record and are read on demand.
@@ -119,12 +119,12 @@ Pausing, cancelling or reassigning a Task takes effect only once its Agent has s
 3. Within the current segment, the kernel dispatches each Task whose dependencies are done, starting the Agent's Workspace at the Operation's current result commit.
 4. The Agent reports the Task done at a commit. If that commit builds directly on the current result commit, the kernel accepts it. Otherwise it sends the Agent back to update and resolve.
 5. When a segment's Tasks are done, its Milestone is reached. The kernel runs the command Gates and creates verdict Tasks. If a Gate fails, the Director adds fix Tasks to the same segment, and then every Gate must pass again at the new commit. The next segment starts only when all Gates pass.
-6. After the final Milestone the kernel pushes the accepted commit and opens a draft merge request. It reads CI for that commit. A failure goes back to step 5.
-7. When every Gate has passed for the delivered commit, the kernel marks the merge request ready, the Goal becomes ready and the Teg pane offers acceptance.
+6. After the final Milestone the kernel pushes the accepted commit and opens a draft merge request. It reads CI for that commit. On a failure the Director adds fix Tasks, which go back to step 5, reruns the failed jobs or asks for a waiver.
+7. When every Gate has passed or been waived for the delivered commit, the kernel marks the merge request ready, the Goal becomes ready and the Teg pane offers acceptance.
 
 ## Repositories
 
-Teg works on any repository the user points it at, by one of their checkouts or by its address. No repository is configured. The kernel identifies a repository by the address of its remote and takes the forge from that address's host. Configuration lists forge hosts with their kind, and can mark a host as mirror-only. A repository on a known forge host is delivered as a merge request where the Standing policies allow it. A repository on a mirror-only or unknown host is delivered as a local branch and never receives a merge request.
+Teg works on any repository the user points it at, by one of their checkouts or by its address. No repository is configured. The kernel identifies a repository by the address of its remote and takes the forge from that address's host. github.com is known as GitHub. Configuration lists other forge hosts with their kind, and can mark a host as mirror-only. A repository on a known forge host is delivered as a merge request where the Standing policies allow it. A repository on a mirror-only or unknown host is delivered as a local branch and never receives a merge request. The kernel reaches a forge with the user's own login: on GitHub, `gh` for the API and `git push` with the user's Git credentials.
 
 For each repository Teg keeps two things:
 
@@ -147,9 +147,11 @@ A Milestone has a base, the result commit when its segment began, and a head, th
 | --- | --- |
 | Command | The kernel exports the head from the kernel repository into an empty directory and runs the command there in a sandbox with no credentials. Exit code 0 passes. |
 | Verdict | An Agent examines the range from base to head. It must have written no commit in that range. After a fix the same Agent can be resumed, and its new verdict covers the whole range. |
-| Forge | Applies only when the delivered commit contains a CI definition. After the draft merge request is open, the forge adapter reports the CI results attached to it. A result counts only if it belongs to the delivered commit or to a merge result built from it, and every such result must be a success. No check names are configured. If nothing reports within a time limit, the Gate fails and the user is told. |
+| Forge | Applies when the delivered commit contains its forge's CI definition and that definition runs on pushes or merge requests: a workflow under `.github/workflows/` on GitHub, `.gitlab-ci.yml` on GitLab. Once the draft merge request is open, the kernel reads the results for the delivered commit, or for a merge result built from it, until it marks the merge request ready. A workflow run or pipeline counts as one result, judged by its own conclusion or status, so jobs the forge lets fail and optional manual jobs do not count against it. Other checks and commit statuses count one by one. Success and neutral pass. Pending, skipped and older results do not, and a job waiting for a deployment approval is left out. No check names are configured. |
 
-Every Gate must hold at the same head. A waiver from the user is the only alternative.
+Every Gate must hold at the same head. The only alternative is a waiver: from the user, or for the forge Gate from a Supervisor that the user's Operation definition or Standing policy allows to waive it.
+
+The forge Gate fails when no result arrives within one time limit, 10 minutes by default, or when not every result has finished within a second, 2 hours by default. The kernel reports a failure to the Supervisor with the end of each failing job's log. The Supervisor can send the work back, rerun the failed workflow runs or ask for a waiver. Each rerun or send-back counts against the Task's retry Limit.
 
 ## Isolation
 
@@ -185,6 +187,6 @@ The kernel is replaced only by `teg upgrade`. The kernel supports the extension 
 
 ## Configuration and Memory
 
-Roles, Operation definitions, Standing policies and forge hosts are declared in one JSON file in Teg's configuration directory, `~/.config/teg/`. Each Role's instructions are a Markdown file that the JSON names. The user's checkouts are given as a list of directories. The kernel validates the configuration when it loads it and refuses to start on an invalid file.
+Roles, Operation definitions, Standing policies, forge hosts and the forge Gate's time limits are declared in one JSON file in Teg's configuration directory, `~/.config/teg/`. Each Role's instructions are a Markdown file that the JSON names. The user's checkouts are given as a list of directories. The kernel validates the configuration when it loads it and refuses to start on an invalid file.
 
 Memory is a folder of Markdown files outside every sandbox. Chief writes and searches it through the kernel, which reads the files afresh for every search and leaves out suppressed ones. Archived Conversations sit outside every sandbox as well, and a timer in the Record deletes each one when its retention period ends.

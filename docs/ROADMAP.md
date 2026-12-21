@@ -38,19 +38,19 @@ Requirements: ISO-1–3, ISO-4 for the environment, ISO-5, ISO-6 for one Agent, 
 
 Chief turns a request into a Goal and a Task it manages, and the kernel delivers the result to GitHub.
 
-Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance, EXE-10, GATE-7, GATE-10 for delivery, GATE-11, DLV-1–4, DLV-6–9, PLAT-4, PLAT-7, REC-9.
+Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a draft pull request that the kernel marks ready once CI passes on the delivered commit. `teg accept` then accepts the Goal, retires the Agent and removes its Workspace. Requirements: CHF-3, GOV-4 for default Limits and no Gates, GOV-6–7 for acceptance and forge Gate waivers, EXE-10, GATE-7, GATE-10 for delivery, GATE-11, DLV-1–4, DLV-5 for CI logs, DLV-6–9, PLAT-4, PLAT-7, REC-9.
 
 ## M3: Plans, Milestones and Gates
 
 Chief starts an Operation. A Director accepts a Planner's Plan, one Engineer works through its Tasks, and command and verdict Gates verify each Milestone before the next segment starts.
 
-Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer. Requirements: GOV-1–2, GOV-5, GOV-6 for waivers and loosened Limits, EXE-1, EXE-4, EXE-7–9, GATE-1–6, GATE-8–9, GATE-10 for verification, DLV-5, and LIM-1 and LIM-3 for review cycles.
+Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer. Requirements: GOV-1–2, GOV-5 except grants in Standing policies, GOV-6 for other waivers and loosened Limits, EXE-1, EXE-4, EXE-7–9, GATE-1–6, GATE-8–9, GATE-10 for verification, DLV-5 for issues and review comments, and LIM-1 and LIM-3 for review cycles.
 
 ## M4: Parallel work under Standing policies
 
 Several Agents work at once within the Operation's staffing. Standing policies bound every Operation and every Task that Chief manages, and authority beyond them takes effect only on the user's approval.
 
-Exit: WALKTHROUGH steps 1 and 3, including a commit sent back to update and resolve, and its small request, which a review policy forces into an Operation. Requirements: EXE-2, EXE-3 for rotation and handoff, GOV-3, GOV-4 for policy checks, GOV-6 for authority beyond the policies, ISO-6 for an earlier Agent's worktree entry, LIM-1 for Agents working at once.
+Exit: WALKTHROUGH steps 1 and 3, including a commit sent back to update and resolve, and its small request, which a review policy forces into an Operation. Requirements: EXE-2, EXE-3 for rotation and handoff, GOV-3, GOV-4 for policy checks, GOV-5 for grants in Standing policies, GOV-6 for authority beyond the policies, ISO-6 for an earlier Agent's worktree entry, LIM-1 for Agents working at once.
 
 ## M5: Intervention and attention
 

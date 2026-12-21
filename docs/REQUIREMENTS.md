@@ -55,8 +55,8 @@ Rationale: [ADR 0001](adr/0001-deterministic-kernel.md), [ADR 0006](adr/0006-sta
 | GOV-2 | The user can predefine Operation definitions, and Chief can compose one when none fits. |
 | GOV-3 | The kernel rejects an Operation definition that omits a Gate a Standing policy requires or exceeds a Limit it caps. |
 | GOV-4 | A Task that Chief manages outside an Operation takes default Limits from configuration and carries no Gates from a definition. The kernel checks it against the Standing policies when it is created and when it is delivered, and refuses it where a policy requires a Gate. |
-| GOV-5 | Once an Operation starts, only the user can loosen its Limits or waive its Gates. |
-| GOV-6 | Accepting a Goal, waiving a Gate, loosening a Limit and granting authority beyond the Standing policies take effect only when the user approves them in the Teg pane or with a `teg` command. No Agent can submit an approval. |
+| GOV-5 | Once an Operation starts, only the user can loosen its Limits or waive its Gates. An Operation definition or Standing policy the user wrote can let the Supervisor waive the forge Gate, and each such waiver is recorded with its reason. |
+| GOV-6 | Accepting a Goal, waiving a Gate, loosening a Limit and granting authority beyond the Standing policies take effect only when the user approves them in the Teg pane or with a `teg` command. No Agent can submit an approval. The only exception is a forge Gate waiver that a grant under GOV-5 allows. |
 | GOV-7 | An approval names one exact action and the commits it applies to, works once, and is void if the Goal has changed since it was requested. |
 | GOV-8 | An Agent's grants are the narrowest of what its Role, its Operation definition and the Standing policies allow. |
 
@@ -92,8 +92,8 @@ Rationale: [ADR 0013](adr/0013-gates-run-at-milestones.md), [ADR 0014](adr/0014-
 | GATE-4 | A Gate passes only on evidence the kernel recorded against an exact commit. |
 | GATE-5 | A verdict covers the range from the Milestone's base to its head, and counts only from an Agent that wrote no commit in that range. |
 | GATE-6 | The kernel runs command Gates itself, on a clean copy of the commit, in a sandbox without credentials. |
-| GATE-7 | A forge Gate passes only when every CI result attached to the merge request for the delivered commit, or for a merge result built from it, is a success. Pending, skipped and older results do not pass, and no check names are configured. |
-| GATE-11 | A repository whose delivered commit contains no CI definition has no forge Gate. When a CI definition exists and nothing reports within a time limit, the Gate fails and the user is told. |
+| GATE-7 | A forge Gate passes only when every CI result for the delivered commit, or for a merge result built from it, passes. A workflow run or pipeline is one result, judged by its own conclusion or status, and other checks and commit statuses count one by one. Success and neutral pass. Pending, skipped and older results do not, and a job waiting for a deployment approval is left out. No check names are configured. |
+| GATE-11 | A repository has a forge Gate only when its delivered commit contains its forge's CI definition and that definition runs on pushes or merge requests. The Gate fails when no result arrives within one time limit, or when not every result has finished within a second. |
 | GATE-8 | After any new commit, every Gate of the Milestone must pass again at the new head. |
 | GATE-9 | The review-cycle Limit counts per Milestone and is not reset by amending the Plan. |
 | GATE-10 | The kernel verifies and delivers exact commits from a repository that no Agent can write. |
@@ -107,7 +107,7 @@ Rationale: [ADR 0015](adr/0015-kernel-delivers.md), [ADR 0023](adr/0023-draft-un
 | DLV-1 | When the final Milestone's command and verdict Gates pass, the kernel pushes the result commit and opens or updates one draft merge request per repository. |
 | DLV-2 | No Agent holds forge credentials or credentials that allow pushing. |
 | DLV-3 | Repeating delivery, for example after a restart, creates no second merge request. |
-| DLV-4 | The kernel reads CI for the delivered commit. On failure it reports to the Director. On success it marks the merge request ready. |
+| DLV-4 | The kernel reads CI for the delivered commit until it marks the merge request ready. It reports a failed forge Gate to the Supervisor, which can send the work back, rerun the failed jobs or ask the user to waive the Gate. When every result passes or the Gate is waived, the kernel marks the merge request ready. |
 | DLV-5 | Agents read issues, review comments and CI logs through the kernel. |
 | DLV-6 | Every merge request for a repository with a CI definition waits for CI, including one from a Task that Chief manages itself. |
 | DLV-7 | For a repository on a mirror-only or unknown host, and for work the user asked to keep local, the result stays as a branch in Teg's checkout and no merge request is opened. |
