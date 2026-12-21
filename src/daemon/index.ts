@@ -55,8 +55,10 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
   socket.setTimeout(0);
   socket.write(encode({ ...hello, kind: "hello-reply" }));
   connection.ready = true;
+  // The effect queue serves every Agent, so this Agent's commands are read while it runs.
+  const requestEffects = () => { void runEffects().catch(crash); };
   try {
-    await runEffects();
+    requestEffects();
     for await (const line of reader) {
       const command = decode(agentCommand, line);
       // An Agent can reply before the write callback has recorded the send.
@@ -68,7 +70,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
         // Confirm the committed command, not the result of its copy-commit effect.
         socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
           ...(result.ok ? { status: "applied" } : { status: "rejected", reason: result.reason }) }));
-        if (result.ok) await runEffects();
+        if (result.ok) requestEffects();
       } else {
         const result = kernel.acknowledgeMessage(connection.identity, command.id);
         if (!result.ok) { reject(result.reason); return; }

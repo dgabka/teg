@@ -218,7 +218,8 @@ test("model login failure settles an automatically dispatched Task and its deliv
     await receive(messages.launchSpec, reader);
     launcher.write(encode({ ...launch.value, kind: "hello", version }));
     await receive(messages.helloReply, reader);
-    // The launcher processes this only after replaying any queued delivery.
+    // Wait for any delivery the hello queued, so a resent Task message would arrive before the rejection.
+    await restarted.renewModelTokens();
     launcher.write(encode({ version, kind: "message-ack", id: "unknown" }));
     assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
     const next = await restarted.createTask({ role: "engineer", instructions: "Make a plan" });
@@ -324,6 +325,48 @@ test("the daemon sends a Task to the already connected idle Specialist", { timeo
     try { assert.notEqual(record.message(message.id)?.acknowledgedAt ?? null, null); }
     finally { record.close(); }
   } finally { await daemon.close(); }
+});
+
+test("an Agent's report is answered while another Agent's effect runs", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const { modelLogin, requests } = fakeModelLogin(async () => {
+    // The second Agent's token request holds the shared effect queue until the gate opens.
+    if (requests.length > 1) {
+      started.resolve();
+      await gate.promise;
+    }
+    return { expires: Date.now() + 3_600_000 };
+  });
+  const daemon = await startDaemon({ ...options(paths), modelLogin, host: fakeHost().host });
+  try {
+    const first = await daemon.launch({ role: "engineer" });
+    assert.ok(first.ok);
+    let secondSettled = false;
+    const second = daemon.launch({ role: "engineer" }).finally(() => { secondSettled = true; });
+    await started.promise;
+    const launcher = createConnection(paths.launcherSocket);
+    t.after(() => launcher.destroy());
+    const reader = lines(launcher);
+    launcher.write(encode({ ...first.value, kind: "launch-request", version }));
+    await receive(messages.launchSpec, reader);
+    launcher.write(encode({ ...first.value, kind: "hello", version }));
+    await receive(messages.helloReply, reader);
+    launcher.write(encode({ version, kind: "report-outcome", sequence: 1, attemptId: "unknown", result: "failed",
+      summary: "No Task yet" }));
+    assert.deepEqual(await receive(messages.reportReceipt, reader),
+      { version, kind: "report-receipt", sequence: 1, status: "rejected", reason: "not-current-attempt" });
+    assert.equal(secondSettled, false, "the other Agent's effect is still running");
+    gate.resolve();
+    assert.ok((await second).ok);
+  } finally {
+    gate.resolve();
+    await daemon.close();
+  }
 });
 
 test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {
