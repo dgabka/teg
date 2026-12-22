@@ -12,7 +12,10 @@ import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths, tegPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, fixtureGitConfig, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+
+process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig;
+process.env.GIT_CONFIG_NOSYSTEM = "1";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
 
@@ -302,7 +305,7 @@ test("Chief sends a Task back and the same Specialist delivers a second commit",
     if (outputs.length === 0) {
       const revision = task.includes(instructions) ? "second" : "first";
       return { tool: "bash", args: { command: `set -e; echo ${revision} >file.txt; git add file.txt; ` +
-        `git -c user.name='Fixture Author' -c user.email=author@example.invalid commit -m 'Write ${revision} revision'; git rev-parse HEAD` } };
+        `git commit -m 'Write ${revision} revision'; git rev-parse HEAD` } };
     }
     if (outputs.length === 1) {
       const commit = outputs[0].output!.trim().split("\n").at(-1);
@@ -347,6 +350,10 @@ test("Chief sends a Task back and the same Specialist delivers a second commit",
     assert.equal(fixtureGit(workspace, "rev-parse", `${second}^`), first);
     assert.equal(fixtureGit(workspace, "rev-parse", "refs/heads/fix/file"), second);
     assert.equal(fixtureGit(workspace, "show", `${second}:file.txt`), "second");
+    const globalIdentity = "Fixture Author <author@example.invalid>";
+    for (const commit of [first, second]) {
+      assert.equal(fixtureGit(workspace, "show", "-s", "--format=%an <%ae> / %cn <%ce>", commit), `${globalIdentity} / ${globalIdentity}`);
+    }
     const sessions = join(agent.spec.agentDir, "sessions");
     const [file, ...others] = readdirSync(sessions, { recursive: true, encoding: "utf8" }).filter(path => path.endsWith(".jsonl"));
     assert.deepEqual(others, []);
@@ -435,7 +442,7 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
   let attemptId: string | undefined;
   const endpoint = await startScriptedModel([{ tool: "bash", args: {
     command: "set -e; printf 'updated\\n' >file.txt; git add file.txt; " +
-      "git -c user.name=Teg -c user.email=teg@example.invalid commit -m 'Update file'; git rev-parse HEAD",
+      "git commit -m 'Update file'; git rev-parse HEAD",
   } }, body => {
     const request = JSON.parse(body);
     const messages = request.input.filter((item: { role?: string }) => item.role === "user");
@@ -457,7 +464,10 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
   t.after(() => endpoint.close());
   const { paths } = rex;
   const rexSession = await rex.createSession("teg");
-  const { source, first } = await bareRepository(paths.root);
+  const { author, source, first } = await bareRepository(paths.root);
+  fixtureGit(author, "remote", "add", "origin", source);
+  fixtureGit(author, "config", "user.name", "Checkout Author");
+  fixtureGit(author, "config", "user.email", "checkout@example.invalid");
   const extension = fileURLToPath(new URL("./agent-wrong-attempt.ts", import.meta.url));
   const roles = new Map([["engineer", { extensions: [extension], env: {
     PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
@@ -484,7 +494,7 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
   try {
     const instructions = "Update file.txt and report the commit.";
     const task = await daemon.createGoal({ title: "Update file.txt", role: "engineer", instructions,
-      repository: { address: source, startCommit: first, branch: "fix/file" } });
+      repository: { address: author, branch: "fix/file" } });
     assert.ok(task.ok);
     const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!);
     assert.ok(attempt);
@@ -517,6 +527,7 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
       await delay(20);
     }
     assert.ok(endpoint.requests[0]?.body.includes(instructions));
+    assert.ok(endpoint.requests[0].body.includes("Do not mention Teg or any Goal, Task, attempt, or Agent ID"));
     assert.ok(endpoint.requests[0].body.includes(task.value.taskId));
     assert.ok(endpoint.requests[0].body.includes(attempt.id));
     assert.ok(endpoint.requests[0].body.includes(agent.spec.workspace!.path));
@@ -540,6 +551,9 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
     assert.equal(completed.resultCommit, reportedCommit);
     const { kernelDir } = repositoryPaths(paths.state, completed.checkout!.repository);
     assert.equal(fixtureGit(kernelDir, "show", `${reportedCommit}:file.txt`), "updated");
+    const checkoutIdentity = "Checkout Author <checkout@example.invalid>";
+    assert.equal(fixtureGit(kernelDir, "show", "-s", "--format=%an <%ae> / %cn <%ce>", reportedCommit),
+      `${checkoutIdentity} / ${checkoutIdentity}`);
     assert.match(await readFile(paths.agentLog, "utf8"), /Teg: kernel rejected report 99/);
   } finally {
     record.close();

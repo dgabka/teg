@@ -21,6 +21,7 @@ import { goalAcceptance } from "./migrations/015-goal-acceptance.ts";
 import { reportGoal } from "./migrations/016-report-goal.ts";
 import { notices } from "./migrations/017-notices.ts";
 import { sendBack } from "./migrations/018-send-back.ts";
+import { commitPolicy } from "./migrations/019-commit-policy.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -39,8 +40,10 @@ export type Agent = LaunchIdentity & {
 };
 export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionLabel: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
-export type Checkout = { repository: string; gitDir: string; userCheckout?: string };
-type PreparedCheckout = Checkout & { baseBranch: string; startCommit: string };
+export type GitIdentity = { name: string; email: string };
+// Checkouts prepared before commit policy was introduced have no recorded identity.
+export type Checkout = { repository: string; gitDir: string; userCheckout?: string; identity?: GitIdentity };
+type PreparedCheckout = Checkout & { baseBranch: string; startCommit: string; identity: GitIdentity };
 export type CheckoutResult = PreparedCheckout | { error: CheckoutError };
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
@@ -50,7 +53,9 @@ export type Task = {
   state: TaskState;
 };
 type OutcomeReport = Omit<ReportOutcome, "attemptId">;
-export type CopyCommitResult = { status: "accepted" | CopyRejection };
+export type CommitMetadata = { author: GitIdentity; committer: GitIdentity; message: string };
+export type CopyCommitResult = { status: "accepted"; commits: readonly CommitMetadata[] } |
+  { status: Exclude<CopyRejection, "invalid-commit-identity" | "invalid-commit-message"> };
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
 type AgentMessage = TaskMessage | Notice;
@@ -59,7 +64,7 @@ export type SendMessageEffect = { kind: "send-message"; id: string; agentId: str
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string; repository?: string };
 export type CreateWorkspaceEffect = Workspace & {
   kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
-  commit: string; launchNumber: number;
+  commit: string; launchNumber: number; identity?: GitIdentity;
 };
 type CopyCommitEffect = {
   kind: "copy-commit"; id: string; taskId: string; attemptId: string; repository: string;
@@ -71,7 +76,7 @@ type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string
 type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string; taskId: string; agentId: string };
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | RemoveWorkspaceEffect;
-type GitResult = Workspace | CheckoutResult | CopyCommitResult | BranchDelivery | WorkspaceRemoval;
+type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | WorkspaceRemoval;
 type Retirement = { agentId: string; taskId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
@@ -203,6 +208,9 @@ export function openRecord(path: string) {
     assignTask(attempt: Assignment) {
       db.prepare("INSERT INTO attempts (id, task_id, agent_id) VALUES (?, ?, ?)").run(attempt.id, attempt.taskId, attempt.agentId);
       db.prepare("UPDATE tasks SET attempt_id = ?, state = 'assigned' WHERE id = ?").run(attempt.id, attempt.taskId);
+    },
+    attemptAndAgentIds() {
+      return db.prepare("SELECT id FROM attempts UNION SELECT id FROM agents").all().map(row => row.id as string);
     },
     lastAppliedReport(agentId: string) {
       return db.prepare("SELECT sequence FROM applied_reports WHERE agent_id = ? ORDER BY sequence DESC LIMIT 1")
@@ -407,10 +415,11 @@ export function openRecord(path: string) {
       }
       if (typeof version === "number" && version >= 0 && version <= 15) db.exec(reportGoal);
       if (typeof version === "number" && version >= 0 && version <= 16) db.exec(notices);
-      if (typeof version === "number" && version >= 0 && version <= 17) {
-        db.exec(sendBack);
+      if (typeof version === "number" && version >= 0 && version <= 17) db.exec(sendBack);
+      if (typeof version === "number" && version >= 0 && version <= 18) {
+        db.exec(commitPolicy);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 18) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 19) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");

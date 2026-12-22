@@ -13,8 +13,11 @@ import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix }
 import { encode, lines, messages, receive, version } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
-import { bareRepository, fakeClock, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, passStartupProbe } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, fixtureGitConfig, passStartupProbe } from "../testkit/index.ts";
 import { startDaemon } from "./index.ts";
+
+process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig;
+process.env.GIT_CONFIG_NOSYSTEM = "1";
 
 const roles = new Map([["engineer", { env: {} }]]);
 const exec = promisify(execFile);
@@ -374,7 +377,8 @@ test("the daemon sends a Task to the already connected idle Specialist", { timeo
     assert.ok(task.ok);
     const message = await delivery;
     assert.equal(message.taskId, task.value.taskId);
-    assert.equal(message.instructions, "Make a plan");
+    assert.ok(message.instructions.startsWith(`${plan.instructions}\n\n`));
+    assert.match(message.instructions, /Do not mention Teg or any Goal, Task, attempt, or Agent ID/);
     assert.equal(blocks.size, 1);
     assert.equal(daemon.attempt(message.attemptId)?.agentId, launch.value.agentId);
     assert.equal((await receive(messages.rejection, reader)).reason, "invalid-message");
@@ -664,6 +668,27 @@ test("the kernel provisions a repository with more than 1 MiB of branch names ac
   } finally { await restarted.close(); }
 });
 
+test("a Checkout without a Git identity fails the Task before any Specialist launches", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { author, first } = await bareRepository(root);
+  fixtureGit(author, "config", "user.email", "");
+  const { host, blocks } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host });
+  try {
+    const created = await daemon.createGoal(editGoal(author, first));
+    assert.ok(created.ok);
+    const task = daemon.task(created.value.taskId);
+    assert.equal(task?.state, "failed");
+    assert.equal(task?.attemptId, null);
+    assert.equal(blocks.size, 0);
+    const { stdout } = await status(paths);
+    assert.match(stdout, /missing-git-identity/);
+  } finally { await daemon.close(); }
+});
+
 test("a recorded Workspace request survives a crash before Git runs and is fulfilled before launch", { timeout: 5000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -722,7 +747,7 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
         const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!)!;
         const { agentId, launchNumber } = daemon.agent(attempt.agentId)!;
         const path = workspace(agentId);
-        fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+        fixtureGit(path, "commit", "--allow-empty", "-m", "change");
         const commit = fixtureGit(path, "rev-parse", "HEAD");
         fixtureGit(path, "reset", "--hard", first);
         return { ...task.value, identity: { agentId, launchNumber },
@@ -737,7 +762,7 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
       if (restartAt !== "before copy") {
         const effect = record.pendingEffects().find(effect => effect.kind === "copy-commit")!;
         const result = await git.copyCommit({ ...effect, kernelDir });
-        assert.deepEqual(result, { status: "accepted" });
+        assert.equal(result.status, "accepted");
         fixtureGit(gitDir, "reflog", "expire", "--expire=now", "--all");
         fixtureGit(gitDir, "gc", "--prune=now");
         assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", report.commit));
@@ -805,7 +830,7 @@ for (const restart of [false, true]) {
         const { workspace, gitDir } = repositoryPaths(paths.state, source);
         const path = workspace(agentId);
         if (restart) {
-          fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+          fixtureGit(path, "commit", "--allow-empty", "-m", "change");
         }
         const commit = fixtureGit(path, "rev-parse", "HEAD");
         const accept = () => cli(paths, "accept", goalId, ...(restart ? [commit] : []));

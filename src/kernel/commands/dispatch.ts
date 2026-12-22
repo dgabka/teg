@@ -26,8 +26,9 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (!selected.ok) return selected;
   const { agentId } = selected.value;
   const attempt = { id: options.newId(), taskId, agentId };
+  const instructions = `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`;
   const message = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
-    attemptId: attempt.id, workspace: tx.agent(agentId)!.spec.workspace?.path ?? null, instructions: task.instructions });
+    attemptId: attempt.id, workspace: tx.agent(agentId)!.spec.workspace?.path ?? null, instructions });
   if (Buffer.byteLength(encode(message)) - 1 > maxFrameBytes) return reject("invalid-message");
   tx.assignTask(attempt);
   tx.requestMessage(agentId, message);

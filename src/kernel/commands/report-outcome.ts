@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
-import type { JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
+import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
-import { createGoal, sendBackTask } from "./task.ts";
+import { createGoal, mentionsTeg, sendBackTask } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
@@ -89,9 +89,14 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
 export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "copy-commit") return reject("invalid-message");
-  if (effect.result) return "status" in effect.result && effect.result.status === result.status
-    ? ok(undefined) : reject("invalid-message");
+  if (effect.result) {
+    if (!("status" in effect.result)) return reject("invalid-message");
+    const { status } = effect.result;
+    const copied = status === "invalid-commit-identity" || status === "invalid-commit-message" ? "accepted" : status;
+    return copied === result.status ? ok(undefined) : reject("invalid-message");
+  }
   const { attemptId, taskId, repository, gitDir, commit, base } = effect.request;
+  if (result.status === "accepted" && (result.commits.length === 0) !== (commit === base)) return reject("invalid-message");
   const task = tx.task(taskId);
   const attempt = tx.attempt(attemptId);
   if (task?.attemptId !== attemptId || task.state !== "assigned" || task.resultCommit !== base ||
@@ -99,13 +104,23 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
     return reject("invalid-message");
   }
 
-  const { status } = result;
+  const goal = tx.goalForTask(taskId);
+  let status: "accepted" | CopyRejection = result.status;
+  if (result.status === "accepted" && result.commits.length) {
+    const identity = task.checkout?.identity;
+    const matches = (actual: { name: string; email: string }) => actual.name === identity?.name && actual.email === identity?.email;
+    const ids = [taskId, ...(goal ? [goal.id] : []), ...tx.attemptAndAgentIds()].map(id => id.toLowerCase());
+    for (const { author, committer, message } of result.commits) {
+      if (!matches(author) || !matches(committer)) { status = "invalid-commit-identity"; break; }
+      const lower = message.toLowerCase();
+      if (mentionsTeg.test(message) || ids.some(id => lower.includes(id))) { status = "invalid-commit-message"; break; }
+    }
+  }
   const accepted = status === "accepted";
-  tx.finishGit(id, result);
-  tx.finishOutcome(attemptId, accepted ? "done" : status);
+  tx.finishGit(id, { status });
+  tx.finishOutcome(attemptId, status === "accepted" ? "done" : status);
   if (accepted) {
     tx.finishTask(taskId, "done", commit);
-    const goal = tx.goalForTask(taskId);
     if (goal?.branch) tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
       repository, gitDir, branch: goal.branch, commit });
   }

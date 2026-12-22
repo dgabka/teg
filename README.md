@@ -39,7 +39,7 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    node src/daemon/index.ts --rex-socket "$REX_SOCKET"
    ```
 
-3. In a second shell from the Teg Checkout, define `teg` and submit a Goal against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. Pass the result branch after the start commit; the first line of instructions is the Goal title. The Agent does not inherit your shell's `PATH` or Git identity.
+3. In a second shell from the Teg Checkout, define `teg` and submit a Goal against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. Pass the result branch after the start commit; the first line of instructions is the Goal title. The Agent does not inherit your shell's `PATH`. Configure `user.name` and `user.email` for the scratch Checkout so Teg can set the Agent's commit identity.
 
    ```sh
    teg() { node src/cli/index.ts "$@"; }
@@ -48,7 +48,7 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    start=$(git -C "$repo" rev-parse HEAD)
    teg dev-create-task engineer "$repo" "$start" example/add-hello \
      "Create hello.txt
-   Write 'hello', stage it and commit using $git_bin with -c user.name=Teg -c user.email=teg@example.invalid. Report the exact commit."
+   Write 'hello', stage it and commit using $git_bin. Report the exact commit."
    teg status
    ```
 

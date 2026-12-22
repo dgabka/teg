@@ -245,7 +245,33 @@ const commit = "1".repeat(40);
 const start = { source: "/source", repository: "/source", branch: "fix/change", startCommit: commit };
 const goalInput = { role: "engineer", title: "Make a change", instructions: "Make a change", repository: start };
 const plan = { role: "engineer", title: "Make a plan", instructions: "Make a plan" };
-const preparedCheckout = { repository: "/source", gitDir: "/checkouts/source.git", baseBranch: "main", startCommit: commit };
+const gitIdentity = { name: "Fixture Author", email: "author@example.invalid" };
+const preparedCheckout = { repository: "/source", gitDir: "/checkouts/source.git", baseBranch: "main", startCommit: commit, identity: gitIdentity };
+const acceptableCommit = { author: gitIdentity, committer: gitIdentity, message: "Improve integration strategy\n" };
+const acceptedCopy = { status: "accepted", commits: [acceptableCommit] } as const;
+const commitInstructions = "Your commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.";
+
+for (const [metadata, reason] of [
+  [{ ...acceptableCommit, author: { ...gitIdentity, name: "Someone else" } }, "invalid-commit-identity"],
+  [{ ...acceptableCommit, committer: { ...gitIdentity, email: "different@example.invalid" } }, "invalid-commit-identity"],
+  ...["Notes about tEg", "Goal: goal-1", "Task: task-1", "Attempt: attempt-1", "Agent: agent-1"].map(
+    message => [{ ...acceptableCommit, message }, "invalid-commit-message"] as const),
+] as const) test(`commit acceptance rejects ${metadata.message === acceptableCommit.message ? JSON.stringify(metadata) : metadata.message}`, t => {
+  const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1", "copy-1"]);
+  assert.ok(kernel.createGoal(goalInput).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
+    { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+  const before = record.task("task-1");
+  const result = { status: "accepted", commits: [metadata, acceptableCommit] } as const;
+  assert.ok(kernel.copyCommitFinished("copy-1", result).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", result).ok);
+  assert.equal(record.attempt("attempt-1")?.outcome, reason);
+  assert.deepEqual(record.task("task-1"), before);
+  assert.equal(kernel.status().goals[0].state, "open");
+  assert.ok(!record.pendingEffects().some(effect => effect.kind === "deliver-branch"));
+});
 
 for (const deliveryPending of [false, true]) test(`Chief sends repository work back when delivery is ${deliveryPending ? "pending" : "finished"}`, t => {
   const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1",
@@ -262,7 +288,7 @@ for (const deliveryPending of [false, true]) test(`Chief sends repository work b
   assert.ok(kernel.hello(specialist).ok);
   const first = "2".repeat(40);
   assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "First change", commit: first }).ok);
-  assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted" }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
   const delivery = { branch: start.branch, gitDir: workspace.gitDir, commit: first };
   if (!deliveryPending) assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
   assert.equal(kernel.status().goals[0].state, deliveryPending ? "open" : "ready");
@@ -284,7 +310,7 @@ for (const deliveryPending of [false, true]) test(`Chief sends repository work b
   assert.deepEqual(kernel.dispatch("task-1", ["other", specialist.agentId]),
     { ok: true, value: { id: "attempt-2", taskId: "task-1", agentId: specialist.agentId } });
   assert.deepEqual(record.message("message-2")?.message, { version: 1, kind: "task-message", id: "message-2",
-    taskId: "task-1", attemptId: "attempt-2", workspace: workspace.path, instructions: command.instructions });
+    taskId: "task-1", attemptId: "attempt-2", workspace: workspace.path, instructions: `${command.instructions}\n\n${commitInstructions}` });
   assert.equal(record.attempt("attempt-1")?.outcome, "done");
 
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
@@ -293,7 +319,7 @@ for (const deliveryPending of [false, true]) test(`Chief sends repository work b
   assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "Second change", commit: second }).ok);
   const copy = record.pendingEffects().find(effect => effect.kind === "copy-commit");
   assert.equal(copy?.base, first);
-  assert.ok(kernel.copyCommitFinished("copy-2", { status: "accepted" }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-2", acceptedCopy).ok);
   assert.equal(kernel.status().goals[0].state, "open");
   assert.ok(kernel.branchDelivered("delivery-2", { ...delivery, commit: second }).ok);
   assert.equal(kernel.status().goals[0].state, "ready");
@@ -468,8 +494,9 @@ for (const status of ["accepted", "not-descendant", "missing-commit"] as const) 
     assert.ok(kernel.reportOutcome(agent, report).ok);
     const reported = `Attempt reported done with commit ${proposed}.`;
     assert.deepEqual(notices(), [reported]);
-    assert.ok(kernel.copyCommitFinished("copy-1", { status }).ok);
-    assert.ok(kernel.copyCommitFinished("copy-1", { status }).ok);
+    const copied = status === "accepted" ? acceptedCopy : { status };
+    assert.ok(kernel.copyCommitFinished("copy-1", copied).ok);
+    assert.ok(kernel.copyCommitFinished("copy-1", copied).ok);
     if (status === "accepted") {
       assert.deepEqual(notices(), [reported]);
       const delivery = { branch: start.branch, gitDir, commit: proposed };
@@ -506,7 +533,7 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 }, {
     attemptId: "attempt-1", result: "done", summary: "Fixed", commit: accepted,
   }).ok);
-  assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted" }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
   assert.deepEqual(kernel.status().goals, [{ ...goal, resultCommit: accepted }]);
   const delivery = { branch, gitDir, commit: accepted };
   assert.ok(record.pendingEffects().some(effect => effect.kind === "deliver-branch" && effect.id === "delivery-1"));
@@ -648,7 +675,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   assert.ok(launch.ok);
   const workspace = { path: "/workspaces/agent-1", gitDir: checkout.gitDir, branch: "teg/task-1/agent-1" };
   assert.deepEqual(record.pendingEffects(), [{ kind: "create-workspace", id: "workspace-1", taskId: "task-1",
-    agentId: "agent-1", launchNumber: 1, repository: "/source", commit, ...workspace }]);
+    agentId: "agent-1", launchNumber: 1, repository: "/source", commit, ...workspace, identity: gitIdentity }]);
   assert.equal(record.workspace("agent-1", "/source"), undefined);
   assert.equal(kernel.launchSpec(launch.value).ok, false);
   assert.deepEqual(kernel.requestWorkspace("task-1", "agent-1"), { ok: true, value: undefined });
@@ -672,7 +699,7 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
     env: { PATH: "/bin", HOME: "/agents/agent-1", TMPDIR: "/agents/agent-1" },
     hidden: ["/home/user", "/agents"], readOnly: ["/source"],
     writable: ["/agents/agent-1", workspace.path, workspace.gitDir],
-    writeProtected: ["/checkouts/source.git/config", "/checkouts/source.git/hooks"], localSockets: false,
+    writeProtected: ["/checkouts/source.git/config", "/checkouts/source.git/hooks", "/checkouts/source.git/identities"], localSockets: false,
   });
 
   assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, source: "/other-checkout", branch: "fix/other" } }).ok);
@@ -718,7 +745,7 @@ test("dispatch assigns a ready Task to an idle Agent and records its message int
   assert.equal(record.agent("agent-1")?.state, "working");
   assert.deepEqual(record.pendingEffects(), [{ kind: "send-message", id: "message-1", agentId: "agent-1",
     message: { version: 1, kind: "task-message", id: "message-1", attemptId: "attempt-1", taskId,
-      workspace: null, instructions: "Make a plan" } }]);
+      workspace: null, instructions: `Make a plan\n\n${commitInstructions}` } }]);
   assert.equal(kernel.dispatch(taskId, [launch.value.agentId]).ok, false);
 });
 
@@ -762,7 +789,7 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
   assert.equal(kernel.applyReport(identity, { ...entry, commit }).ok, false);
   const copies = record.pendingEffects().filter(effect => effect.kind === "copy-commit");
   assert.equal(copies.length, 1);
-  assert.ok(kernel.copyCommitFinished(copies[0].id, { status: "accepted" }).ok);
+  assert.ok(kernel.copyCommitFinished(copies[0].id, acceptedCopy).ok);
   assert.equal(record.attempt(report.attemptId)?.outcome, "done");
   assert.equal(state(), "done");
   assert.equal(record.task("task-1")?.resultCommit, report.commit);
@@ -772,7 +799,7 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
   const events = record.events();
   assert.ok(kernel.applyReport(identity, entry).ok);
   assert.ok(kernel.reportOutcome(identity, report).ok);
-  assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted" }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
   assert.deepEqual(record.events(), events);
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit"));
 });

@@ -21,11 +21,11 @@ function gitFailure(args: string[], code: unknown) {
   return Object.assign(new Error(`Git ${operation} failed (${code})`), { code });
 }
 
-function run(args: string[], input?: string, baseEnv = process.env) {
+function run(args: string[], input?: string, baseEnv = process.env, raw = false) {
   return new Promise<string>((resolve, reject) => {
-    const child = execFile("git", [...gitFlags, ...args], { env: gitEnv(baseEnv) }, (error, stdout) => {
+    const child = execFile("git", [...gitFlags, ...args], { env: gitEnv(baseEnv), encoding: raw ? "latin1" : "utf8" }, (error, stdout) => {
       if (error) reject(gitFailure(args, error.code));
-      else resolve(stdout.replace(/\n$/, ""));
+      else resolve(raw ? stdout : stdout.replace(/\n$/, ""));
     });
     child.stdin?.on("error", reject);
     child.stdin?.end(input);
@@ -75,8 +75,7 @@ async function exists(path: string) {
 
 export function disposableWorkspaceProbeCommands(workspace: string, upstream: string, source: string) {
   const command = (name: string, args: string[], exit = 0, output?: string) => {
-    const argv: [string, ...string[]] = ["git", "-C", workspace, "-c", "user.name=Teg probe",
-      "-c", "user.email=probe@example.invalid", "-c", "core.hooksPath=/dev/null", ...args];
+    const argv: [string, ...string[]] = ["git", "-C", workspace, "-c", "core.hooksPath=/dev/null", ...args];
     return { name, argv, exit, output };
   };
   return [
@@ -93,9 +92,11 @@ export function disposableWorkspaceProbeCommands(workspace: string, upstream: st
 export async function prepareProbeWorkspace(checkout: string, gitDir: string, kernelDir: string, workspace: string,
   env: NodeJS.ProcessEnv) {
   const fixture = (...args: string[]) => run(args, undefined, env);
-  const commit = (path: string, message: string) => fixture("-C", path, "-c", "user.name=Teg probe",
-    "-c", "user.email=probe@example.invalid", "commit", "-am", message);
+  const commit = (path: string, message: string) => fixture("-C", path, "commit", "-am", message);
+  const configure = (path: string) => writeIdentity(["-C", path, "config", "--local"],
+    { name: "Probe User", email: "probe@example.invalid" }, env);
   await fixture("init", "--template=", "--initial-branch=main", checkout);
+  await configure(checkout);
   await writeFile(join(checkout, "file.txt"), "base\n");
   await fixture("-C", checkout, "add", "file.txt");
   await commit(checkout, "base");
@@ -104,6 +105,7 @@ export async function prepareProbeWorkspace(checkout: string, gitDir: string, ke
   await commit(checkout, "upstream");
   const upstream = await fixture("-C", checkout, "rev-parse", "HEAD");
   await fixture("clone", "--bare", "--no-local", "--template=", "--", checkout, gitDir);
+  await configure(gitDir);
   await mkdir(join(gitDir, "hooks"));
   const copied = await git.copyCommit({ id: "probe", gitDir, kernelDir, commit: base, base });
   if (copied.status !== "accepted") throw new Error("Could not seed the probe's kernel repository");
@@ -114,7 +116,43 @@ export async function prepareProbeWorkspace(checkout: string, gitDir: string, ke
   return disposableWorkspaceProbeCommands(workspace, upstream, checkout);
 }
 
-const copyGit = (args: string[], input?: string) => run(args, input, { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" });
+const copyGit = (args: string[], input?: string, raw?: boolean) =>
+  run(args, input, { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" }, raw);
+
+async function describeCopy(destination: string, base: string, commit: string): ReturnType<Git["copyCommit"]> {
+  if (base === commit) return { status: "accepted", commits: [] };
+  try {
+    const revisions = await copyGit([destination, "rev-list", `${base}..${commit}`]);
+    const commits = [];
+    for (const oid of revisions.split("\n")) {
+      // Read the object itself so Git's pretty printer cannot truncate the message at a NUL.
+      const raw = await copyGit([destination, "cat-file", "commit", oid], undefined, true);
+      const end = raw.indexOf("\n\n");
+      if (end < 0 || raw.includes("\0")) return { status: "invalid-commit-metadata" };
+      const encoding = raw.slice(0, end).match(/^encoding (.+)$/m)?.[1] ?? "utf-8";
+      let decoder: TextDecoder;
+      try { decoder = new TextDecoder(encoding, { fatal: true }); }
+      catch { return { status: "invalid-commit-metadata" }; }
+      const headers = decoder.decode(Buffer.from(raw.slice(0, end), "latin1")).split("\n");
+      const identity = (kind: string) => {
+        const lines = headers.filter(line => line.startsWith(`${kind} `));
+        const match = lines.length === 1 && lines[0].slice(kind.length + 1).match(/^([^<>]+) <([^<>]+)> \d+ [+-]\d{4}$/);
+        if (match) return { name: match[1], email: match[2] };
+      };
+      const author = identity("author");
+      const committer = identity("committer");
+      if (!author || !committer) return { status: "invalid-commit-metadata" };
+      commits.push({ author, committer, message: decoder.decode(Buffer.from(raw.slice(end + 2), "latin1")) });
+    }
+    return { status: "accepted", commits };
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ERR_ENCODING_INVALID_ENCODED_DATA" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      return { status: "invalid-commit-metadata" };
+    }
+    throw error;
+  }
+}
 
 async function hasCommit(inRepository: string, commit: string) {
   return await copyGit([inRepository, "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${commit}\n`) === `${commit} commit`;
@@ -126,6 +164,30 @@ async function sourceCommand(args: string[]) {
     if (typeof error.code === "number") return unavailable;
     throw error;
   });
+}
+
+async function readIdentity(source: string) {
+  const local = isAbsolute(source) && await run(["-C", source, "rev-parse", "--is-inside-work-tree"]).catch(error => {
+    if (typeof error.code !== "number") throw error;
+  }) === "true";
+  const scope = local ? ["-C", source, "config"] : ["--git-dir=/dev/null", "config", "--global"];
+  const get = (key: string) => run([...scope, "--includes", "--null", "--get", key]).then(value => value.slice(0, -1), error => {
+    if (error.code !== 1) throw error;
+  });
+  const [name, email] = await Promise.all([get("user.name"), get("user.email")]);
+  if (!name?.trim() || !email?.trim()) return;
+  // Use Git's spelling of the identity, not the unnormalized config values.
+  const canonical = await run(["--git-dir=/dev/null", "var", "GIT_AUTHOR_IDENT"], undefined,
+    { ...process.env, GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_AUTHOR_DATE: "@0 +0000" }).catch(error => {
+    if (typeof error.code !== "number") throw error;
+  });
+  const match = canonical?.match(/^(.+) <([^<>]+)> \d+ [+-]\d{4}$/);
+  if (match) return { name: match[1], email: match[2] };
+}
+
+async function writeIdentity(config: string[], { name, email }: { name: string; email: string }, env?: NodeJS.ProcessEnv) {
+  await run([...config, "--replace-all", "--", "user.name", name], undefined, env);
+  await run([...config, "--replace-all", "--", "user.email", email], undefined, env);
 }
 
 export const git: Git = {
@@ -144,7 +206,7 @@ export const git: Git = {
     if (typeof originPath === "object") return originPath;
     return { source, repository: originPath ?? origin };
   },
-  async fetchCheckout({ gitDir, source, repository, branch }) {
+  async fetchCheckout({ gitDir, source, repository, branch, fetchFromAddress }) {
     const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
     const refs = await run(["ls-remote", "--symref", "--", repository, "HEAD", ...(goalRef ? [goalRef] : [])]).catch(error => {
       if (typeof error.code === "number") return unavailable;
@@ -159,6 +221,9 @@ export const git: Git = {
       ?.[0].slice("ref: refs/heads/".length);
     const head = advertised.find(([value, name]) => name === "HEAD" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value))?.[0];
     if (!baseBranch || !head) return { error: "no-default-branch" };
+    const identity = await readIdentity(source);
+    if (!identity) return { error: "missing-git-identity" };
+    const fetchSource = fetchFromAddress ? repository : source;
 
     if (!await exists(gitDir)) {
       const parent = dirname(gitDir);
@@ -166,7 +231,7 @@ export const git: Git = {
       const temporary = await mkdtemp(join(parent, ".clone-"));
       try {
         const clone = join(temporary, "checkout.git");
-        const cloned = await sourceCommand(["clone", "--bare", "--no-local", "--template=", "--", source, clone]);
+        const cloned = await sourceCommand(["clone", "--bare", "--no-local", "--template=", "--", fetchSource, clone]);
         if (cloned === unavailable) return unavailable;
         // Reserve local branches for Teg; fetch source refs into a separate namespace.
         await removeClonedBranches(clone);
@@ -179,14 +244,15 @@ export const git: Git = {
     await mkdir(join(gitDir, "hooks"), { recursive: true });
     const inCheckout = `--git-dir=${gitDir}`;
     const fetch = [inCheckout, "fetch", "--no-tags", "--no-recurse-submodules", "--"];
-    if (await sourceCommand([...fetch, source, "+refs/*:refs/teg-source/*"])) return unavailable;
+    if (await sourceCommand([...fetch, fetchSource, "+refs/*:refs/teg-source/*"])) return unavailable;
     // The user's Checkout may be behind the address, or the branch may have moved since ls-remote.
     if (!await hasCommit(inCheckout, head) && await sourceCommand([...fetch, repository, `+${head}:refs/teg-address/HEAD`])) {
       return unavailable;
     }
-    return { baseBranch, head };
+    await writeIdentity([inCheckout, "config", "--local"], identity);
+    return { baseBranch, head, identity };
   },
-  async createWorkspace({ gitDir, path, branch, commit }) {
+  async createWorkspace({ gitDir, path, branch, commit, identity }) {
     const inCheckout = [`--git-dir=${gitDir}`];
     const revision = await run([...inCheckout, "rev-parse", "--verify", "--end-of-options", `${commit}^{commit}`]);
     if (revision !== commit) throw new Error("Workspace requires an exact commit ID");
@@ -201,6 +267,16 @@ export const git: Git = {
     } else {
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       await run([...inCheckout, "worktree", "add", "--no-guess-remote", "-b", branch, "--", path, commit]);
+    }
+    if (identity) {
+      // Checkouts sharing an address can have different identities. Pin this Task's identity
+      // to the worktree's admin directory, including while HEAD is detached (e.g. rebase).
+      const admin = basename(await run(["-C", path, "rev-parse", "--absolute-git-dir"]));
+      const include = `identities/${admin}`;
+      await mkdir(join(gitDir, "identities"), { recursive: true });
+      await writeIdentity(["config", "--file", join(gitDir, include)], identity);
+      const pattern = admin.replace(/[\\*?[]/g, "\\$&");
+      await run([...inCheckout, "config", "--local", "--replace-all", `includeIf.gitdir:./worktrees/${pattern}.path`, include]);
     }
     return { path, gitDir, branch };
   },
@@ -250,7 +326,7 @@ export const git: Git = {
         if (error.code !== 1) throw error;
       });
       // A completed copy survives checkout damage or garbage collection before the Record catches up.
-      if (copied === commit) return { status: "accepted" };
+      if (copied === commit) return describeCopy(destination, base, commit);
       if (copied !== undefined) throw new Error("Copy ref does not match the requested commit");
     }
     if (!await hasCommit(checkout, commit)) return { status: "missing-commit" };
@@ -280,8 +356,9 @@ export const git: Git = {
       throw error;
     });
     if (!descends) return { status: "not-descendant" };
-    await copyGit([destination, "update-ref", ref, commit]);
-    return { status: "accepted" };
+    const result = await describeCopy(destination, base, commit);
+    if (result.status === "accepted") await copyGit([destination, "update-ref", ref, commit]);
+    return result;
   },
   async deliverBranch({ kernelDir, gitDir, branch, commit }) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(`--git-dir=${kernelDir}`, commit)) {

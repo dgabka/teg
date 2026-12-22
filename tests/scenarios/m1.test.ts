@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { repositoryPaths, tegPaths } from "../../src/paths.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { bareRepository, fixtureGit, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+import { bareRepository, fixtureGit, fixtureGitConfig, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 const exec = promisify(execFile);
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
@@ -54,7 +54,7 @@ async function scratch(t: TestContext) {
     name: "engineer", kind: "specialist", instructions: "engineer.md",
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" },
   }] }));
-  const env = { ...rex.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const env = { ...rex.env, GIT_CONFIG_GLOBAL: fixtureGitConfig, GIT_CONFIG_NOSYSTEM: "1" };
   const cli = async (...args: string[]) => (await exec(process.execPath, [join(checkout, "src/cli/index.ts"), ...args], {
     cwd: paths.root, env, timeout: 5000,
   })).stdout;
@@ -81,7 +81,7 @@ test("a development Task runs in a hidden, sandboxed Pi and appears in status at
   const endpoint = await startScriptedModel([{ tool: "bash", args: {
     command: `set -e; test ! -r ${JSON.stringify(canary)}; test ! -r ${JSON.stringify(checkoutCanary)}; ` +
       `test -r ${extension}; if ( : >> ${extension} ); then exit 1; fi; printf 'updated\n' >file.txt; ` +
-      `"${git}" add file.txt; "${git}" -c user.name=Teg -c user.email=teg@example.invalid commit -m 'Update file'; ` +
+      `"${git}" add file.txt; "${git}" commit -m 'Update file'; ` +
       `"${git}" rev-parse HEAD`,
   } }, body => {
     const { input } = JSON.parse(body);

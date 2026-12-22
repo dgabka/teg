@@ -287,7 +287,7 @@ export async function startDaemon(options: DaemonOptions) {
               const { repository, source } = identified;
               const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
               const branch = record.goalForTask(effect.taskId)?.branch ?? undefined;
-              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source: task.startCommit ? source : repository });
+              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !task.startCommit });
               if ("error" in fetched) {
                 result = kernel.checkoutFinished(effect.id, fetched);
                 break;
@@ -296,9 +296,10 @@ export async function startDaemon(options: DaemonOptions) {
               // An unfinished effect can see a new default head after restart. Each seed copy pins its own commit.
               const id = task.startCommit ? effect.id : `${effect.id}:${startCommit}`;
               const copied = await git.copyCommit({ id, gitDir, kernelDir, commit: startCommit, base: startCommit });
-              if (copied.status === "not-descendant") throw new Error("Task start commit must be its own ancestor");
+              if (copied.status !== "accepted" && copied.status !== "missing-commit") throw new Error("Could not seed the Task's start commit");
               result = kernel.checkoutFinished(effect.id, copied.status === "missing-commit" ? { error: "missing-start-commit" }
-                : { repository, gitDir, startCommit, baseBranch: fetched.baseBranch, ...(isAbsolute(source) ? { userCheckout: source } : {}) });
+                : { repository, gitDir, startCommit, baseBranch: fetched.baseBranch, identity: fetched.identity,
+                  ...(isAbsolute(source) ? { userCheckout: source } : {}) });
               break;
             }
             case "create-workspace":

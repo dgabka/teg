@@ -3,8 +3,12 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { join } from "node:path";
 import { test } from "node:test";
 import { testRootPrefix } from "../../paths.ts";
-import { bareRepository, fixtureGit } from "../../testkit/index.ts";
+import { bareRepository, fixtureGit, fixtureGitConfig } from "../../testkit/index.ts";
 import { git } from "./index.ts";
+
+process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig;
+process.env.GIT_CONFIG_NOSYSTEM = "1";
+const identity = { name: "Fixture Author", email: "author@example.invalid" };
 
 async function files(dir: string, prefix = ""): Promise<[string, string, number][]> {
   const result: [string, string, number][] = [];
@@ -29,11 +33,11 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   const original = await files(source);
   const named = await git.identify(source);
   assert.deepEqual(named, { repository: source, source });
-  assert.deepEqual(await git.fetchCheckout({ ...named, gitDir }), { baseBranch: "main", head: first });
+  assert.deepEqual(await git.fetchCheckout({ ...named, gitDir }), { baseBranch: "main", head: first, identity });
   assert.deepEqual(await files(source), original);
   const commit = await push("second");
   const updated = await files(source);
-  assert.deepEqual(await git.fetchCheckout({ ...named, gitDir }), { baseBranch: "main", head: commit });
+  assert.deepEqual(await git.fetchCheckout({ ...named, gitDir }), { baseBranch: "main", head: commit, identity });
   const request = { gitDir, path, branch, commit };
   assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
   assert.deepEqual(await git.createWorkspace(request), { gitDir, path, branch });
@@ -54,8 +58,40 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   const local = await git.identify(author);
   assert.deepEqual(local, { source: author, repository: source });
   const manual = await files(author);
-  assert.deepEqual(await git.fetchCheckout({ ...local, gitDir }), { baseBranch: "main", head: commit });
+  assert.deepEqual(await git.fetchCheckout({ ...local, gitDir }), { baseBranch: "main", head: commit, identity });
   assert.deepEqual(await files(author), manual);
+});
+
+test("checkout preparation uses global identity for an address and conditional identity for a Checkout", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source: repository, author: source, first: commit } = await bareRepository(root);
+  fixtureGit(source, "config", "--local", "--remove-section", "user");
+  const global = join(root, "global.gitconfig");
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = global;
+  t.after(() => { if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous; });
+  await writeFile(global, `[user]\nname = Global User\nemail = global@example.invalid\n` +
+    `[includeIf "gitdir:${source}/.git"]\npath = checkout.gitconfig\n`);
+  await writeFile(join(root, "checkout.gitconfig"), "[user]\nname = Checkout User\nemail = checkout@example.invalid\n");
+
+  const gitDir = join(root, "checkout.git");
+  const named = await git.fetchCheckout({ source: repository, repository, gitDir });
+  assert.ok(!("error" in named));
+  assert.deepEqual(named.identity, { name: "Global User", email: "global@example.invalid" });
+  const manual = await git.fetchCheckout({ source, repository, gitDir });
+  assert.ok(!("error" in manual));
+  assert.deepEqual(manual.identity, { name: "Checkout User", email: "checkout@example.invalid" });
+  assert.equal(fixtureGit(gitDir, "config", "--local", "--get", "user.name"), "Checkout User");
+
+  const path = join(root, "workspace");
+  await git.createWorkspace({ gitDir, path, branch: "agent", commit, identity: named.identity });
+  fixtureGit(path, "switch", "--detach");
+  // Refreshing the shared checkout must not replace the identity of an existing Workspace.
+  assert.deepEqual(await git.fetchCheckout({ source, repository, gitDir }), manual);
+  fixtureGit(path, "commit", "--allow-empty", "-m", "Change file");
+  assert.equal(fixtureGit(path, "log", "-1", "--format=%an <%ae> / %cn <%ce>"),
+    "Global User <global@example.invalid> / Global User <global@example.invalid>");
 });
 
 test("Workspace removal deletes only clean or ignored-only Workspaces and their branches", async t => {
@@ -105,7 +141,7 @@ test("checkout preparation fetches the address's default branch instead of using
   const localHead = fixtureGit(source, "rev-parse", "HEAD");
   const gitDir = join(root, "state", "checkout.git");
   const branch = "fix/file";
-  assert.deepEqual(await git.fetchCheckout({ source, repository, branch, gitDir }), { baseBranch: "stable/release", head });
+  assert.deepEqual(await git.fetchCheckout({ source, repository, branch, gitDir }), { baseBranch: "stable/release", head, identity });
   assert.equal(fixtureGit(gitDir, "cat-file", "-t", head), "commit");
   assert.equal(fixtureGit(gitDir, "cat-file", "-t", localHead), "commit");
 
@@ -122,7 +158,7 @@ test("an unreachable address returns a repository failure without damaging the p
   const missing = { source: missingPath, repository: missingPath, gitDir };
   assert.deepEqual(await git.fetchCheckout(missing), { error: "repository-unavailable" });
   await assert.rejects(stat(gitDir), { code: "ENOENT" });
-  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first });
+  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first, identity });
   const refs = fixtureGit(gitDir, "show-ref");
   assert.deepEqual(await git.fetchCheckout(missing), { error: "repository-unavailable" });
   assert.equal(fixtureGit(gitDir, "show-ref"), refs);
@@ -135,20 +171,26 @@ test("the kernel repository retains an unreferenced commit for repeatable branch
   const gitDir = join(root, "state", "checkout.git");
   const kernelDir = join(root, "state", "kernel.git");
   const path = join(root, "workspace");
-  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first });
-  await git.createWorkspace({ gitDir, path, branch: "agent", commit: first });
-  fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first, identity });
+  await git.createWorkspace({ gitDir, path, branch: "agent", commit: first, identity });
+  fixtureGit(path, "commit", "--allow-empty", "-m", "first change");
+  const parent = fixtureGit(path, "rev-parse", "HEAD");
+  fixtureGit(path, "commit", "--allow-empty", "-m", "second change", "-m", "Message body");
   const commit = fixtureGit(path, "rev-parse", "HEAD");
   fixtureGit(path, "reset", "--hard", first);
   assert.equal(fixtureGit(gitDir, "for-each-ref", "--contains", commit), "");
 
   const request = { gitDir, kernelDir, id: "copy-1", commit, base: first };
-  assert.deepEqual(await git.copyCommit(request), { status: "accepted" });
-  assert.equal(fixtureGit(kernelDir, "rev-list", commit), `${commit}\n${first}`);
+  const expected = { status: "accepted", commits: [
+    { author: identity, committer: identity, message: "second change\n\nMessage body\n" },
+    { author: identity, committer: identity, message: "first change\n" },
+  ] };
+  assert.deepEqual(await git.copyCommit(request), expected);
+  assert.equal(fixtureGit(kernelDir, "rev-list", commit), `${commit}\n${parent}\n${first}`);
   await rm(gitDir, { recursive: true });
-  assert.deepEqual(await git.copyCommit(request), { status: "accepted" });
+  assert.deepEqual(await git.copyCommit(request), expected);
 
-  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first });
+  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: first, identity });
   assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", commit));
   const branch = "fix/integration-tests";
   for (let attempt = 0; attempt < 2; attempt++) {

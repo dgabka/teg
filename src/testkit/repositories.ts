@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const fixtureGitConfig = fileURLToPath(new URL("gitconfig", import.meta.url));
 
 export function fixtureGit(cwd: string, ...args: string[]) {
   const env = { ...process.env };
@@ -18,8 +21,8 @@ export async function bareRepository(root: string) {
   const author = join(root, "author");
   fixtureGit(root, "init", "--bare", "--initial-branch=main", source);
   fixtureGit(root, "init", "--initial-branch=main", author);
-  fixtureGit(author, "config", "user.name", "Teg fixture");
-  fixtureGit(author, "config", "user.email", "teg@example.invalid");
+  fixtureGit(author, "config", "user.name", "Fixture Author");
+  fixtureGit(author, "config", "user.email", "author@example.invalid");
   const push = async (contents: string) => {
     await writeFile(join(author, "file.txt"), contents);
     fixtureGit(author, "add", "file.txt");

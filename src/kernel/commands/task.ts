@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { maxFrameBytes } from "../../protocol/index.ts";
 import type { CheckoutError, CreateGoalRequest, SendBackTask } from "../../protocol/index.ts";
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
@@ -12,7 +13,7 @@ export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
 };
 
 const exactCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
+export const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
 
 function validBranch(branch: string) {
   // The rules for refs/heads/<branch>, plus Git's restrictions on branch shorthand.
@@ -94,7 +95,8 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
       (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
     if (previous) return "repository" in previous && previous.repository === result.repository &&
       previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout &&
-      previous.baseBranch === result.baseBranch && previous.startCommit === result.startCommit ? ok(undefined) : reject("invalid-message");
+      previous.baseBranch === result.baseBranch && previous.startCommit === result.startCommit &&
+      isDeepStrictEqual(previous.identity, result.identity) ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
     tx.setCheckout(taskId, result);
     tx.appendEvent({ kind: "checkout-fetched", taskId, at: options.clock.now() });
@@ -117,7 +119,8 @@ export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: K
   // A new Workspace goes into the initial launch specification, which cannot change later.
   if (!initial) return reject("invalid-message");
   tx.requestGit({ kind: "create-workspace", id: options.newId(), taskId: task.id, agentId,
-    repository: checkout.repository, commit: task.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber });
+    repository: checkout.repository, commit: task.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber,
+    ...(checkout.identity && { identity: checkout.identity }) });
   tx.appendEvent({ kind: "workspace-requested", taskId: task.id, agentId, at: options.clock.now() });
   return ok(undefined);
 }

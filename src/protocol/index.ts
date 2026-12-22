@@ -21,7 +21,8 @@ const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const commitId = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
 const reportResult = Type.Union([Type.Literal("done"), Type.Literal("failed"), Type.Literal("blocked")]);
-const copyRejection = Type.Union([Type.Literal("missing-commit"), Type.Literal("not-descendant")]);
+const copyRejection = Type.Union([Type.Literal("missing-commit"), Type.Literal("not-descendant"), Type.Literal("invalid-commit-metadata"),
+  Type.Literal("invalid-commit-identity"), Type.Literal("invalid-commit-message")]);
 export type CopyRejection = Static<typeof copyRejection>;
 export const reportOutcome = Type.Object({
   attemptId: id,
@@ -30,7 +31,7 @@ export const reportOutcome = Type.Object({
   commit: Type.Optional(commitId),
 }, exact);
 const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit"),
-  Type.Literal("no-default-branch"), Type.Literal("remote-branch-in-use")]);
+  Type.Literal("no-default-branch"), Type.Literal("remote-branch-in-use"), Type.Literal("missing-git-identity")]);
 export type CheckoutError = Static<typeof checkoutError>;
 const taskState = Type.Union([Type.Literal("pending"), Type.Literal("ready"), Type.Literal("assigned"),
   Type.Literal("done"), Type.Literal("failed")]);

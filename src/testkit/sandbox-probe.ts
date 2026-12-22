@@ -37,7 +37,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
   t.after(() => new Promise<void>((resolve, reject) => canary.close(error => error ? reject(error) : resolve())));
   const { source, first, push } = await bareRepository(paths.root);
   const { kernelDir } = repositoryPaths(state, source);
-  fixtureGit(paths.root, "clone", "--", source, checkout);
+  fixtureGit(paths.root, "clone", "--config", "user.name=Fixture Author", "--config", "user.email=author@example.invalid", "--", source, checkout);
   fixtureGit(paths.root, "clone", "--", source, configuredCheckout);
   const upstream = await push("upstream");
   fixtureGit(checkout, "fetch", "origin");
@@ -54,7 +54,7 @@ export async function sandboxProbeFixture(t: { after: (close: () => Promise<void
       const workspace = spec.workspace!.path;
       await mkdir(spec.agentDir, { recursive: true });
       await writeFile(join(workspace, "file.txt"), "divergent fixture");
-      fixtureGit(workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "diverge");
+      fixtureGit(workspace, "commit", "-am", "diverge");
       await writeFile(join(workspace, "untracked"), "stash me");
     },
     input(spec: LaunchSpec, env: Record<string, string>): Input {

@@ -83,6 +83,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
       workspaceSpec = { path: workspace.path, gitDir: workspace.gitDir };
     }
     const confinement = agentConfinement(options, role, agentDir, workspaceSpec, task?.checkout?.userCheckout);
+    if (workspaceSpec && task?.checkout?.identity) confinement.writeProtected.push(join(workspaceSpec.gitDir, "identities"));
     const spec: LaunchSpec = { sessionId, agentDir, confinement,
       ...(role.model && { model: role.model }),
       ...(role.instructions !== undefined && { instructions: role.instructions }),
