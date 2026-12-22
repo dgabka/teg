@@ -23,6 +23,7 @@ import { notices } from "./migrations/017-notices.ts";
 import { sendBack } from "./migrations/018-send-back.ts";
 import { commitPolicy } from "./migrations/019-commit-policy.ts";
 import { forgeDelivery } from "./migrations/020-forge-delivery.ts";
+import { pullRequests } from "./migrations/021-pull-requests.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -82,14 +83,19 @@ export type PushResult = { status: "pushed" | "remote-branch-changed" | "push-fa
 type PushEffect = PushBranch & { kind: "push-branch"; id: string; taskId: string; after: string | null };
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
 type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | WorkspaceRemoval | PushResult;
+export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; taskId: string; repository: string;
+  branch: string; baseBranch: string; commit: string; title: string; body: string };
+export type PullRequestRef = { number: number; nodeId: string; url: string };
+export type PullRequestResult = PullRequestRef | { error: string };
 type Retirement = { agentId: string; taskId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
   | { kind: "task-created" | "goal-created" | "goal-ready" | "goal-accepted" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
-  | { kind: "branch-pushed"; taskId: string }
+  | { kind: "branch-pushed" | "pull-request-delivered"; taskId: string }
   | { kind: "branch-push-failed"; taskId: string; error: "remote-branch-changed" | "push-failed" }
+  | { kind: "pull-request-failed"; taskId: string; error: string }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" | "task-sent-back" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected" | "agent-block-closed" | "agent-retired" |
@@ -147,9 +153,12 @@ export function openRecord(path: string) {
     if (row) return { request: JSON.parse(row.request) as PushEffect, retryAt: row.retryAt,
       result: row.result === null ? null : JSON.parse(row.result) as PushResult };
   }
+  // Serialize descriptions for a Task, including when an older update is deferred.
+  const firstPullRequest = `NOT EXISTS (SELECT 1 FROM pull_request_effects previous
+    WHERE previous.task_id = pr.task_id AND previous.result IS NULL AND previous.rowid < pr.rowid)`;
   function goalForTask(taskId: string) {
-    return db.prepare("SELECT id, branch, state FROM goals WHERE task_id = ?")
-      .get(taskId) as { id: string; branch: string | null; state: Status["goals"][number]["state"] } | undefined;
+    return db.prepare("SELECT id, branch, state, title FROM goals WHERE task_id = ?")
+      .get(taskId) as { id: string; branch: string | null; state: Status["goals"][number]["state"]; title: string } | undefined;
   }
   function attempt(id: string): Attempt | undefined {
     const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome FROM attempts WHERE id = ?`)
@@ -373,6 +382,29 @@ export function openRecord(path: string) {
     finishGit(id: string, result: GitResult) {
       db.prepare("UPDATE git_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
     },
+    acceptedSummary(taskId: string, commit: string) {
+      // A newer attempt may already be assigned when a queued push completes.
+      const row = db.prepare(`SELECT json_extract(reported, '$.summary') AS summary FROM attempts
+        WHERE task_id = ? AND outcome = 'done' AND json_extract(reported, '$.commit') = ? ORDER BY rowid LIMIT 1`)
+        .get(taskId, commit);
+      return row?.summary as string | undefined;
+    },
+    requestPullRequest(effect: PullRequestDelivery, blocked?: { error: string }) {
+      db.prepare(`INSERT INTO pull_request_effects (id, task_id, request, result) VALUES (?, ?, ?, ?)`)
+        .run(effect.id, effect.taskId, JSON.stringify(effect), blocked ? JSON.stringify(blocked) : null);
+    },
+    pullRequestEffect(id: string) {
+      const row = db.prepare(`SELECT task_id AS taskId, result, ${firstPullRequest} AS first FROM pull_request_effects pr WHERE id = ?`)
+        .get(id) as { taskId: string; result: string | null; first: number } | undefined;
+      if (row) return { ...row, result: row.result === null ? null : JSON.parse(row.result) as PullRequestResult };
+    },
+    finishPullRequest(id: string, result: PullRequestRef) {
+      db.prepare("UPDATE pull_request_effects SET result = ?, error = NULL, retry_at = NULL WHERE id = ?")
+        .run(JSON.stringify(result), id);
+    },
+    deferPullRequest(id: string, error: string, retryAt: number) {
+      db.prepare("UPDATE pull_request_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
+    },
     latestPush: (taskId: string) => taskPush(taskId, "latest"),
     deferPush(id: string, retryAt: number) {
       db.prepare("UPDATE git_effects SET retry_at = ? WHERE id = ?").run(retryAt, id);
@@ -441,10 +473,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 16) db.exec(notices);
       if (typeof version === "number" && version >= 0 && version <= 17) db.exec(sendBack);
       if (typeof version === "number" && version >= 0 && version <= 18) db.exec(commitPolicy);
-      if (typeof version === "number" && version >= 0 && version <= 19) {
-        db.exec(forgeDelivery);
+      if (typeof version === "number" && version >= 0 && version <= 19) db.exec(forgeDelivery);
+      if (typeof version === "number" && version >= 0 && version <= 20) {
+        db.exec(pullRequests);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 20) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 21) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -474,13 +507,22 @@ export function openRecord(path: string) {
       const { request: { branch, commit }, retryAt, result } = push;
       return { branch, commit, state: result?.status === "pushed" ? "pushed" : result ? "stopped" : retryAt !== null ? "retrying" : "pending" };
     },
+    pullRequestStatus(taskId: string): Status["tasks"][number]["pullRequest"] {
+      const row = db.prepare(`SELECT result, error FROM pull_request_effects WHERE task_id = ?
+        ORDER BY result IS NOT NULL, CASE WHEN result IS NULL THEN rowid ELSE -rowid END LIMIT 1`)
+        .get(taskId) as { result: string | null; error: string | null } | undefined;
+      if (!row) return;
+      if (row.result === null) return row.error ? { state: "retrying", error: row.error } : { state: "pending" };
+      const result = JSON.parse(row.result) as PullRequestResult;
+      return "error" in result ? { state: "stopped", error: result.error } : { state: "draft", url: result.url };
+    },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,
       t.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
-      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Omit<Status["tasks"][number], "push">[],
+      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
         FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];
@@ -509,6 +551,8 @@ export function openRecord(path: string) {
         AND (json_extract(request, '$.after') IS NULL OR EXISTS (SELECT 1 FROM git_effects previous
           WHERE previous.id = json_extract(git_effects.request, '$.after') AND json_extract(previous.result, '$.status') = 'pushed'))
         ORDER BY rowid`).all(now).map(row => JSON.parse(row.request as string) as GitEffect),
+      ...db.prepare(`SELECT request FROM pull_request_effects pr WHERE result IS NULL AND (retry_at IS NULL OR retry_at <= ?)
+        AND ${firstPullRequest} ORDER BY rowid`).all(now).map(row => JSON.parse(row.request as string) as PullRequestDelivery),
       ...db.prepare("SELECT id, agent_id AS agentId, message FROM messages WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid")
         .all().map(row => ({ kind: "send-message", ...row, message: JSON.parse(row.message as string) }) as SendMessageEffect),
     ],

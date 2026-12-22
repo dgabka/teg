@@ -13,7 +13,12 @@ export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
 };
 
 const exactCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-export const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
+const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
+
+export function mentionsInternalReference(text: string, ids: readonly string[]) {
+  const lower = text.toLowerCase();
+  return mentionsTeg.test(text) || ids.some(id => lower.includes(id.toLowerCase()));
+}
 
 function validBranch(branch: string) {
   // The rules for refs/heads/<branch>, plus Git's restrictions on branch shorthand.
@@ -51,10 +56,14 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   }
   const goalId = options.newId();
   const taskId = options.newId();
+  const delivery = source === null ? null : deliveryKind(identity, repository?.keepLocal, options);
+  if (delivery === "github" && mentionsInternalReference(title, [goalId, taskId, ...tx.attemptAndAgentIds()])) {
+    return reject("invalid-title");
+  }
   const failure = repository && "error" in repository ? repository.error : undefined;
   const at = options.clock.now();
   tx.insertTask({ id: taskId, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
-    deliveryKind: source === null ? null : deliveryKind(identity, repository?.keepLocal, options),
+    deliveryKind: delivery,
     state: failure ? "failed" : source === null ? "ready" : "pending" });
   tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
   tx.appendEvent({ kind: "goal-created", taskId, at });

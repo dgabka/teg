@@ -26,6 +26,18 @@ export interface Git {
   pushBranch(request: PushBranch & { kernelDir: string }): Promise<PushResult>;
 }
 
+export type ForgePullRequest = {
+  number: number; nodeId: string; url: string; body: string | null; baseBranch: string; draft: boolean; open: boolean;
+};
+type ForgeError = { error: string };
+
+export interface Forge {
+  findPullRequest(request: { repository: string; branch: string }): Promise<ForgePullRequest | null | ForgeError>;
+  openDraft(request: { repository: string; branch: string; baseBranch: string; title: string; body: string }):
+    Promise<ForgePullRequest | ForgeError>;
+  updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
+}
+
 export interface ModelLogin {
   issue(request: { provider: ModelProvider; minimumValidityMs: number; agentDirs: string[] }): Promise<ModelTokenResult>;
 }

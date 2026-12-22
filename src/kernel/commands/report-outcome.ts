@@ -1,9 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
-import type { BranchDelivery, CopyCommitResult, PushResult, Tx } from "../../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
-import { createGoal, mentionsTeg, sendBackTask } from "./task.ts";
+import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
@@ -65,6 +65,12 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (task.state !== "assigned" || (commit !== undefined && (!task.checkout || !task.resultCommit))) {
     return reject("invalid-message");
   }
+  if (result === "done" && task.deliveryKind === "github") {
+    const goal = tx.goalForTask(task.id);
+    const ids = referenceIds(tx, task.id, goal?.id);
+    if (mentionsInternalReference(report.summary, ids)) return reject("pull-request-summary-mentions-teg-or-id");
+    if (report.summary.includes("\0")) return reject("invalid-message");
+  }
   tx.setReported(attemptId, report);
   if (result === "done" && commit && task.checkout && task.resultCommit) {
     const { repository, gitDir } = task.checkout;
@@ -82,6 +88,10 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
     readyWithoutDelivery(tx, task.id, options);
   }
   return ok(undefined);
+}
+
+function referenceIds(tx: Tx, taskId: string, goalId: string | undefined) {
+  return [taskId, ...(goalId ? [goalId] : []), ...tx.attemptAndAgentIds()];
 }
 
 function readyWithoutDelivery(tx: Tx, taskId: string, options: KernelOptions) {
@@ -113,11 +123,10 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   if (result.status === "accepted" && result.commits.length) {
     const identity = task.checkout?.identity;
     const matches = (actual: { name: string; email: string }) => actual.name === identity?.name && actual.email === identity?.email;
-    const ids = [taskId, ...(goal ? [goal.id] : []), ...tx.attemptAndAgentIds()].map(id => id.toLowerCase());
+    const ids = referenceIds(tx, taskId, goal?.id);
     for (const { author, committer, message } of result.commits) {
       if (!matches(author) || !matches(committer)) { status = "invalid-commit-identity"; break; }
-      const lower = message.toLowerCase();
-      if (mentionsTeg.test(message) || ids.some(id => lower.includes(id))) { status = "invalid-commit-message"; break; }
+      if (mentionsInternalReference(message, ids)) { status = "invalid-commit-message"; break; }
     }
   }
   const accepted = status === "accepted";
@@ -147,16 +156,44 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "push-branch") return reject("invalid-message");
   if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
-  const { taskId, after } = effect.request;
+  const { taskId, after, repository, branch, commit } = effect.request;
   if (after && !isDeepStrictEqual(tx.gitEffect(after)?.result, { status: "pushed" })) return reject("invalid-message");
   const at = options.clock.now();
   if (result.status === "pushed") {
     tx.finishGit(id, result);
     tx.appendEvent({ kind: "branch-pushed", taskId, at });
+    const task = tx.task(taskId);
+    const goal = tx.goalForTask(taskId);
+    const body = tx.acceptedSummary(taskId, commit);
+    if (!goal || !task?.baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
+    const ids = referenceIds(tx, taskId, goal.id);
+    // A push requested before pull request delivery was introduced may carry an unchecked summary.
+    const blocked = mentionsInternalReference(goal.title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
+      ? { error: "Pull request title or summary contains an internal reference or invalid text" } : undefined;
+    tx.requestPullRequest({ kind: "deliver-pull-request", id, taskId, repository, branch, baseBranch: task.baseBranch,
+      commit, title: goal.title, body }, blocked);
+    if (blocked) tx.appendEvent({ kind: "pull-request-failed", taskId, at, ...blocked });
   } else {
     if (result.status === "remote-branch-changed") tx.stopPushes(taskId, result);
     else tx.deferPush(id, at + 30_000);
     tx.appendEvent({ kind: "branch-push-failed", taskId, at, error: result.status });
+  }
+  return ok(undefined);
+}
+
+export function pullRequestFinished(tx: Tx, id: string, result: PullRequestResult, options: KernelOptions) {
+  const effect = tx.pullRequestEffect(id);
+  if (!effect) return reject("invalid-message");
+  if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
+  if (!effect.first) return reject("invalid-message");
+  const { taskId } = effect;
+  const at = options.clock.now();
+  if ("error" in result) {
+    tx.deferPullRequest(id, result.error, at + 30_000);
+    tx.appendEvent({ kind: "pull-request-failed", taskId, at, error: result.error });
+  } else {
+    tx.finishPullRequest(id, result);
+    tx.appendEvent({ kind: "pull-request-delivered", taskId, at });
   }
   return ok(undefined);
 }

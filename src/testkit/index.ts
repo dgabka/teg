@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir, userInfo } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSession, listBlocks, listSessions, rexHost, submitPrompt } from "../adapters/host-rex/index.ts";
-import type { Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
+import type { Forge, ForgePullRequest, Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
 export { startScriptedModel } from "./scripted-model.ts";
@@ -17,6 +17,32 @@ export function fakeModelLogin(issue: ModelLogin["issue"] = async () => ({ expir
   const requests: Parameters<ModelLogin["issue"]>[0][] = [];
   const modelLogin: ModelLogin = { issue(request) { requests.push(request); return issue(request); } };
   return { modelLogin, requests };
+}
+
+export function fakeForge() {
+  const pullRequests: (ForgePullRequest & Parameters<Forge["openDraft"]>[0])[] = [];
+  const forge: Forge = {
+    async findPullRequest({ repository, branch }) {
+      return pullRequests.find(pr => pr.repository === repository && pr.branch === branch) ?? null;
+    },
+    async openDraft(request) {
+      if (pullRequests.some(pr => pr.repository === request.repository && pr.branch === request.branch)) {
+        return { error: "Pull request already exists" };
+      }
+      const number = pullRequests.length + 1;
+      const pr = { ...request, number, url: `https://forge.example/owner/project/pull/${number}`,
+        nodeId: `PR_${number}`, open: true, draft: true };
+      pullRequests.push(pr);
+      return pr;
+    },
+    async updateDescription({ repository, number, body }) {
+      const pr = pullRequests.find(pr => pr.repository === repository && pr.number === number);
+      if (!pr) return { error: "Pull request not found" };
+      pr.body = body;
+      return pr;
+    },
+  };
+  return { forge, pullRequests };
 }
 
 export const fakeSandbox = (probe: Sandbox["probe"] = async () => []): Sandbox => ({

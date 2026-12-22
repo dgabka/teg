@@ -9,7 +9,7 @@
     devShells = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ] (system:
       let pkgs = nixpkgs.legacyPackages.${system}; in {
         default = pkgs.mkShell {
-          packages = [ pkgs.nodejs_24 pkgs.bun pkgs.git pkgs.socat pi.packages.${system}.default rex.packages.${system}.default ]
+          packages = [ pkgs.nodejs_24 pkgs.bun pkgs.git pkgs.gh pkgs.socat pi.packages.${system}.default rex.packages.${system}.default ]
             # The sandbox runtime scans with rg and resolves tools with which under Node.
             ++ nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap pkgs.ripgrep pkgs.which ];
         };

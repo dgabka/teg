@@ -6,7 +6,7 @@ import ts from "typescript";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const src = join(root, "src");
-const adapters = ["adapters/host-rex", "adapters/sandbox", "adapters/git", "adapters/model-login"];
+const adapters = ["adapters/host-rex", "adapters/sandbox", "adapters/git", "adapters/forge-github", "adapters/model-login"];
 const rules: Readonly<Record<string, readonly string[]>> = {
   protocol: [], record: ["protocol"], kernel: ["protocol", "record"],
   ...Object.fromEntries(adapters.map(name => [name, ["protocol", "kernel"]])),

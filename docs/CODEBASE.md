@@ -14,6 +14,7 @@ Teg is one TypeScript package with no build step. Node 24 runs `.ts` files direc
 | `src/adapters/host-rex/` | The Host port on Rex. The only module that calls a Rex server's API. | Kernel |
 | `src/adapters/sandbox/` | The Sandbox port on the sandbox runtime. The only module that imports it. | Kernel, launcher |
 | `src/adapters/git/` | The Git port: Teg's checkouts, Workspaces and kernel repositories. The only module that runs `git`. | Kernel |
+| `src/adapters/forge-github/` | The Forge port on GitHub. The only module that runs `gh`. | Kernel |
 | `src/adapters/model-login/` | The ModelLogin port, through `pi auth print-bearer-token`. | Kernel |
 | `src/daemon/` | The kernel process: sockets, timers, the effect runner and the wiring of adapters. | Kernel |
 | `src/launcher/` | The launcher program. | Rex block |
@@ -83,7 +84,7 @@ The daemon runs commands one at a time. A transaction never spans an `await`.
 
 ## Ports
 
-Ports are the interfaces the kernel defines in `src/kernel/ports.ts` and adapters implement: Host, Sandbox, Git, ModelLogin and Clock. Forge joins them in M2.
+Ports are the interfaces the kernel defines in `src/kernel/ports.ts` and adapters implement: Host, Sandbox, Git, Forge, ModelLogin and Clock.
 
 - A port gains a method only when a ticket needs it.
 - A port method takes and returns plain data, and can be called twice with the same result.

@@ -35,6 +35,10 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
         stopped: "stopped; the remote branch was changed or deleted outside Teg" };
       console.log(`    GitHub delivery: ${branch} at ${commit} | ${detail[state]}`);
     }
+    const pr = task.pullRequest;
+    if (pr?.state === "draft") console.log(`    Pull request: ${pr.url} | draft waiting for CI`);
+    else if (pr?.state === "pending") console.log("    Pull request: pending");
+    else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}`);
   }
   console.log("Agents:");
   for (const agent of agents) {

@@ -13,7 +13,7 @@ import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix }
 import { encode, lines, messages, receive, version } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
-import { bareRepository, fakeClock, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, fixtureGitConfig, passStartupProbe } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeForge, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, fixtureGitConfig, passStartupProbe } from "../testkit/index.ts";
 import { startDaemon } from "./index.ts";
 
 process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig;
@@ -809,12 +809,14 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
   });
 }
 
-for (const conflict of [false, true]) test(`a failed forge push retries after restart and ${conflict ? "stops on a foreign branch" : "delivers"}`, async t => {
+for (const recovery of ["foreign branch", "before draft creation", "after draft creation"] as const) test(`GitHub delivery recovers: ${recovery}`, async t => {
+  const conflict = recovery === "foreign branch";
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = testPaths(root);
   await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
   const { source, first } = await bareRepository(root);
+  fixtureGit(source, "branch", "-m", "release");
   const repository = "https://forge.example/owner/project.git";
   const config = join(root, "global.gitconfig");
   process.env.GIT_CONFIG_GLOBAL = config;
@@ -828,15 +830,18 @@ for (const conflict of [false, true]) test(`a failed forge push retries after re
   ] }));
   const { roles: _roles, ...wiring } = options(paths);
   const clock = fakeClock();
-  const startup = { ...wiring, root, clock, host: fakeHost().host };
+  const { forge, pullRequests } = fakeForge();
+  const startup = { ...wiring, root, clock, host: fakeHost().host, forge };
   const daemon = await startDaemon(startup);
   const branch = "fix/forge";
   const ref = `refs/heads/${branch}`;
   const hook = join(source, "hooks", "pre-receive");
   let commit: string;
+  let taskId: string;
   try {
     const created = await daemon.createGoal(editGoal(repository, first, branch));
     assert.ok(created.ok);
+    taskId = created.value.taskId;
     const attempt = daemon.attempt(daemon.task(created.value.taskId)!.attemptId!)!;
     const { workspace } = repositoryPaths(paths.state, repository);
     const path = workspace(attempt.agentId);
@@ -856,20 +861,84 @@ for (const conflict of [false, true]) test(`a failed forge push retries after re
   try {
     assert.equal(fixtureGit(source, "branch", "--list", branch).trim(), conflict ? branch : "");
     assert.match((await status(paths)).stdout, /Git push failed; retry scheduled/);
-    clock.advance(1);
-    await restarted.renewModelTokens(); // Drain due effects, as the daemon's timer does.
-    const { stdout } = await status(paths);
-    assert.match(stdout, /: open \| Title: Edit file/);
-    assert.match(stdout, conflict ? /stopped; the remote branch was changed or deleted/ : /GitHub delivery:.*\| pushed/);
-    assert.equal(fixtureGit(source, "rev-parse", ref), conflict ? first : commit);
-    assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
     if (conflict) {
+      clock.advance(1);
+      await restarted.renewModelTokens();
+      assert.match((await status(paths)).stdout, /stopped; the remote branch was changed or deleted/);
+      assert.equal(pullRequests.length, 0);
+      assert.equal(fixtureGit(source, "rev-parse", ref), first);
       fixtureGit(source, "update-ref", "-d", ref);
       clock.advance(30_000);
       await restarted.renewModelTokens();
       assert.equal(fixtureGit(source, "branch", "--list", branch), "");
+      return;
     }
   } finally { await restarted.close(); }
+
+  const { kernelDir, workspace } = repositoryPaths(paths.state, repository);
+  const withKernel = async (run: (kernel: ReturnType<typeof createKernel>, record: ReturnType<typeof openRecord>) => Promise<void>) => {
+    const record = openRecord(paths.record);
+    try {
+      const kernel = createKernel(record, { ...options(paths), clock, newId: randomUUID,
+        agentDirectory: () => paths.piProfile, workspaceDirectory: (_, agentId) => workspace(agentId) });
+      await run(kernel, record);
+    } finally { record.close(); }
+  };
+  clock.advance(1);
+  await withKernel(async kernel => {
+    const push = kernel.pendingEffects().find(effect => effect.kind === "push-branch")!;
+    assert.deepEqual(await git.pushBranch({ ...push, kernelDir }), { status: "pushed" });
+    assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
+    const intent = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+    assert.deepEqual({ base: intent.baseBranch, title: intent.title, body: intent.body },
+      { base: "release", title: "Edit file.txt.", body: "Changed" });
+    if (recovery === "after draft creation") assert.ok(!("error" in await forge.openDraft(intent)));
+    // Stop with the intent on disk but no recorded result, even if the draft already exists.
+  });
+  const recovered = await startDaemon(startup);
+  try {
+    const { stdout } = await status(paths);
+    assert.match(stdout, /: open \| Title: Edit file/);
+    assert.match(stdout, /Pull request: .*\/pull\/1 \| draft waiting for CI/);
+    assert.equal(pullRequests.length, 1);
+    assert.equal(pullRequests[0].baseBranch, "release");
+    assert.equal(pullRequests[0].title, "Edit file.txt.");
+    assert.equal(fixtureGit(source, "rev-parse", ref), commit);
+    assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
+  } finally { await recovered.close(); }
+
+  if (recovery === "after draft creation") {
+    const pr = pullRequests[0];
+    await withKernel(async (kernel, record) => {
+      const chief = kernel.status().agents.find(agent => agent.roleKind === "chief")!;
+      const firstAttempt = record.attempt(record.task(taskId)!.attemptId!)!;
+      const specialist = record.agent(firstAttempt.agentId)!;
+      assert.ok(kernel.hello(specialist).ok);
+      assert.ok(kernel.applyReport(chief, { version, kind: "send-back-task", sequence: 1, taskId, instructions: "Revise it." }).ok);
+      passStartupProbe(kernel);
+      const dispatched = kernel.dispatch(taskId, [specialist.agentId]);
+      assert.ok(dispatched.ok);
+      const path = workspace(specialist.agentId);
+      fixtureGit(path, "commit", "--allow-empty", "-m", "revision");
+      const revised = fixtureGit(path, "rev-parse", "HEAD");
+      assert.ok(kernel.reportOutcome(specialist, { attemptId: dispatched.value.id, result: "done", summary: "Revised", commit: revised }).ok);
+    });
+    const updateDescription = forge.updateDescription;
+    let updates = 0;
+    forge.updateDescription = async request => ++updates === 1 ? { error: "GitHub API call failed" } : updateDescription(request);
+    const update = await startDaemon(startup);
+    try {
+      assert.match((await status(paths)).stdout, /Pull request: GitHub API call failed \| retry scheduled/);
+      assert.equal(pr.body, "Changed");
+      clock.advance(29_999);
+      await update.renewModelTokens();
+      assert.equal(updates, 1);
+      clock.advance(1);
+      await update.renewModelTokens();
+      assert.deepEqual(pullRequests.map(({ number, body }) => ({ number, body })), [{ number: 1, body: "Revised" }]);
+      assert.match((await status(paths)).stdout, /Pull request: .*\/pull\/1 \| draft waiting for CI/);
+    } finally { await update.close(); }
+  }
 });
 
 for (const restart of [false, true]) {

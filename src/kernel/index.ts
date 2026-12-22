@@ -1,11 +1,11 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, PullRequestResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
-import { applyReport, branchDelivered, copyCommitFinished, pushBranchFinished, reportOutcome } from "./commands/report-outcome.ts";
+import { applyReport, branchDelivered, copyCommitFinished, pullRequestFinished, pushBranchFinished, reportOutcome } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
@@ -18,7 +18,7 @@ export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";
 export type { CreateGoal } from "./commands/task.ts";
-export type { Clock, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
+export type { Clock, Forge, ForgePullRequest, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
 
 export function createKernel(record: RecordStore, options: KernelOptions) {
   let probeId: string | undefined;
@@ -31,7 +31,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     status: (): Status => ({
       goals: record.goalStatuses(), tasks: record.taskStatuses().map(task => {
         const push = record.pushStatus(task.id);
-        return push ? { ...task, push } : task;
+        const pullRequest = record.pullRequestStatus(task.id);
+        return { ...task, ...(push && { push }), ...(pullRequest && { pullRequest }) };
       }), agents: record.agentStatuses(),
       keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
     }),
@@ -82,6 +83,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => branchDelivered(tx, id, delivery, options)),
     pushBranchFinished: (id: string, result: PushResult) =>
       record.transaction(tx => pushBranchFinished(tx, id, result, options)),
+    pullRequestFinished: (id: string, result: PullRequestResult) =>
+      record.transaction(tx => pullRequestFinished(tx, id, result, options)),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()
       ? dispatch(tx, taskId, connected, options) : reject("sandbox-probe-failed")),
     messageSent: (identity: LaunchIdentity, id: string) => record.transaction(tx => messageSent(tx, identity, id, options.clock)),

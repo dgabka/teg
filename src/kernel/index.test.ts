@@ -293,6 +293,27 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
   }
 });
 
+for (const summary of ["Notes about tEg", "Goal: goal-1", "Task: task-1", "Attempt: attempt-1", "Agent: agent-1"]) {
+  for (const local of [false, true]) test(`done report with ${summary} is ${local ? "accepted locally" : "rejected for GitHub"}`, t => {
+    const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1", "copy-1"]);
+    const repository = local ? start.repository : "https://github.com/owner/project.git";
+    assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository } }).ok);
+    assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository }).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const specialist = { agentId: "agent-1", launchNumber: 1 };
+    const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId: "attempt-1", result: "done",
+      summary, commit: "2".repeat(40) } as const;
+    const result = kernel.applyReport(specialist, report);
+    if (local) assert.ok(result.ok);
+    else {
+      assert.deepEqual(result, { ok: false, reason: "pull-request-summary-mentions-teg-or-id" });
+      assert.equal(record.attempt("attempt-1")?.reported, null);
+      assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "copy-commit"));
+      assert.ok(kernel.applyReport(specialist, { ...report, summary: "Improve integration strategy" }).ok);
+    }
+  });
+}
+
 for (const [metadata, reason] of [
   [{ ...acceptableCommit, author: { ...gitIdentity, name: "Someone else" } }, "invalid-commit-identity"],
   [{ ...acceptableCommit, committer: { ...gitIdentity, email: "different@example.invalid" } }, "invalid-commit-identity"],
@@ -385,6 +406,12 @@ for (const scenario of ["local delivered", "local pending", "forge retrying", "f
       assert.deepEqual(next && { id: next.id, commit: next.commit, lastPushed: next.lastPushed },
         { id: "delivery-2", commit: second, lastPushed: first });
       assert.ok(kernel.pushBranchFinished("delivery-2", { status }).ok);
+      const pendingDrafts = () => kernel.pendingEffects().filter(effect => effect.kind === "deliver-pull-request");
+      assert.deepEqual(pendingDrafts().map(({ commit, body }) => ({ commit, body })), [{ commit: first, body: "First change" }]);
+      const pr = { number: 1, nodeId: "PR_1", url: "https://github.com/owner/project/pull/1" };
+      assert.equal(kernel.pullRequestFinished("delivery-2", pr).ok, false);
+      assert.ok(kernel.pullRequestFinished("delivery-1", pr).ok);
+      assert.deepEqual(pendingDrafts().map(({ commit, body }) => ({ commit, body })), [{ commit: second, body: "Second change" }]);
     } else {
       assert.equal(next, undefined);
       assert.equal(kernel.status().tasks[0].push?.state, "stopped");

@@ -4,14 +4,16 @@ import { lstat, mkdir, realpath, unlink } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute } from "node:path";
+import { githubForge } from "../adapters/forge-github/index.ts";
 import { git } from "../adapters/git/index.ts";
 import { rexHost } from "../adapters/host-rex/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
-import type { Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
+import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
+import type { PullRequestDelivery, PullRequestResult } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
@@ -194,6 +196,23 @@ function listenForUser(path: string, kernel: Kernel,
   });
 }
 
+async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Promise<PullRequestResult> {
+  const { repository, branch, baseBranch, title, body } = effect;
+  const expectedDraft = (pr: { open: boolean; draft: boolean; baseBranch: string }) =>
+    pr.open && pr.draft && pr.baseBranch === baseBranch;
+  const conflict = { error: "Pull request is not an open draft targeting the recorded base branch" };
+  // Always look up the head again: the previous call may have created the draft before failing.
+  const existing = await forge.findPullRequest({ repository, branch });
+  if (existing && "error" in existing) return existing;
+  if (existing && !expectedDraft(existing)) return conflict;
+  const pr = existing === null ? await forge.openDraft({ repository, branch, baseBranch, title, body })
+    : existing.body !== body ? await forge.updateDescription({ repository, number: existing.number, body }) : existing;
+  if ("error" in pr) return pr;
+  if (!expectedDraft(pr)) return conflict;
+  const { number, nodeId, url } = pr;
+  return { number, nodeId, url };
+}
+
 type DaemonOptions = Pick<KernelOptions, "home"> &
   Partial<Pick<KernelOptions, "clock" | "newId">> &
   (Pick<KernelOptions, "roles" | "userCheckouts" | "forges"> | { roles?: never; userCheckouts?: never; forges?: never; root?: string }) & {
@@ -205,6 +224,7 @@ type DaemonOptions = Pick<KernelOptions, "home"> &
   host: Host;
   sandbox?: Sandbox;
   modelLogin?: ModelLogin;
+  forge?: Forge;
   piProfile?: string;
 };
 
@@ -218,6 +238,7 @@ export async function startDaemon(options: DaemonOptions) {
   const { roles, userCheckouts, forges } = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
     piProfile ? [agents, piProfile] : [agents]);
   const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
+  const forge = options.forge ?? githubForge();
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
@@ -248,6 +269,7 @@ export async function startDaemon(options: DaemonOptions) {
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
         const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
+          effect.kind === "deliver-pull-request" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
@@ -320,6 +342,9 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.pushBranchFinished(effect.id, await git.pushBranch({ ...effect, kernelDir }));
               break;
             }
+            case "deliver-pull-request":
+              result = kernel.pullRequestFinished(effect.id, await deliverPullRequest(forge, effect));
+              break;
             case "retire-agent": {
               const { agentId } = effect;
               if (!effect.blockClosed) {

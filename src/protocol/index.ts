@@ -48,7 +48,8 @@ export const modelCombination = Type.Object({
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
-  Type.Literal("invalid-title"), Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
+  Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
+  Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
   Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
@@ -92,6 +93,11 @@ const baseMessages = {
       push: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
         state: Type.Union([Type.Literal("pending"), Type.Literal("pushed"), Type.Literal("retrying"), Type.Literal("stopped")]),
       }, exact)),
+      pullRequest: Type.Optional(Type.Union([
+        Type.Object({ state: Type.Literal("pending") }, exact),
+        Type.Object({ state: Type.Literal("draft"), url: Type.String() }, exact),
+        Type.Object({ state: Type.Union([Type.Literal("retrying"), Type.Literal("stopped")]), error: Type.String() }, exact),
+      ])),
     }, exact)),
     agents: Type.Array(Type.Object({
       ...identitySchema.properties, roleKind,
@@ -146,7 +152,7 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
-const { push: _push, ...chiefTask } = status.tasks.items.properties;
+const { push: _push, pullRequest: _pullRequest, ...chiefTask } = status.tasks.items.properties;
 export const messages = {
   ...baseMessages,
   listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals") }, exact),
