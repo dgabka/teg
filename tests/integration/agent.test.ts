@@ -157,6 +157,62 @@ test("visible Chief reads the Checkout, cannot write repositories and renews its
   } finally { await daemon.close(); }
 });
 
+function scriptedLogin(baseUrl: string) {
+  return fakeModelLogin(async ({ agentDirs: [dir] }) => {
+    const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+    const expires = Date.now() + 3_600_000;
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
+      type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
+    } }), { mode: 0o600 });
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl } } }));
+    await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
+    return { expires };
+  }).modelLogin;
+}
+
+test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at the default branch head", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const { source, author, first } = await bareRepository(paths.home);
+  fixtureGit(author, "remote", "add", "origin", source);
+  const endpoint = await startScriptedModel([{ tool: "list_goals", args: {} }, { tool: "create_goal", args: {
+    title: "Update file", role: "engineer", instructions: "Edit file.txt", repository: { address: author, branch: "fix/file" },
+  } }, "Created", "Working"]);
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, userCheckouts: [author],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  try {
+    const record = openRecord(paths.record);
+    const [chief] = record.agentStatuses();
+    record.close();
+    const deadline = Date.now() + 12000;
+    while (daemon.agent(chief.agentId)?.state !== "idle" && Date.now() < deadline) await delay(50);
+    await rex.submitPrompt(session, daemon.agent(chief.agentId)!.blockId!, "Please update the file");
+    while (!endpoint.requests[3]?.body && Date.now() < deadline) await delay(50);
+    assert.equal(endpoint.requests.length, 4);
+    assert.match(endpoint.requests[0].body, /Please update the file/);
+    const inputs = endpoint.requests.map(request => JSON.parse(request.body).input);
+    const output = (index: number) => JSON.parse(inputs[index].filter((item: { type: string }) => item.type === "function_call_output").at(-1).output);
+    assert.deepEqual(output(1).roles, ["engineer"]);
+    const { goalId, taskId } = output(2);
+    assert.match(JSON.stringify(inputs[3]), /Edit file.txt/);
+    const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+    assert.ok(stdout.includes(`${goalId}: open | Title: Update file | Task: ${taskId}`), stdout);
+    const task = daemon.task(taskId)!;
+    const specialist = daemon.agent(daemon.attempt(task.attemptId!)!.agentId)!;
+    assert.equal(specialist.roleKind, "specialist");
+    assert.equal(fixtureGit(specialist.spec.workspace!.path, "rev-parse", "HEAD"), first);
+  } finally { await daemon.close(); }
+});
+
 test("a configured Specialist loads its extension without exposing the rest of the home", {
   timeout: 20_000, skip: linux,
 }, async t => {
@@ -196,17 +252,7 @@ test("a configured Specialist loads its extension without exposing the rest of t
     name: "reviewer", kind: "specialist", instructions: "specialist.md", extensions: [extension],
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" },
   }] }));
-  const { modelLogin } = fakeModelLogin(async ({ agentDirs: [dir] }) => {
-    const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
-    const expires = Date.now() + 3_600_000;
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
-      type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
-    } }), { mode: 0o600 });
-    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl: endpoint.url } } }));
-    await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
-    return { expires };
-  });
+  const modelLogin = scriptedLogin(endpoint.url);
   const daemon = await startDaemon({ ...paths, root: paths.home, recordPath: paths.record, modelLogin, host: { ...rex.host,
     createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
       'log=$1; shift; exec "$@" 2>"$log"', "sh", paths.agentLog, ...request.command] }),

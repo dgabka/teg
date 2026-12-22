@@ -27,6 +27,62 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   return { record, roles, kernel };
 }
 
+test("Chief replays a Goal after relaunch with the original IDs and no second creation", t => {
+  const { kernel, roles, record } = setup(t, [...launchIds, "task-1", "probe-2", "effect-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = record.agent("agent-1")!;
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "old").ok);
+  assert.ok(kernel.hello(chief).ok);
+  const command = { version: 1, kind: "create-goal", sequence: 1, ...plan } as const;
+  const created = { ok: true, value: { goalId: "goal-1", taskId: "task-1" } };
+  assert.deepEqual(kernel.applyReport(chief, command), created);
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const relaunched = record.agent(chief.agentId)!;
+  assert.equal(relaunched.launchNumber, 2);
+  assert.deepEqual(kernel.applyReport(relaunched, command), created);
+  assert.equal(kernel.applyReport(relaunched, { ...command, title: "Different" }).ok, false);
+  assert.equal(kernel.status().goals.length, 1);
+});
+
+test("Chief and Specialists cannot exchange commands; refused Goals leave no trace", t => {
+  const { kernel, roles, record } = setup(t, [...launchIds, "agent-2", "b11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.launch({ role: "engineer" }).ok);
+  const chief = record.agent("agent-1")!;
+  const specialist = record.agent("agent-2")!;
+  const before = record.events();
+  const command = { version: 1, kind: "create-goal", sequence: 1, ...plan } as const;
+  assert.equal(kernel.applyReport(specialist, command).ok, false);
+  assert.equal(kernel.listGoals(specialist).ok, false);
+  assert.equal(kernel.applyReport(chief, { version: 1, kind: "report-outcome", sequence: 1,
+    attemptId: "attempt", result: "done", summary: "Done" }).ok, false);
+  for (const invalid of [{ role: "lead" }, { role: "unknown" }, { title: "Fix Teg" }, { instructions: "\\".repeat(9000) },
+    { repository: { address: "../relative", branch: "fix/file" } }, { repository: { address: "/checkout", branch: "teg/change" } }]) {
+    assert.equal(kernel.applyReport(chief, { ...command, ...invalid }, { source: "/checkout", repository: "/origin" }).ok, false);
+  }
+  assert.deepEqual(record.events(), before);
+  assert.deepEqual(kernel.status().goals, []);
+  assert.deepEqual(kernel.status().tasks, []);
+});
+
+test("Chief reads Specialist Roles and complete Goal/Task pairs within one frame", t => {
+  const { kernel, roles, record } = setup(t, [...launchIds, "task-1", "task-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.createGoal(plan).ok);
+  assert.ok(kernel.createGoal({ ...plan, title: "ż".repeat(8100) }).ok);
+  const reply = kernel.listGoals(record.agent("agent-1")!);
+  assert.ok(reply.ok);
+  assert.deepEqual(reply.value.roles, ["engineer"]);
+  assert.equal(reply.value.truncated, true);
+  assert.deepEqual(reply.value.goals, [{ ...kernel.status().goals[0], task: kernel.status().tasks[0], summary: null }]);
+  assert.ok(Buffer.byteLength(JSON.stringify(reply.value)) <= 16384);
+});
+
 test("startup keeps a connected Chief and replaces only a disconnected launch", t => {
   const { kernel, roles, record } = setup(t, [...launchIds, "probe-2", "probe-3", "effect-2"]);
   roles.set("lead", { kind: "chief", env: {} });
@@ -205,8 +261,9 @@ test("checkout completion records the resolved start and base once before dispat
 });
 
 test("a repository Goal becomes ready only when its accepted branch delivery is recorded", t => {
-  const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
-    "workspace-1", "attempt-1", "message-1", "copy-1", "delivery-1", "task-2", "fetch-2"]);
+  const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
+    "workspace-1", "attempt-1", "message-1", "copy-1", "delivery-1",
+    "chief", "b11a1b37-7cea-4f4a-9a05-de7df8010303", "chief-launch", "task-2", "fetch-2"]);
   const branch = "fix/integration-tests";
   const repository = "/source";
   const gitDir = "/checkouts/source.git";
@@ -237,9 +294,15 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
   assert.deepEqual(kernel.status().goals, [{ ...goal, state: "ready", resultCommit: accepted, delivery: { branch, checkout: gitDir } }]);
   assert.deepEqual(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }), { ok: false, reason: "branch-in-use" });
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = record.agent("chief")!;
   const events = record.events();
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
   const ready = kernel.status();
+  const listed = kernel.listGoals(chief);
+  assert.ok(listed.ok);
+  assert.deepEqual(listed.value.goals, [{ ...ready.goals[0], task: ready.tasks[0], summary: "Fixed" }]);
   const pending = record.pendingEffects();
   assert.deepEqual(kernel.acceptGoal({ goalId: goal.id, commit }), { ok: false, reason: "commit-mismatch" });
   assert.deepEqual(kernel.acceptGoal({ goalId: goal.id }), { ok: false, reason: "commit-required" });
@@ -248,6 +311,9 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.deepEqual(record.pendingEffects(), pending);
   assert.ok(kernel.acceptGoal({ goalId: goal.id, commit: accepted }).ok);
   assert.deepEqual(kernel.status().goals, [{ ...ready.goals[0], state: "accepted" }]);
+  const afterAcceptance = kernel.listGoals(chief);
+  assert.ok(afterAcceptance.ok);
+  assert.deepEqual(afterAcceptance.value.goals, []);
   assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }).ok);
 });
 

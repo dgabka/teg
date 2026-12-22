@@ -1,4 +1,5 @@
-import type { AcceptGoalRequest, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
+import { maxFrameBytes, version } from "../protocol/index.ts";
+import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
@@ -10,6 +11,7 @@ import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-pr
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateGoal } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
+import type { Git } from "./ports.ts";
 
 export { parseConfiguration } from "./configuration.ts";
 export { minimumValidityMs } from "./commands/model-token.ts";
@@ -30,6 +32,27 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       goals: record.goalStatuses(), tasks: record.taskStatuses(), agents: record.agentStatuses(),
       keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
     }),
+    listGoals({ agentId, launchNumber }: LaunchIdentity) {
+      const agent = record.agent(agentId);
+      if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
+      if (agent.roleKind !== "chief") return reject("invalid-message");
+      const reply: GoalsReply = { version, kind: "goals-reply", roles: [], goals: [], truncated: false };
+      const tooLarge = () => Buffer.byteLength(JSON.stringify(reply)) > maxFrameBytes;
+      for (const [name, role] of options.roles) {
+        if (role.kind && role.kind !== "specialist") continue;
+        reply.roles.push(name);
+        if (tooLarge()) { reply.roles.pop(); reply.truncated = true; break; }
+      }
+      const tasks = new Map(record.taskStatuses().map(task => [task.id, task]));
+      for (const goal of record.goalStatuses()) {
+        if (goal.state === "accepted") continue;
+        const task = tasks.get(goal.taskId)!;
+        const summary = task.attemptId ? record.attempt(task.attemptId)?.reported?.summary ?? null : null;
+        reply.goals.push({ ...goal, state: goal.state, task, summary });
+        if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
+      }
+      return ok(reply);
+    },
     launchesAllowed,
     requestSandboxProbe() {
       const intent = record.transaction(tx => requestSandboxProbe(tx, options.clock, options.newId));
@@ -47,8 +70,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     checkoutFinished: (id: string, result: CheckoutResult) => record.transaction(tx => checkoutFinished(tx, id, result, options)),
     reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) =>
       record.transaction(tx => reportOutcome(tx, identity, input, options)),
-    applyReport: (identity: LaunchIdentity, input: JournalReport) =>
-      record.transaction(tx => applyReport(tx, identity, input, options)),
+    applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: Awaited<ReturnType<Git["identify"]>>) =>
+      record.transaction(tx => applyReport(tx, identity, input, options, identified)),
     copyCommitFinished: (id: string, result: CopyCommitResult) =>
       record.transaction(tx => copyCommitFinished(tx, id, result, options)),
     branchDelivered: (id: string, delivery: BranchDelivery) =>

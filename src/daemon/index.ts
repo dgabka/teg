@@ -68,13 +68,20 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
       // An Agent can reply before the write callback has recorded the send.
       await connection.delivery;
       if (socket.destroyed) return;
-      if (command.kind === "report-outcome") {
-        const result = kernel.applyReport(connection.identity, command);
-        if (!result.ok && result.reason === "launch-mismatch") { reject(result.reason); return; }
-        // Confirm the committed command, not the result of its copy-commit effect.
+      if (command.kind === "list-goals") {
+        const reply = kernel.listGoals(connection.identity);
+        if (!reply.ok) { reject(reply.reason); return; }
+        socket.write(encode(reply.value));
+      } else if (command.kind !== "message-ack") {
+        const identified = result.value === "chief" && command.kind === "create-goal" && command.repository
+          ? await git.identify(command.repository.address) : undefined;
+        if (socket.destroyed) return;
+        const applied = kernel.applyReport(connection.identity, command, identified);
+        if (!applied.ok && applied.reason === "launch-mismatch") { reject(applied.reason); return; }
+        // Confirm the committed command, not its effects.
         socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
-          ...(result.ok ? { status: "applied" } : { status: "rejected", reason: result.reason }) }));
-        if (result.ok) requestEffects();
+          ...(applied.ok ? { status: "applied", result: applied.value } : { status: "rejected", reason: applied.reason }) }));
+        if (applied.ok) requestEffects();
       } else {
         const result = kernel.acknowledgeMessage(connection.identity, command.id);
         if (!result.ok) { reject(result.reason); return; }

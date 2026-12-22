@@ -3,10 +3,10 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema,
-  launchEnv, lines, messages, receive, reportOutcome, sameLaunch, validate, version,
+  agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, helloResponse, identitySchema, journalReport,
+  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, sameLaunch, validate, version,
 } from "../protocol/index.ts";
-import type { JournalReport, ReportOutcome, ReportReceipt } from "../protocol/index.ts";
+import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
 const customType = "teg-task";
 const reportType = "teg-report";
@@ -18,7 +18,7 @@ type Pi = {
   on(event: "session_before_compact", handler: () => { cancel: true }): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
-    name: string; label: string; description: string; parameters: typeof reportOutcome;
+    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -70,7 +70,7 @@ async function* reportEntries(file: string | undefined) {
     if (!line.includes(reportType)) continue;
     const entry = JSON.parse(line);
     if (entry.type !== "custom") continue;
-    if (entry.customType === reportType) yield validate(messages.reportOutcome, entry.data);
+    if (entry.customType === reportType) yield validate(journalReport, entry.data);
     if (entry.customType === receiptType) yield validate(messages.reportReceipt, entry.data);
   }
 }
@@ -109,13 +109,35 @@ export default async function teg(pi: Pi) {
     console.error(`Teg: kernel acknowledged ${reply.agentId} launch ${reply.launchNumber}`);
     pi.on("session_before_compact", () => ({ cancel: true }));
     pi.on("session_shutdown", () => stop.abort());
-    let submit: ((outcome: ReportOutcome) => Promise<void>) | undefined;
+    type Submission<T> = T extends JournalReport ? Omit<T, "sequence" | "version"> : never;
+    let submit: ((command: Submission<JournalReport>) => Promise<Extract<ReportReceipt, { status: "applied" }>>) | undefined;
+    let query: (() => Promise<GoalsReply>) | undefined;
+    if (reply.roleKind === "chief") {
+      pi.registerTool({ name: "create_goal", label: "Create Goal", parameters: chiefGoal,
+        description: "Create a Goal with one Task for a Specialist. For repository work give an absolute Checkout path " +
+          "or remote address and a new branch in repository style. Use the pull request title as the Goal title.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          const receipt = await submit({ kind: "create-goal", ...validate(chiefGoal, input) });
+          if (!receipt.result) throw new Error("Missing Goal and Task IDs");
+          return { content: [{ type: "text", text: JSON.stringify(receipt.result) }] };
+        },
+      });
+      pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
+        description: "List open and ready Goals, their Tasks, results and delivery, and configured Specialist Roles.",
+        async execute(_id, input) {
+          validate(listGoals, input);
+          if (!query) throw new Error("No Teg Conversation is open");
+          return { content: [{ type: "text", text: JSON.stringify(await query()) }] };
+        },
+      });
+    }
     if (reply.roleKind === "specialist") pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
       description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done.",
       parameters: reportOutcome,
       async execute(_id, input) {
         if (!submit) throw new Error("No Teg Conversation is open");
-        await submit(validate(reportOutcome, input));
+        await submit({ kind: "report-outcome", ...validate(reportOutcome, input) });
         return { content: [{ type: "text", text: "Task outcome applied by the kernel." }] };
       },
     });
@@ -124,7 +146,7 @@ export default async function teg(pi: Pi) {
       const pending = new Map<number, JournalReport>();
       const loaded = (async () => {
         for await (const entry of reportEntries(sessionManager.getSessionFile())) {
-          if (entry.kind === "report-outcome") {
+          if (entry.kind !== "report-receipt") {
             sequence = Math.max(sequence, entry.sequence);
             pending.set(entry.sequence, entry);
           } else pending.delete(entry.sequence);
@@ -135,21 +157,40 @@ export default async function teg(pi: Pi) {
       });
       void reporting.catch(error => { if (!signal.aborted) fail(error); });
       const waiters = new Map<number, (receipt: ReportReceipt) => void>();
-      submit = async outcome => {
+      const queries: ((reply: GoalsReply) => void)[] = [];
+      query = async () => {
+        await reporting;
+        signal.throwIfAborted();
+        const response = Promise.withResolvers<GoalsReply>();
+        const disconnected = () => response.reject(new Error("Teg channel closed before the Goals reply"));
+        signal.addEventListener("abort", disconnected, { once: true });
+        try {
+          queries.push(response.resolve);
+          const [, reply] = await Promise.all([send({ version, kind: "list-goals" }), response.promise]);
+          return reply;
+        } finally { signal.removeEventListener("abort", disconnected); }
+      };
+      submit = async command => {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
-        const disconnected = () => receipt.reject(new Error("Teg channel closed before the outcome receipt"));
+        const subject = command.kind === "create-goal" ? "Goal" : "outcome";
+        const disconnected = () => receipt.reject(new Error(`Teg channel closed before the ${subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
         let ownSequence: number | undefined;
         reporting = reporting.then(async () => {
           signal.throwIfAborted();
-          const report = validate(messages.reportOutcome, { ...outcome, version, kind: "report-outcome", sequence: ++sequence });
+          const report = validate(journalReport, { ...command, version, sequence: sequence + 1 });
+          if (Buffer.byteLength(JSON.stringify(report)) > maxFrameBytes) {
+            receipt.reject(new Error("Command too large for a Teg message"));
+            return;
+          }
+          sequence = report.sequence;
           pi.appendEntry(reportType, report);
           // Pi can buffer Conversation entries before its first write.
           for (;;) {
             let persisted = false;
             for await (const entry of reportEntries(sessionManager.getSessionFile())) {
-              if (entry.kind === "report-outcome" && entry.sequence === sequence) { persisted = true; break; }
+              if (entry.kind !== "report-receipt" && entry.sequence === sequence) { persisted = true; break; }
             }
             if (persisted) break;
             await delay(50, undefined, { signal });
@@ -161,7 +202,10 @@ export default async function teg(pi: Pi) {
         });
         try {
           const [, verdict] = await Promise.all([reporting, receipt.promise]);
-          if (verdict.status === "rejected") throw new Error(`Task outcome rejected: ${verdict.reason}`);
+          if (verdict.status === "rejected") {
+            throw new Error(`${command.kind === "create-goal" ? "Goal" : "Task outcome"} rejected: ${verdict.reason}`);
+          }
+          return verdict;
         } finally {
           signal.removeEventListener("abort", disconnected);
           if (ownSequence !== undefined) waiters.delete(ownSequence);
@@ -174,6 +218,10 @@ export default async function teg(pi: Pi) {
         for await (const line of reader) {
           const message = decode(agentDelivery, line);
           if (message.kind === "reject") throw new Error(`Message rejected: ${message.reason}`);
+          if (message.kind === "goals-reply") {
+            queries.shift()?.(message);
+            continue;
+          }
           if (message.kind === "report-receipt") {
             if (pending.delete(message.sequence)) pi.appendEntry(receiptType, message);
             waiters.get(message.sequence)?.(message);

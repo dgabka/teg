@@ -49,14 +49,22 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
   Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
-export const messages = {
+const goalIds = Type.Object({ goalId: id, taskId: id }, exact);
+const goalFields = { title: Type.String(), role: id, instructions: Type.String() };
+const repositoryFields = { address: Type.String({ pattern: "^[^\\u0000]+$" }), branch: Type.String() };
+export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(Type.Object({
+  ...repositoryFields, address: Type.String({ pattern: "^(?:/|[^/\\u0000]+:)[^\\u0000]+$" }),
+}, exact)) }, exact);
+export const listGoals = Type.Object({}, exact);
+const baseMessages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
-    title: Type.String(), role: id, instructions: Type.String(),
-    repository: Type.Optional(Type.Object({ address: Type.String({ pattern: "^[^\\u0000]+$" }),
-      branch: Type.String(), startCommit: Type.Optional(commitId) }, exact)),
+    ...goalFields, repository: Type.Optional(Type.Object({ ...repositoryFields, startCommit: Type.Optional(commitId) }, exact)),
   }, exact),
-  goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), goalId: id, taskId: id }, exact),
+  chiefCreateGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
+    sequence, ...chiefGoal.properties,
+  }, exact),
+  goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), ...goalIds.properties }, exact),
   acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
     commit: Type.Optional(commitId) }, exact),
   goalAccepted: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-accepted"), goalId: id }, exact),
@@ -118,11 +126,24 @@ export const messages = {
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
   reportReceipt: Type.Union([
-    Type.Object({ ...receipt, status: Type.Literal("applied") }, exact),
+    Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(goalIds) }, exact),
     Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
   ]),
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
+const status = baseMessages.statusReply.properties;
+export const messages = {
+  ...baseMessages,
+  listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals") }, exact),
+  goalsReply: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goals-reply"),
+    roles: Type.Array(Type.String()), truncated: Type.Boolean(),
+    goals: Type.Array(Type.Object({ ...status.goals.items.properties,
+      state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
+      task: status.tasks.items, summary: Type.Union([Type.String(), Type.Null()]),
+    }, exact)),
+  }, exact),
+};
+export type GoalsReply = Static<typeof messages.goalsReply>;
 export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal]);
 export const acceptGoalResponse = Type.Union([messages.goalAccepted, messages.rejection]);
 export type AcceptGoalRequest = Omit<Static<typeof messages.acceptGoal>, "kind" | "version">;
@@ -131,10 +152,11 @@ export const createGoalResponse = Type.Union([messages.goalCreated, messages.rej
 export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" | "version">;
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
-export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.rejection]);
-export const agentCommand = Type.Union([messages.messageAck, messages.reportOutcome]);
+export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.goalsReply, messages.rejection]);
+export const journalReport = Type.Union([messages.reportOutcome, messages.chiefCreateGoal]);
+export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, journalReport]);
 export type ReportOutcome = Static<typeof reportOutcome>;
-export type JournalReport = Static<typeof messages.reportOutcome>;
+export type JournalReport = Static<typeof journalReport>;
 export type ReportReceipt = Static<typeof messages.reportReceipt>;
 export type TaskMessage = Static<typeof messages.taskMessage>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;

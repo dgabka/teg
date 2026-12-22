@@ -12,22 +12,49 @@ import { channelEnv, encode, launchEnv, lines, messages, receive } from "../prot
 const extension = new URL("./index.ts", import.meta.url).href;
 const identity = { agentId: "bun-agent", launchNumber: 3 };
 
-test("Chief does not register the Specialist outcome tool", { timeout: 5000 }, async t => {
+test("Chief replays unconfirmed creation, returns IDs and reads Goals without journaling the query", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "teg-chief-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "conversation.jsonl");
+  const input = { title: "Plan", role: "engineer", instructions: "Make a plan" };
+  const command = { version: 1, kind: "create-goal", sequence: 1, ...input };
+  await writeFile(file, encode({ type: "custom", customType: "teg-report", data: command }));
   const child = spawn("bun", ["--eval", `
     import teg from ${JSON.stringify(extension)};
-    await teg({ on() {}, registerTool(tool) {
-      if (tool.name === "report_task_outcome") throw new Error("Specialist tool registered for Chief");
-    } });
+    import { appendFileSync } from "node:fs";
+    const handlers = {}, tools = {}, file = ${JSON.stringify(file)};
+    await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: t => { tools[t.name] = t; },
+      appendEntry: (customType, data) => appendFileSync(file, JSON.stringify({ type: "custom", customType, data }) + "\\n") });
+    if (tools.report_task_outcome) throw new Error("Specialist tool registered for Chief");
+    handlers.session_start({}, { sessionManager: { getSessionFile: () => file } });
+    const input = ${JSON.stringify(input)};
+    await tools.create_goal.execute("large", { ...input, instructions: "x".repeat(20000) }).then(
+      () => { throw new Error("oversized command accepted"); }, () => {});
+    console.log((await tools.create_goal.execute("create", input)).content[0].text);
+    console.log((await tools.list_goals.execute("list", {})).content[0].text);
   `], {
     env: { ...process.env, [channelEnv]: "3", [launchEnv]: JSON.stringify(identity) },
-    stdio: ["ignore", "ignore", "inherit", "pipe"], signal: t.signal,
+    stdio: ["ignore", "pipe", "inherit", "pipe"], signal: t.signal,
   });
   const closed = once(child, "close");
   const channel = child.stdio[3];
   assert.ok(channel instanceof Duplex);
-  await receive(messages.hello, lines(channel));
-  channel.end(encode({ version: 1, kind: "hello-reply", roleKind: "chief", ...identity }));
+  const reader = lines(channel);
+  const output = lines(child.stdout!);
+  await receive(messages.hello, reader);
+  channel.write(encode({ version: 1, kind: "hello-reply", roleKind: "chief", ...identity }));
+  for (const sequence of [1, 2]) {
+    assert.deepEqual(await receive(messages.chiefCreateGoal, reader), { ...command, sequence });
+    channel.write(encode({ version: 1, kind: "report-receipt", sequence, status: "applied",
+      result: { goalId: `g${sequence}`, taskId: `t${sequence}` } }));
+  }
+  assert.deepEqual(JSON.parse((await output.next()).value), { goalId: "g2", taskId: "t2" });
+  await receive(messages.listGoals, reader);
+  const reply = { version: 1, kind: "goals-reply", goals: [], roles: ["engineer"], truncated: false };
+  channel.end(encode(reply));
+  assert.deepEqual(JSON.parse((await output.next()).value), reply);
   assert.deepEqual(await closed, [0, null]);
+  assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 4);
 });
 
 test("the extension delivers fragmented Tasks exactly and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {

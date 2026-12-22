@@ -18,6 +18,7 @@ import { taskLaunchFailures } from "./migrations/012-task-launch-failures.ts";
 import { goals } from "./migrations/013-goals.ts";
 import { taskBase } from "./migrations/014-task-base.ts";
 import { goalAcceptance } from "./migrations/015-goal-acceptance.ts";
+import { reportGoal } from "./migrations/016-report-goal.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -204,12 +205,14 @@ export function openRecord(path: string) {
         .get(agentId)?.sequence as number | undefined;
     },
     appliedReport(agentId: string, sequence: number) {
-      const row = db.prepare("SELECT report FROM applied_reports WHERE agent_id = ? AND sequence = ?").get(agentId, sequence);
-      if (row) return JSON.parse(row.report as string) as JournalReport;
+      const row = db.prepare(`SELECT r.report, g.id AS goalId, g.task_id AS taskId FROM applied_reports r
+        LEFT JOIN goals g ON g.id = r.goal_id WHERE r.agent_id = ? AND r.sequence = ?`).get(agentId, sequence);
+      if (row) return { report: JSON.parse(row.report as string) as JournalReport,
+        result: row.goalId === null ? undefined : { goalId: row.goalId as string, taskId: row.taskId as string } };
     },
-    recordAppliedReport(agentId: string, report: JournalReport) {
-      db.prepare("INSERT INTO applied_reports (agent_id, sequence, report) VALUES (?, ?, ?)")
-        .run(agentId, report.sequence, JSON.stringify(report));
+    recordAppliedReport(agentId: string, report: JournalReport, goalId?: string) {
+      db.prepare("INSERT INTO applied_reports (agent_id, sequence, report, goal_id) VALUES (?, ?, ?, ?)")
+        .run(agentId, report.sequence, JSON.stringify(report), goalId ?? null);
     },
     setReported(attemptId: string, report: OutcomeReport) {
       db.prepare("UPDATE attempts SET reported = ? WHERE id = ?").run(JSON.stringify(report), attemptId);
@@ -390,8 +393,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 13) db.exec(taskBase);
       if (typeof version === "number" && version >= 0 && version <= 14) {
         db.exec(goalAcceptance);
+      }
+      if (typeof version === "number" && version >= 0 && version <= 15) {
+        db.exec(reportGoal);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 15) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 16) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");

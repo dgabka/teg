@@ -1,26 +1,38 @@
 import { isDeepStrictEqual } from "node:util";
-import { messages, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
+import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts";
+import type { Git } from "../ports.ts";
+import { createGoal } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 
-function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity) {
+function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "specialist" = "specialist") {
   const agent = tx.agent(agentId);
   if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
-  return agent.roleKind === "specialist" ? ok(undefined) : reject("invalid-message");
+  return agent.roleKind === role ? ok(undefined) : reject("invalid-message");
 }
 
-export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions) {
-  const caller = authorize(tx, identity);
-  if (!caller.ok) return caller;
-  try { validate(messages.reportOutcome, input); }
+export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions,
+  identified?: Awaited<ReturnType<Git["identify"]>>) {
+  try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
+  const caller = authorize(tx, identity, input.kind === "create-goal" ? "chief" : "specialist");
+  if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
-  if (previous) return isDeepStrictEqual(previous, input) ? ok(undefined) : reject("invalid-message");
+  if (previous) return isDeepStrictEqual(previous.report, input) ? ok(previous.result) : reject("invalid-message");
   // Rejected entries may leave gaps; only exact replays can go backwards.
   if (input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return reject("invalid-message");
+  if (input.kind === "create-goal") {
+    const { title, role, instructions, repository } = input;
+    if (repository && !identified) return reject("invalid-message");
+    const result = createGoal(tx, { title, role, instructions, repository: repository && identified && {
+      source: repository.address, branch: repository.branch, ...identified,
+    } }, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId);
+    return result;
+  }
   const { version: _, kind: _kind, sequence: _sequence, ...outcome } = input;
   const result = recordOutcome(tx, agentId, outcome, options);
   if (result.ok) tx.recordAppliedReport(agentId, input);
