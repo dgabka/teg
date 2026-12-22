@@ -9,7 +9,7 @@ import { maxFrameBytes, maxLaunchFrameBytes } from "../protocol/index.ts";
 const configurationBudget = maxLaunchFrameBytes - maxFrameBytes;
 
 export async function loadConfiguration(file: string, protectedDirectories: readonly string[]):
-  Promise<Pick<KernelOptions, "roles" | "userCheckouts">> {
+  Promise<Pick<KernelOptions, "roles" | "userCheckouts" | "forges">> {
   const directory = dirname(file);
   async function at<T>(field: string, operation: () => T | Promise<T>): Promise<T> {
     try { return await operation(); }
@@ -49,5 +49,5 @@ export async function loadConfiguration(file: string, protectedDirectories: read
     }
     return [name, configured] as const;
   })));
-  return { roles, userCheckouts };
+  return { roles, userCheckouts, forges: config.forges };
 }

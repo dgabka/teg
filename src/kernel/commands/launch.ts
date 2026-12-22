@@ -15,6 +15,7 @@ export type KernelOptions = {
   roles: ReadonlyMap<string, Role>;
   home: string;
   userCheckouts?: readonly string[];
+  forges?: readonly { host: string; kind?: "github"; mirrorOnly?: boolean }[];
   piProfile?: string;
   agentsDirectory: string;
   clock: Clock;

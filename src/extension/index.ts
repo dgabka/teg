@@ -116,7 +116,8 @@ export default async function teg(pi: Pi) {
     if (reply.roleKind === "chief") {
       pi.registerTool({ name: "create_goal", label: "Create Goal", parameters: chiefGoal,
         description: "Create a Goal with one Task for a Specialist. For repository work give an absolute Checkout path " +
-          "or remote address and a new branch in repository style. Use the pull request title as the Goal title.",
+          "or remote address and a new branch in repository style. Use the pull request title as the Goal title. " +
+          "Set repository.keepLocal when the user wants a local branch instead of forge delivery.",
         async execute(_id, input) {
           if (!submit) throw new Error("No Teg Conversation is open");
           const receipt = await submit({ kind: "create-goal", ...validate(chiefGoal, input) });

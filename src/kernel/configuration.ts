@@ -5,8 +5,14 @@ import { messages, modelCombination } from "../protocol/index.ts";
 const exact = { additionalProperties: false };
 const { extensions, mcpServers, confinement } = messages.launchSpec.properties;
 const path = Type.String({ pattern: "^[^\\u0000]+$" });
+const forge = Type.Object({
+  host: Type.String({ pattern: "^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$" }),
+  kind: Type.Optional(Type.Literal("github")),
+  mirrorOnly: Type.Optional(Type.Boolean()),
+}, exact);
 const configuration = Type.Object({
   checkouts: Type.Array(path),
+  forges: Type.Optional(Type.Array(forge)),
   roles: Type.Array(Type.Object({
     name: Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" }),
     kind: Type.Union([Type.Literal("specialist"), Type.Literal("chief")]),
@@ -38,5 +44,14 @@ export function parseConfiguration(json: string) {
     }
   }
   if (!hasChief) throw new Error("/roles: Expected one Role of kind chief");
+  const hosts = new Set<string>();
+  for (const [i, forge] of (value.forges ?? []).entries()) {
+    const host = forge.host.toLowerCase();
+    if (hosts.has(host)) throw new Error(`/forges/${i}/host: Duplicate forge host`);
+    if (host !== "github.com" && !forge.kind && !forge.mirrorOnly) {
+      throw new Error(`/forges/${i}/kind: Expected a forge kind unless the host is mirror-only`);
+    }
+    hosts.add(host);
+  }
   return value;
 }

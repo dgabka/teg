@@ -16,7 +16,8 @@ test("Chief replays unconfirmed creation, returns IDs and reads Goals without jo
   const root = await mkdtemp(join(tmpdir(), "teg-chief-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "conversation.jsonl");
-  const input = { title: "Plan", role: "engineer", instructions: "Make a plan" };
+  const input = { title: "Plan", role: "engineer", instructions: "Make a plan",
+    repository: { address: "https://github.com/owner/project.git", branch: "fix/file", keepLocal: true } };
   const command = { version: 1, kind: "create-goal", sequence: 1, ...input };
   await writeFile(file, encode({ type: "custom", customType: "teg-report", data: command }));
   const child = spawn("bun", ["--eval", `

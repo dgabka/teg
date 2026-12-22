@@ -1,5 +1,5 @@
 import type { CheckoutError, LaunchSpec } from "../protocol/index.ts";
-import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 
 export interface Sandbox {
   runtimeVersion(): string | null;
@@ -23,6 +23,7 @@ export interface Git {
   removeWorkspace(workspace: Workspace): Promise<WorkspaceRemoval>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
   deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery>;
+  pushBranch(request: PushBranch & { kernelDir: string }): Promise<PushResult>;
 }
 
 export interface ModelLogin {

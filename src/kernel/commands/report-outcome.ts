@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
-import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
 import { createGoal, mentionsTeg, sendBackTask } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
@@ -29,7 +29,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     const { title, role, instructions, repository } = input;
     if (repository && !identified) return reject("invalid-message");
     const result = createGoal(tx, { title, role, instructions, repository: repository && identified && {
-      source: repository.address, branch: repository.branch, ...identified,
+      source: repository.address, branch: repository.branch, keepLocal: repository.keepLocal, ...identified,
     } }, options);
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId);
     return result;
@@ -78,12 +78,16 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
   requestChiefNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
     : `Attempt reported ${result}: ${report.summary}`, options);
-  if (result === "done" && !commit && tx.goalForTask(task.id)) {
-    tx.readyGoal(task.id, null);
-    tx.appendEvent({ kind: "goal-ready", taskId: task.id, at });
-    requestChiefNotice(tx, task.id, "Goal ready; no branch delivered. See the Task report.", options);
+  if (result === "done" && !commit && tx.goalForTask(task.id) && !tx.latestPush(task.id)) {
+    readyWithoutDelivery(tx, task.id, options);
   }
   return ok(undefined);
+}
+
+function readyWithoutDelivery(tx: Tx, taskId: string, options: KernelOptions) {
+  tx.readyGoal(taskId, null);
+  tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
+  requestChiefNotice(tx, taskId, "Goal ready; no branch delivered. See the Task report.", options);
 }
 
 export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult, options: KernelOptions) {
@@ -119,14 +123,41 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const accepted = status === "accepted";
   tx.finishGit(id, { status });
   tx.finishOutcome(attemptId, status === "accepted" ? "done" : status);
-  if (accepted) {
-    tx.finishTask(taskId, "done", commit);
-    if (goal?.branch) tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
-      repository, gitDir, branch: goal.branch, commit });
-  }
+  if (accepted) tx.finishTask(taskId, "done", commit);
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
   if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
+  else if (goal?.branch) {
+    if (task.deliveryKind === "github") {
+      const previous = tx.latestPush(taskId);
+      if (commit !== base && previous?.result?.status !== "remote-branch-changed") {
+        // A queued revision runs only after its predecessor has been recorded as pushed.
+        tx.requestGit({ kind: "push-branch", id: options.newId(), taskId, repository, branch: goal.branch, commit,
+          lastPushed: previous?.request.commit ?? null, after: previous?.request.id ?? null });
+      } else if (!previous) readyWithoutDelivery(tx, taskId, options);
+    } else {
+      tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
+        repository, gitDir, branch: goal.branch, commit });
+    }
+  }
+  return ok(undefined);
+}
+
+export function pushBranchFinished(tx: Tx, id: string, result: PushResult, options: KernelOptions) {
+  const effect = tx.gitEffect(id);
+  if (effect?.request.kind !== "push-branch") return reject("invalid-message");
+  if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
+  const { taskId, after } = effect.request;
+  if (after && !isDeepStrictEqual(tx.gitEffect(after)?.result, { status: "pushed" })) return reject("invalid-message");
+  const at = options.clock.now();
+  if (result.status === "pushed") {
+    tx.finishGit(id, result);
+    tx.appendEvent({ kind: "branch-pushed", taskId, at });
+  } else {
+    if (result.status === "remote-branch-changed") tx.stopPushes(taskId, result);
+    else tx.deferPush(id, at + 30_000);
+    tx.appendEvent({ kind: "branch-push-failed", taskId, at, error: result.status });
+  }
   return ok(undefined);
 }
 

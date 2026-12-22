@@ -29,6 +29,12 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
     const attempt = task.reportedResult || task.outcome
       ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
     console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
+    if (task.push) {
+      const { branch, commit, state } = task.push;
+      const detail = { pending: "pending", pushed: "pushed", retrying: "Git push failed; retry scheduled",
+        stopped: "stopped; the remote branch was changed or deleted outside Teg" };
+      console.log(`    GitHub delivery: ${branch} at ${commit} | ${detail[state]}`);
+    }
   }
   console.log("Agents:");
   for (const agent of agents) {

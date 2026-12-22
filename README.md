@@ -39,7 +39,7 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    node src/daemon/index.ts --rex-socket "$REX_SOCKET"
    ```
 
-3. In a second shell from the Teg Checkout, define `teg` and submit a Goal against a scratch Git repository with an existing commit. `dev-create-task` is **development-only**. Pass the result branch after the start commit; the first line of instructions is the Goal title. The Agent does not inherit your shell's `PATH`. Configure `user.name` and `user.email` for the scratch Checkout so Teg can set the Agent's commit identity.
+3. In a second shell from the Teg Checkout, define `teg` and submit a Goal against a scratch Git repository with an existing commit and no remote. `dev-create-task` is **development-only**. Pass the result branch after the start commit; the first line of instructions is the Goal title. The Agent does not inherit your shell's `PATH`. Configure `user.name` and `user.email` for the scratch Checkout so Teg can set the Agent's commit identity.
 
    ```sh
    teg() { node src/cli/index.ts "$@"; }
@@ -53,3 +53,9 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    ```
 
 4. Repeat `teg status` until the Goal is `ready` and shows its accepted result commit, branch and Teg's checkout. If the startup probe failed, status lists the failed checks and the Task remains unassigned. Stop the foreground kernel with Ctrl+C.
+
+## Configure forge delivery
+
+Teg pushes GitHub results using your Git credentials. It recognizes `github.com` by default. In `config.json`, add `{"host": "git.example.com", "kind": "github"}` to the optional `forges` array to recognize another GitHub host, or add `{"host": "github.com", "mirrorOnly": true}` to keep results local for that host. Chief can also keep an individual Goal local with `repository.keepLocal` in `create_goal`.
+
+`teg status` shows push failures and whether delivery stopped because the branch changed outside Teg. A successful push leaves the Goal open; Teg does not yet open a pull request.

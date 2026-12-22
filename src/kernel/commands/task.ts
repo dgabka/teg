@@ -8,7 +8,7 @@ import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
-  repository?: { source: string; branch: string; startCommit?: string } &
+  repository?: { source: string; branch: string; startCommit?: string; keepLocal?: boolean } &
     ({ repository: string } | { error: "repository-unavailable" });
 };
 
@@ -21,6 +21,14 @@ function validBranch(branch: string) {
   const invalid = /[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{/;
   return branch !== "HEAD" && !branch.startsWith("-") && !branch.endsWith(".") && !invalid.test(branch) &&
     branch.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function deliveryKind(repository: string | null, keepLocal: boolean | undefined, options: KernelOptions) {
+  if (!repository || keepLocal) return "local";
+  const host = (/^(?:https?|ssh|git):\/\//i.test(repository) ? URL.parse(repository)?.hostname
+    : /^(?:[^/@:\s]+@)?([\w.-]+):(?!(?:\/\/|:))/.exec(repository)?.[1])?.toLowerCase().replace(/\.$/, "");
+  const forge = options.forges?.find(configured => configured.host.toLowerCase() === host);
+  return !forge?.mirrorOnly && (host === "github.com" || forge?.kind === "github") ? "github" : "local";
 }
 
 export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
@@ -46,6 +54,7 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   const failure = repository && "error" in repository ? repository.error : undefined;
   const at = options.clock.now();
   tx.insertTask({ id: taskId, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
+    deliveryKind: source === null ? null : deliveryKind(identity, repository?.keepLocal, options),
     state: failure ? "failed" : source === null ? "ready" : "pending" });
   tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
   tx.appendEvent({ kind: "goal-created", taskId, at });

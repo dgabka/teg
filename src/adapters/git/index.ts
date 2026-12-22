@@ -360,6 +360,26 @@ export const git: Git = {
     if (result.status === "accepted") await copyGit([destination, "update-ref", ref, commit]);
     return result;
   },
+  async pushBranch({ kernelDir, repository, branch, commit, lastPushed }) {
+    const destination = `--git-dir=${kernelDir}`;
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(destination, commit)) {
+      throw new Error("Push requires an exact commit from the kernel repository");
+    }
+    const ref = `refs/heads/${branch}`;
+    const args = [destination, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+      `--force-with-lease=${ref}:${lastPushed ?? ""}`, "--", repository, `${commit}:${ref}`];
+    return new Promise(resolve => {
+      execFile("git", [...gitFlags, ...args], { env: gitEnv({ ...process.env, LC_ALL: "C", GIT_NO_REPLACE_OBJECTS: "1" }) },
+        (error, stdout) => {
+          // Git reports an already-current ref as up to date, even with an older lease.
+          const stale = stdout.split("\n").some(line => {
+            const [flag, refs, summary] = line.split("\t");
+            return flag === "!" && refs?.endsWith(`:${ref}`) && summary === "[rejected] (stale info)";
+          });
+          resolve({ status: !error ? "pushed" : stale ? "remote-branch-changed" : "push-failed" });
+        });
+    });
+  },
   async deliverBranch({ kernelDir, gitDir, branch, commit }) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(`--git-dir=${kernelDir}`, commit)) {
       throw new Error("Branch delivery requires an exact commit from the kernel repository");

@@ -199,3 +199,60 @@ test("the kernel repository retains an unreferenced commit for repeatable branch
   }
   assert.equal(fixtureGit(source, "branch", "--list", branch), "");
 });
+
+test("forge delivery pushes only the accepted commit, replays without updating, and leases the branch", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, first } = await bareRepository(root);
+  const repository = "https://github.com/example/project.git";
+  const global = join(root, "global.gitconfig");
+  const previous = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = global;
+  t.after(() => { process.env.GIT_CONFIG_GLOBAL = previous; });
+  await writeFile(global, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n[push]\nfollowTags = true\n`);
+  const gitDir = join(root, "state", "checkout.git");
+  const kernelDir = join(root, "state", "kernel.git");
+  const path = join(root, "workspace");
+  const branch = "fix/file";
+  const ref = `refs/heads/${branch}`;
+  await git.fetchCheckout({ source: repository, repository, gitDir });
+  await git.createWorkspace({ gitDir, path, branch: "teg/task/agent", commit: first, identity });
+  const accept = async (id: string, base: string) => {
+    fixtureGit(path, "commit", "--allow-empty", "-m", id);
+    const commit = fixtureGit(path, "rev-parse", "HEAD");
+    assert.equal((await git.copyCommit({ id, gitDir, kernelDir, commit, base })).status, "accepted");
+    return commit;
+  };
+  const commit = await accept("First change", first);
+  fixtureGit(path, "tag", "-a", "private-tag", "-m", "Not a delivery");
+  fixtureGit(kernelDir, "fetch", gitDir, "refs/tags/private-tag:refs/tags/private-tag");
+  const second = await accept("Second change", commit);
+  assert.notEqual(fixtureGit(path, "rev-parse", "HEAD"), commit);
+  const request = { kernelDir, repository, branch, commit, lastPushed: null };
+  const pushHook = join(source, "hooks", "post-receive");
+  const updates = join(source, "pushes");
+  await writeFile(pushHook, `#!/bin/sh\ncat >> '${updates}'\n`, { mode: 0o700 });
+  for (let i = 0; i < 2; i++) assert.deepEqual(await git.pushBranch(request), { status: "pushed" });
+  assert.equal(fixtureGit(source, "rev-parse", ref), commit);
+  assert.deepEqual(fixtureGit(source, "for-each-ref", "--format=%(refname)").split("\n"), [ref, "refs/heads/main"]);
+  assert.equal((await readFile(updates, "utf8")).trim().split("\n").length, 1);
+
+  const revision = { ...request, commit: second, lastPushed: commit };
+  // Even an unexpected ancestor that could be fast-forwarded must not be overwritten.
+  fixtureGit(source, "update-ref", ref, first);
+  assert.deepEqual(await git.pushBranch(revision), { status: "remote-branch-changed" });
+  assert.equal(fixtureGit(source, "rev-parse", ref), first);
+  fixtureGit(source, "update-ref", "-d", ref);
+  assert.deepEqual(await git.pushBranch(revision), { status: "remote-branch-changed" });
+  assert.equal(fixtureGit(source, "branch", "--list", branch), "");
+  assert.equal((await readFile(updates, "utf8")).trim().split("\n").length, 1);
+
+  fixtureGit(source, "update-ref", ref, commit);
+  const gate = join(source, "hooks", "pre-receive");
+  await writeFile(gate, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  assert.deepEqual(await git.pushBranch(revision), { status: "push-failed" });
+  await rm(gate);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await git.pushBranch(revision), { status: "pushed" });
+  assert.equal(fixtureGit(source, "rev-parse", ref), second);
+  assert.equal((await readFile(updates, "utf8")).trim().split("\n").length, 2);
+});

@@ -22,6 +22,7 @@ import { reportGoal } from "./migrations/016-report-goal.ts";
 import { notices } from "./migrations/017-notices.ts";
 import { sendBack } from "./migrations/018-send-back.ts";
 import { commitPolicy } from "./migrations/019-commit-policy.ts";
+import { forgeDelivery } from "./migrations/020-forge-delivery.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -50,6 +51,7 @@ export type Task = {
   id: string; role: string; source: string | null; instructions: string;
   baseBranch: string | null; startCommit: string | null; resultCommit: string | null;
   checkout: Checkout | null; attemptId: string | null;
+  deliveryKind: "local" | "github" | null;
   state: TaskState;
 };
 type OutcomeReport = Omit<ReportOutcome, "attemptId">;
@@ -75,14 +77,19 @@ export type BranchDelivery = { branch: string; gitDir: string; commit: string };
 type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; attemptId?: string; repository: string };
 type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string; taskId: string; agentId: string };
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
-type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | RemoveWorkspaceEffect;
-type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | WorkspaceRemoval;
+export type PushBranch = { repository: string; branch: string; commit: string; lastPushed: string | null };
+export type PushResult = { status: "pushed" | "remote-branch-changed" | "push-failed" };
+type PushEffect = PushBranch & { kind: "push-branch"; id: string; taskId: string; after: string | null };
+type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
+type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | WorkspaceRemoval | PushResult;
 type Retirement = { agentId: string; taskId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
   | { kind: "task-created" | "goal-created" | "goal-ready" | "goal-accepted" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
+  | { kind: "branch-pushed"; taskId: string }
+  | { kind: "branch-push-failed"; taskId: string; error: "remote-branch-changed" | "push-failed" }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" | "task-sent-back" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected" | "agent-block-closed" | "agent-retired" |
@@ -128,9 +135,17 @@ export function openRecord(path: string) {
   }
   function task(id: string): Task | undefined {
     const row = db.prepare(`SELECT id, role, source, instructions, base_branch AS baseBranch, start_commit AS startCommit,
-      result_commit AS resultCommit, checkout, attempt_id AS attemptId, state FROM tasks WHERE id = ?`).get(id) as
+      result_commit AS resultCommit, checkout, attempt_id AS attemptId, delivery_kind AS deliveryKind, state FROM tasks WHERE id = ?`).get(id) as
       (Omit<Task, "checkout"> & { checkout: string | null }) | undefined;
     if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
+  }
+  function taskPush(taskId: string, order: "latest" | "active") {
+    const row = db.prepare(`SELECT request, result, retry_at AS retryAt FROM git_effects
+      WHERE task_id = ? AND json_extract(request, '$.kind') = 'push-branch'
+      ORDER BY ${order === "latest" ? "rowid DESC" : "result IS NOT NULL, CASE WHEN result IS NULL THEN rowid ELSE -rowid END"}
+      LIMIT 1`).get(taskId) as { request: string; result: string | null; retryAt: number | null } | undefined;
+    if (row) return { request: JSON.parse(row.request) as PushEffect, retryAt: row.retryAt,
+      result: row.result === null ? null : JSON.parse(row.result) as PushResult };
   }
   function goalForTask(taskId: string) {
     return db.prepare("SELECT id, branch, state FROM goals WHERE task_id = ?")
@@ -336,8 +351,9 @@ export function openRecord(path: string) {
       db.prepare("UPDATE goals SET state = 'ready', delivered_checkout = ? WHERE task_id = ?").run(checkout, taskId);
     },
     insertTask(task: Omit<Task, "attemptId" | "baseBranch">) {
-      db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit, task.state);
+      db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit, state, delivery_kind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit, task.state, task.deliveryKind);
     },
     setCheckout(taskId: string, { baseBranch, startCommit, ...checkout }: PreparedCheckout) {
       db.prepare(`UPDATE tasks SET checkout = ?, base_branch = ?, start_commit = ?, result_commit = ?, state = 'ready' WHERE id = ?`)
@@ -356,6 +372,14 @@ export function openRecord(path: string) {
     },
     finishGit(id: string, result: GitResult) {
       db.prepare("UPDATE git_effects SET result = ? WHERE id = ?").run(JSON.stringify(result), id);
+    },
+    latestPush: (taskId: string) => taskPush(taskId, "latest"),
+    deferPush(id: string, retryAt: number) {
+      db.prepare("UPDATE git_effects SET retry_at = ? WHERE id = ?").run(retryAt, id);
+    },
+    stopPushes(taskId: string, result: PushResult) {
+      db.prepare(`UPDATE git_effects SET result = ? WHERE task_id = ? AND result IS NULL
+        AND json_extract(request, '$.kind') = 'push-branch'`).run(JSON.stringify(result), taskId);
     },
     insertAgent(agent: Agent) {
       const { sessionId, ...spec } = agent.spec;
@@ -416,10 +440,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 15) db.exec(reportGoal);
       if (typeof version === "number" && version >= 0 && version <= 16) db.exec(notices);
       if (typeof version === "number" && version >= 0 && version <= 17) db.exec(sendBack);
-      if (typeof version === "number" && version >= 0 && version <= 18) {
-        db.exec(commitPolicy);
+      if (typeof version === "number" && version >= 0 && version <= 18) db.exec(commitPolicy);
+      if (typeof version === "number" && version >= 0 && version <= 19) {
+        db.exec(forgeDelivery);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 19) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 20) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -443,13 +468,19 @@ export function openRecord(path: string) {
       FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY g.rowid`).all() as
       (Omit<Status["goals"][number], "delivery"> & { branch: string | null; checkout: string | null })[])
       .map(({ branch, checkout, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null })),
+    pushStatus(taskId: string): Status["tasks"][number]["push"] {
+      const push = taskPush(taskId, "active");
+      if (!push) return;
+      const { request: { branch, commit }, retryAt, result } = push;
+      return { branch, commit, state: result?.status === "pushed" ? "pushed" : result ? "stopped" : retryAt !== null ? "retrying" : "pending" };
+    },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,
       t.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
-      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
+      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Omit<Status["tasks"][number], "push">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
         FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];
@@ -464,7 +495,7 @@ export function openRecord(path: string) {
     readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' ORDER BY rowid")
       .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
-    pendingEffects: () => [
+    pendingEffects: (now = Number.MAX_SAFE_INTEGER) => [
       ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)
         .all().map(row => { const { result: _, ...effect } = modelRow(row); return effect; }),
       ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL AND NOT EXISTS (
@@ -474,8 +505,10 @@ export function openRecord(path: string) {
         .all().map(row => ({ ...row }) as CreateBlockEffect),
       ...(db.prepare(`SELECT ${retirementColumns} FROM retirements WHERE finished = 0 ORDER BY rowid`).all() as Retirement[])
         .map(retirement => ({ ...retirement, id: retirement.agentId, kind: "retire-agent" as const })),
-      ...db.prepare("SELECT request FROM git_effects WHERE result IS NULL ORDER BY rowid")
-        .all().map(row => JSON.parse(row.request as string) as GitEffect),
+      ...db.prepare(`SELECT request FROM git_effects WHERE result IS NULL AND (retry_at IS NULL OR retry_at <= ?)
+        AND (json_extract(request, '$.after') IS NULL OR EXISTS (SELECT 1 FROM git_effects previous
+          WHERE previous.id = json_extract(git_effects.request, '$.after') AND json_extract(previous.result, '$.status') = 'pushed'))
+        ORDER BY rowid`).all(now).map(row => JSON.parse(row.request as string) as GitEffect),
       ...db.prepare("SELECT id, agent_id AS agentId, message FROM messages WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid")
         .all().map(row => ({ kind: "send-message", ...row, message: JSON.parse(row.message as string) }) as SendMessageEffect),
     ],

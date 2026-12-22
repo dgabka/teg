@@ -57,6 +57,7 @@ const goalFields = { title: Type.String(), role: id, instructions: Type.String()
 const repositoryFields = { address: Type.String({ pattern: "^[^\\u0000]+$" }), branch: Type.String() };
 export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(Type.Object({
   ...repositoryFields, address: Type.String({ pattern: "^(?:/|[^/\\u0000]+:)[^\\u0000]+$" }),
+  keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const listGoals = Type.Object({}, exact);
@@ -88,6 +89,9 @@ const baseMessages = {
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
       reportedResult: Type.Union([reportResult, Type.Null()]),
       outcome: Type.Union([reportResult, copyRejection, Type.Null()]),
+      push: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
+        state: Type.Union([Type.Literal("pending"), Type.Literal("pushed"), Type.Literal("retrying"), Type.Literal("stopped")]),
+      }, exact)),
     }, exact)),
     agents: Type.Array(Type.Object({
       ...identitySchema.properties, roleKind,
@@ -142,6 +146,7 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
+const { push: _push, ...chiefTask } = status.tasks.items.properties;
 export const messages = {
   ...baseMessages,
   listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals") }, exact),
@@ -149,7 +154,7 @@ export const messages = {
     roles: Type.Array(Type.String()), truncated: Type.Boolean(),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
-      task: status.tasks.items, summary: Type.Union([Type.String(), Type.Null()]),
+      task: Type.Object(chiefTask, exact), summary: Type.Union([Type.String(), Type.Null()]),
     }, exact)),
   }, exact),
 };

@@ -117,6 +117,11 @@ test("invalid configuration prevents startup and identifies the field", async t 
     [JSON.stringify({ checkouts: ["missing-checkout"], roles: [chief] }), /\/checkouts\/0/],
     [JSON.stringify({ checkouts: ["role.md"], roles: [chief] }), /\/checkouts\/0/],
     [JSON.stringify({ checkouts: [], roles: [role, role] }), /\/roles\/1\/name/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "https://github.com", kind: "github" }] }), /\/forges\/0\/host/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "forge.example", kind: "gitlab" }] }), /\/forges\/0\/kind/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "forge.example" }] }), /\/forges\/0\/kind/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "GitHub.com", kind: "github" },
+      { host: "github.com", mirrorOnly: true }] }), /\/forges\/1\/host/],
   ] as const) {
     await writeFile(paths.configFile, json);
     await assert.rejects(startDaemon(startup), diagnostic);
@@ -803,6 +808,69 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
     } finally { await restarted.close(); }
   });
 }
+
+for (const conflict of [false, true]) test(`a failed forge push retries after restart and ${conflict ? "stops on a foreign branch" : "delivers"}`, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
+  const { source, first } = await bareRepository(root);
+  const repository = "https://forge.example/owner/project.git";
+  const config = join(root, "global.gitconfig");
+  process.env.GIT_CONFIG_GLOBAL = config;
+  t.after(() => { process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig; });
+  await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n`);
+  await writeFile(join(paths.config, "role.md"), "Work only in the Workspace.");
+  const model = { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" };
+  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], forges: [{ host: "Forge.Example", kind: "github" }], roles: [
+    { name: "lead", kind: "chief", model, instructions: "role.md" },
+    { name: "engineer", kind: "specialist", model, instructions: "role.md" },
+  ] }));
+  const { roles: _roles, ...wiring } = options(paths);
+  const clock = fakeClock();
+  const startup = { ...wiring, root, clock, host: fakeHost().host };
+  const daemon = await startDaemon(startup);
+  const branch = "fix/forge";
+  const ref = `refs/heads/${branch}`;
+  const hook = join(source, "hooks", "pre-receive");
+  let commit: string;
+  try {
+    const created = await daemon.createGoal(editGoal(repository, first, branch));
+    assert.ok(created.ok);
+    const attempt = daemon.attempt(daemon.task(created.value.taskId)!.attemptId!)!;
+    const { workspace } = repositoryPaths(paths.state, repository);
+    const path = workspace(attempt.agentId);
+    fixtureGit(path, "commit", "--allow-empty", "-m", "change");
+    commit = fixtureGit(path, "rev-parse", "HEAD");
+    await writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    assert.ok((await daemon.reportOutcome(daemon.agent(attempt.agentId)!,
+      { attemptId: attempt.id, result: "done", summary: "Changed", commit })).ok);
+    assert.match((await status(paths)).stdout, /Git push failed; retry scheduled/);
+    assert.equal(fixtureGit(source, "branch", "--list", branch), "");
+  } finally { await daemon.close(); }
+
+  await rm(hook);
+  if (conflict) fixtureGit(source, "update-ref", ref, first);
+  clock.advance(29_999);
+  const restarted = await startDaemon(startup);
+  try {
+    assert.equal(fixtureGit(source, "branch", "--list", branch).trim(), conflict ? branch : "");
+    assert.match((await status(paths)).stdout, /Git push failed; retry scheduled/);
+    clock.advance(1);
+    await restarted.renewModelTokens(); // Drain due effects, as the daemon's timer does.
+    const { stdout } = await status(paths);
+    assert.match(stdout, /: open \| Title: Edit file/);
+    assert.match(stdout, conflict ? /stopped; the remote branch was changed or deleted/ : /GitHub delivery:.*\| pushed/);
+    assert.equal(fixtureGit(source, "rev-parse", ref), conflict ? first : commit);
+    assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
+    if (conflict) {
+      fixtureGit(source, "update-ref", "-d", ref);
+      clock.advance(30_000);
+      await restarted.renewModelTokens();
+      assert.equal(fixtureGit(source, "branch", "--list", branch), "");
+    }
+  } finally { await restarted.close(); }
+});
 
 for (const restart of [false, true]) {
   test(`acceptance waits for a closed Agent's launcher${restart ? " across restart" : " and reports a kept Workspace"}`,

@@ -196,7 +196,7 @@ function listenForUser(path: string, kernel: Kernel,
 
 type DaemonOptions = Pick<KernelOptions, "home"> &
   Partial<Pick<KernelOptions, "clock" | "newId">> &
-  (Pick<KernelOptions, "roles" | "userCheckouts"> | { roles?: never; userCheckouts?: never; root?: string }) & {
+  (Pick<KernelOptions, "roles" | "userCheckouts" | "forges"> | { roles?: never; userCheckouts?: never; forges?: never; root?: string }) & {
   state: string;
   recordPath: string;
   launcherSocket: string;
@@ -215,13 +215,13 @@ export async function startDaemon(options: DaemonOptions) {
     return profile;
   }) : undefined;
   const agents = agentsDirectory(options.state);
-  const { roles, userCheckouts } = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
+  const { roles, userCheckouts, forges } = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
     piProfile ? [agents, piProfile] : [agents]);
   const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
-    ...options, roles, userCheckouts, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
+    ...options, roles, userCheckouts, forges, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
     agentsDirectory: agents,
     agentDirectory: id => agentDirectory(options.state, id),
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
@@ -246,8 +246,8 @@ export async function startDaemon(options: DaemonOptions) {
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
         }
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
-        const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
-          effect.kind === "deliver-branch" || effect.kind === "remove-workspace" ||
+        const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
+          effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
@@ -313,6 +313,11 @@ export async function startDaemon(options: DaemonOptions) {
             case "deliver-branch": {
               const { kernelDir } = repositoryPaths(options.state, effect.repository);
               result = kernel.branchDelivered(effect.id, await git.deliverBranch({ ...effect, kernelDir }));
+              break;
+            }
+            case "push-branch": {
+              const { kernelDir } = repositoryPaths(options.state, effect.repository);
+              result = kernel.pushBranchFinished(effect.id, await git.pushBranch({ ...effect, kernelDir }));
               break;
             }
             case "retire-agent": {
