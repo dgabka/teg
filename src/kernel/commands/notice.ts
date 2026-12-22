@@ -1,6 +1,9 @@
-import { maxNoticeText, messages, validate, version } from "../../protocol/index.ts";
+import { messages, validate, version } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
+
+// Keep ordinary notices concise and within a frame even with worst-case JSON escaping.
+const maxNoticeText = 1500;
 
 export function requestChiefNotice(tx: Tx, taskId: string, text: string, options: KernelOptions) {
   const goal = tx.goalForTask(taskId);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { agentCommand, decode, lines, maxFrameBytes, messages, ProtocolError, userCommand } from "./index.ts";
+import { agentCommand, decode, encode, lines, maxFrameBytes, messages, ProtocolError, receive, userCommand, version } from "./index.ts";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/v1.json", import.meta.url), "utf8")) as {
   schema: keyof typeof messages;
@@ -44,6 +44,14 @@ test("large frames need an explicit limit override", async () => {
   }
   await assert.rejects(lines(chunks()).next(), /Message too large/);
   assert.equal((await lines(chunks(), Infinity).next()).value, data);
+});
+
+test("a notice can fill a frame but cannot exceed the byte limit", async () => {
+  const notice = { version, kind: "notice", id: "notice-1", goalId: "goal-1", taskId: "task-1", text: "" };
+  notice.text = "x".repeat(maxFrameBytes - (Buffer.byteLength(encode(notice)) - 1));
+  async function* chunks(extra = "") { yield Buffer.from(encode({ ...notice, text: notice.text + extra })); }
+  assert.deepEqual(await receive(messages.notice, lines(chunks())), notice);
+  await assert.rejects(receive(messages.notice, lines(chunks("x"))), /Message too large/);
 });
 
 test("a larger launch frame does not raise the limit for following messages", async () => {

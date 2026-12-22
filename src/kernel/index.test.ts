@@ -14,20 +14,21 @@ const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
 const launchIds = ["agent-1", conversation, "effect-1"];
 
 function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"], probed = true,
-  forges?: KernelOptions["forges"], clock = fakeClock(42)) {
-  const record = openRecord(":memory:");
+  forges?: KernelOptions["forges"], clock = fakeClock(42), path = ":memory:") {
+  const record = openRecord(path);
   t.after(() => record.close());
   const roles = new Map<string, KernelOptions["roles"] extends ReadonlyMap<string, infer Role> ? Role : never>([
     ["engineer", { env: { PATH: "/bin" }, provider: "openai-codex" }],
   ]);
   const startupIds = ["probe-1", ...ids.flatMap(id => id.startsWith("task-") ? [id.replace("task-", "goal-"), id] : [id])];
-  const kernel = createKernel(record, {
+  const options = {
     roles, forges, clock, newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
     workspaceDirectory: () => "/workspaces/agent-1",
     home: "/home/user", agentsDirectory: "/agents",
-  });
+  } satisfies KernelOptions;
+  const kernel = createKernel(record, options);
   if (probed) passStartupProbe(kernel);
-  return { record, roles, kernel };
+  return { record, roles, kernel, options };
 }
 
 test("Chief replays a Goal after relaunch with the original IDs and no second creation", t => {
@@ -294,10 +295,10 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
   }
 });
 
-async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commit: string) {
+async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commit: string, path?: string) {
   const clock = fakeClock(42);
-  const { kernel, roles } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
-    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2"], true, undefined, clock);
+  const { kernel, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
+    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice"], true, undefined, clock, path);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
   const repository = "https://github.com/owner/project.git";
@@ -314,7 +315,7 @@ async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commi
   assert.ok(!("error" in pr));
   const { number, nodeId, url } = pr;
   assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
-  return { kernel, clock, repository, ...fake, pr };
+  return { kernel, clock, repository, ...fake, pr, options };
 }
 
 for (const [name, file, contents, hasCI] of [
@@ -400,6 +401,51 @@ test("a newly appearing CI result delays readiness until the result set is stabl
   assert.equal(poll(), undefined);
 });
 
+test("a failed forge Gate queues one notice after the pending log fetch survives a restart", async t => {
+  const root = mkdtempSync(testRootPrefix());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "record.sqlite");
+  let close: () => void = () => {};
+  t.after(() => close());
+  const delivered = "2".repeat(40);
+  const { kernel, options, pr } = await deliverDraft({ after(fn) { close = fn; } }, commit, delivered, path);
+  const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
+  assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
+  const poll = kernel.pendingEffects().find(effect => effect.kind === "read-ci")!;
+  const result = { commit: delivered, results: [{ ...failingCheck, conclusion: "timed_out", failingJobs: [{ id: 8, name: "unit" }] }] };
+  assert.ok(kernel.ciReadFinished(poll.id, poll.readAt, result).ok);
+  assert.ok(kernel.ciReadFinished(poll.id, poll.readAt, result).ok);
+  const fetches = kernel.pendingEffects().filter(effect => effect.kind === "fetch-forge-logs");
+  assert.equal(fetches.length, 1);
+  assert.deepEqual(fetches[0].jobIds, [8]);
+  assert.equal(kernel.pendingEffects().filter(effect => effect.kind === "send-message" && effect.message.kind === "notice").length, 1);
+  close();
+  const restartedRecord = openRecord(path);
+  close = () => restartedRecord.close();
+  const restarted = createKernel(restartedRecord, options);
+  assert.deepEqual(restarted.pendingEffects().filter(effect => effect.kind === "fetch-forge-logs"), fetches);
+  assert.ok(restarted.forgeLogsFetched(fetches[0].id, { 8: "tail\n" }).ok);
+  assert.ok(restarted.forgeLogsFetched(fetches[0].id, { 8: null }).ok);
+  const notices = restarted.pendingEffects().filter(effect => effect.kind === "send-message" && effect.message.kind === "notice");
+  assert.equal(notices.length, 2);
+  const notice = notices[1];
+  assert.ok(notice.kind === "send-message" && notice.message.kind === "notice");
+  assert.ok(notice.message.text.includes(pr.url));
+  assert.match(notice.message.text, /Build \[timed_out\]/);
+  assert.ok(!notice.message.text.includes("log unavailable"));
+  const chief = restarted.status().agents.find(agent => agent.roleKind === "chief")!;
+  assert.ok(restarted.messageSent(chief, notice.id).ok);
+  assert.ok(restarted.acknowledgeMessage(chief, notice.id).ok);
+  close();
+  const finalRecord = openRecord(path);
+  close = () => finalRecord.close();
+  const final = createKernel(finalRecord, options);
+  assert.ok(final.ciReadFinished(poll.id, poll.readAt, result).ok);
+  assert.ok(final.forgeLogsFetched(fetches[0].id, { 8: "tail\n" }).ok);
+  assert.ok(!final.pendingEffects().some(effect => effect.kind === "fetch-forge-logs" || effect.id === notice.id));
+  assert.equal(finalRecord.events().filter(event => event.kind === "message-sent" && event.messageId === notice.id).length, 1);
+});
+
 for (const reason of ["ci-failed", "first-result-timeout", "completion-timeout"] as const) {
   test(`the forge Gate stops reading on ${reason}`, async t => {
     const { kernel, clock, pr, poll, read } = await startForgeReads(t);
@@ -423,6 +469,13 @@ for (const reason of ["ci-failed", "first-result-timeout", "completion-timeout"]
     clock.advance(30_000);
     assert.equal(poll(), undefined);
     assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"));
+    const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs")!;
+    assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
+    const notice = kernel.pendingEffects().find(effect => effect.id === "failure-notice");
+    assert.ok(notice?.kind === "send-message" && notice.message.kind === "notice");
+    if (reason === "first-result-timeout") assert.match(notice.message.text, /first-result limit \(600000 ms\)/);
+    else if (reason === "completion-timeout") assert.match(notice.message.text, /completion limit \(7200000 ms\)/);
+    else assert.match(notice.message.text, /Forge Gate failed/);
   });
 }
 

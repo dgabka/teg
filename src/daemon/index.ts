@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, realpath, unlink } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { githubForge } from "../adapters/forge-github/index.ts";
 import { git } from "../adapters/git/index.ts";
 import { rexHost } from "../adapters/host-rex/index.ts";
@@ -13,7 +13,7 @@ import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
-import type { DraftResult, PullRequestDelivery, PullRequestResult } from "../record/index.ts";
+import type { DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
@@ -24,6 +24,28 @@ import { runStartupProbe } from "./sandbox-probe.ts";
 function crash(error: unknown): never {
   console.error("Teg daemon:", error);
   process.exit(1);
+}
+
+async function writeForgeFiles(directory: string, files: ForgeMessageFiles, tails: ForgeLogTails) {
+  if (!files.logs.length && !files.report) return;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  async function write(name: string, text: string) {
+    // Replace, rather than follow, anything already at the destination in the Agent's writable directory.
+    const temporary = join(directory, `.forge-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, text, { flag: "wx", mode: 0o600 });
+      await rename(temporary, join(directory, name));
+    } catch (error) {
+      await unlink(temporary).catch(() => {});
+      throw error;
+    }
+  }
+  for (const { name, jobId } of files.logs) {
+    const tail = tails[jobId];
+    if (tail == null) throw new Error("Missing recorded job log tail");
+    await write(name, tail);
+  }
+  if (files.report) await write(files.report.name, files.report.text);
 }
 
 type Connection = { identity: LaunchIdentity; socket: Socket; ready: boolean; delivery?: Promise<void> };
@@ -284,7 +306,7 @@ export async function startDaemon(options: DaemonOptions) {
         const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
-          effect.kind === "read-ci" ||
+          effect.kind === "read-ci" || effect.kind === "fetch-forge-logs" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
@@ -372,6 +394,15 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.ciReadFinished(id, readAt, reply);
               break;
             }
+            case "fetch-forge-logs": {
+              const tails: ForgeLogTails = {};
+              for (const jobId of effect.jobIds) {
+                const log = await forge.readJobLogTail({ repository: effect.repository, jobId });
+                tails[jobId] = "tail" in log ? log.tail : null;
+              }
+              result = kernel.forgeLogsFetched(effect.id, tails);
+              break;
+            }
             case "set-pull-request-draft":
               result = kernel.pullRequestDraftFinished(effect.id, effect.draft, await setPullRequestDraft(forge, effect));
               break;
@@ -396,6 +427,13 @@ export async function startDaemon(options: DaemonOptions) {
               if (!connection) continue;
               const { socket, identity } = connection;
               connection.delivery = (async () => {
+                if (effect.forgeFiles) {
+                  const tails = record.forgeLogTails(effect.forgeFiles.failureId);
+                  if (!tails) throw new Error("Missing recorded forge Gate evidence");
+                  await writeForgeFiles(record.agent(agentId)!.spec.agentDir, effect.forgeFiles, tails);
+                  if (listener.deliveryChannel(agentId) !== connection || record.retirement(agentId) ||
+                    record.message(effect.id)?.cancelledAt !== null) return;
+                }
                 const sent = await new Promise<boolean>(resolve => socket.write(encode(effect.message), error => resolve(!error)));
                 if (!sent) { socket.destroy(); return; }
                 if (listener.deliveryChannel(agentId) !== connection) return;

@@ -35,6 +35,23 @@ function replayCI(overrides: Record<string, unknown> = {}, host = "github.com") 
   };
 }
 
+test("reads the last 200 lines of a GitHub Actions job's plain-text log", async () => {
+  // Excerpts from https://gist.github.com/sourishkrout/03222ab313752d3aa5ac59224ac348a6,
+  // with repeated progress lines to exercise the cutoff and CRLF line endings.
+  const start = "2023-03-28T15:56:57.2370759Z Requested labels: ubuntu-latest\r\n";
+  const progress = "2023-03-28T15:57:55.2841540Z remote: Enumerating objects: 1816, done.\r\n";
+  const end = "2023-03-28T15:57:55.4443727Z remote: Counting objects: 100% (1816/1816), done.\r\n";
+  const recorded = start.repeat(5) + progress.repeat(199) + end;
+  const calls: string[][] = [];
+  const forge = githubForge(async args => { calls.push(args); return recorded; });
+  const result = await forge.readJobLogTail({ repository: request.repository, jobId: 102 });
+  assert.deepEqual(calls, [["api", "--method", "GET", `repos/${slug}/actions/jobs/102/logs`,
+    "--allow-escape-sequences", "-H", "X-GitHub-Api-Version: 2022-11-28"]]);
+  assert.ok("tail" in result);
+  assert.equal(result.tail, progress.repeat(199) + end);
+  assert.equal(result.tail.trimEnd().split("\n").length, 200);
+});
+
 test("a workflow that has not run and an empty pending combined status give no evidence", async () => {
   assert.deepEqual(await replayCI()(), { commit, results: [] });
 });
@@ -82,7 +99,7 @@ test("a failed workflow reports the failing job IDs and names from all pages of 
   })();
   assert.deepEqual(result, { commit, results: [{
     name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "failed",
-    failingJobs: [{ id: 102, name: "unit" }, { id: 103, name: "integration" }],
+    conclusion: "failure", failingJobs: [{ id: 102, name: "unit" }, { id: 103, name: "integration" }],
   }] });
 });
 
@@ -101,7 +118,7 @@ for (const [conclusion, status] of [["success", "passed"], ["failure", "failed"]
     })();
     assert.deepEqual(result, { commit, results: [{
       name: "CI", url: `${repositoryUrl}/actions/runs/30`, status,
-      ...(status === "failed" ? { failingJobs: [{ id: 105, name: "test" }] } : {}),
+      ...(status === "failed" ? { conclusion: "failure", failingJobs: [{ id: 105, name: "test" }] } : {}),
     }] });
   });
 }
@@ -117,7 +134,7 @@ test("uses a completed workflow's own conclusion for tolerated failures and all-
   })();
   assert.deepEqual(result, { commit, results: [
     { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "passed" },
-    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", failingJobs: [{ id: 111, name: "docs only" }] },
+    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", conclusion: "skipped", failingJobs: [{ id: 111, name: "docs only" }] },
   ] });
 });
 
@@ -130,15 +147,15 @@ test("standalone App checks and commit statuses count separately, newest per nam
     ],
     [statusesPath]: [
       { ...statuses([external(601, "Lint", "success"), external(602, "deploy", "pending")]), total_count: 4, state: "failure" },
-      { ...statuses([external(603, "Lint", "failure"), external(604, "build", "error")]), total_count: 4, state: "failure" },
+      { ...statuses([{ ...external(603, "Lint", "failure"), description: "Lint timed out" }, external(604, "build", "error")]), total_count: 4, state: "failure" },
     ],
   })();
   assert.deepEqual(result, { commit, results: [
-    { name: "Lint", url: `${repositoryUrl}/runs/503`, status: "failed" },
+    { name: "Lint", url: `${repositoryUrl}/runs/503`, status: "failed", conclusion: "failure" },
     { name: "Report", url: `${repositoryUrl}/runs/502`, status: "passed" },
-    { name: "Lint", url: "https://ci.example/603", status: "failed" },
+    { name: "Lint", url: "https://ci.example/603", status: "failed", conclusion: "failure", description: "Lint timed out" },
     { name: "deploy", url: "https://ci.example/602", status: "pending" },
-    { name: "build", url: "https://ci.example/604", status: "failed" },
+    { name: "build", url: "https://ci.example/604", status: "failed", conclusion: "error" },
   ] });
 });
 

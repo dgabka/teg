@@ -33,6 +33,8 @@ export type ForgePullRequest = {
 type ForgeError = { error: string };
 export type CIResult = CIResultRef & {
   status: "passed" | "failed" | "pending";
+  conclusion?: string;
+  description?: string;
   failingJobs?: readonly { id: number; name: string }[];
 };
 export type CIReadResult = { commit: string; results: readonly CIResult[] } | ForgeError;
@@ -44,6 +46,7 @@ export interface Forge {
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
   setDraft(request: { repository: string; nodeId: string; draft: boolean }): Promise<{ draft: boolean } | ForgeError>;
   readCI(request: { repository: string; commit: string }): Promise<CIReadResult>;
+  readJobLogTail(request: { repository: string; jobId: number }): Promise<{ tail: string } | ForgeError>;
 }
 
 export interface ModelLogin {

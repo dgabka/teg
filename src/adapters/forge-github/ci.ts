@@ -21,7 +21,7 @@ const jobPages = Type.Object({ jobs: Type.Array(Type.Object({
   id, name: Type.String(), status: Type.String(), conclusion: nullableString,
 })) });
 const statusPages = Type.Object({ sha: Type.String(), statuses: Type.Array(Type.Object({
-  id, context: Type.String(), target_url: nullableString,
+  id, context: Type.String(), target_url: nullableString, description: Type.Optional(nullableString),
   state: Type.Union([Type.Literal("success"), Type.Literal("failure"), Type.Literal("error"), Type.Literal("pending")]),
 })) });
 
@@ -82,7 +82,7 @@ export async function readGitHubCI(repo: { host: string; slug: string }, commit:
         result.status = failingJobs.length ? "failed" : "passed";
       }
       if (result.status === "failed") {
-        results.push({ ...result, failingJobs });
+        results.push({ ...result, failingJobs, conclusion: run.conclusion ?? (mayNeedApproval ? "failure" : "unknown") });
         continue;
       }
     }
@@ -90,12 +90,16 @@ export async function readGitHubCI(repo: { host: string; slug: string }, commit:
   }
   const otherChecks = allChecks.filter(check => !check.check_suite || !suites.has(check.check_suite.id));
   for (const check of latestBy(otherChecks, check => check.name, (a, b) => a.id - b.id)) {
-    results.push({ name: check.name, url: link(check.html_url, commitUrl), status: outcome(check) });
+    const status = outcome(check);
+    results.push({ name: check.name, url: link(check.html_url, commitUrl), status,
+      ...(status === "failed" && { conclusion: check.conclusion ?? "unknown" }) });
   }
   const allStatuses = statuses.pages.flatMap(page => page.statuses);
   for (const status of latestBy(allStatuses, status => status.context, (a, b) => a.id - b.id)) {
+    const failed = status.state === "failure" || status.state === "error";
     results.push({ name: status.context, url: link(status.target_url, commitUrl),
-      status: status.state === "success" ? "passed" : status.state === "pending" ? "pending" : "failed" });
+      status: status.state === "success" ? "passed" : failed ? "failed" : "pending",
+      ...(failed && { conclusion: status.state, ...(status.description != null && { description: status.description }) }) });
   }
   return { commit, results };
 }

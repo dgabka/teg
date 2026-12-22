@@ -2,6 +2,7 @@ import { encode, maxFrameBytes, messages, validate, version } from "../../protoc
 import type { LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
+import { withForgeFailure } from "./forge-gate.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
@@ -12,6 +13,8 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (task?.state !== "ready") return reject("invalid-message");
   // A ready Task with an earlier attempt is waiting for its original Agent.
   const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
+  const failure = previous && tx.latestForgeFailure(previous.id);
+  if (failure?.tails === null) return reject("invalid-message");
   const idle = tx.idleAgents(task.role).find(agent => {
     if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;
     if (previous) return agent.agentId === previous.agentId;
@@ -27,11 +30,13 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const { agentId } = selected.value;
   const attempt = { id: options.newId(), taskId, agentId };
   const instructions = `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`;
-  const message = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
-    attemptId: attempt.id, workspace: tx.agent(agentId)!.spec.workspace?.path ?? null, instructions });
+  const spec = tx.agent(agentId)!.spec;
+  const base = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
+    attemptId: attempt.id, workspace: spec.workspace?.path ?? null, instructions });
+  const { message, files } = failure?.tails ? withForgeFailure(base, spec.agentDir, failure.request, failure.tails) : { message: base };
   if (Buffer.byteLength(encode(message)) - 1 > maxFrameBytes) return reject("invalid-message");
   tx.assignTask(attempt);
-  tx.requestMessage(agentId, message);
+  tx.requestMessage(agentId, message, files);
   tx.appendEvent({ kind: "task-assigned", taskId, agentId, at: options.clock.now() });
   return ok(attempt);
 }

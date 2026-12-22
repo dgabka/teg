@@ -3,8 +3,7 @@ import type { Static, TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 
 export const version = 1;
-// Even with worst-case JSON escaping of text and IDs, a notice fits one frame.
-export const maxNoticeText = 1500;
+export const maxFrameBytes = 16 * 1024;
 const id = Type.String({ minLength: 1, maxLength: 256 });
 export const identitySchema = Type.Object({
   agentId: id,
@@ -152,7 +151,7 @@ const baseMessages = {
   }, exact),
   notice: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("notice"), id, ...goalIds.properties,
-    text: Type.String({ minLength: 1, maxLength: maxNoticeText }),
+    text: Type.String({ minLength: 1, maxLength: maxFrameBytes }),
   }, exact),
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
@@ -252,7 +251,6 @@ export function encode(message: object): string {
   return JSON.stringify(message) + "\n";
 }
 
-export const maxFrameBytes = 16 * 1024;
 export const maxLaunchFrameBytes = 1024 * 1024;
 
 export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameBytes, firstFrameLimit = limit): AsyncGenerator<string> {

@@ -54,6 +54,19 @@ export function githubForge(run = runGh): Forge {
   }
   const invalidRepository = { error: "Invalid GitHub repository address" };
   return {
+    async readJobLogTail({ repository, jobId }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      if (!Number.isSafeInteger(jobId) || jobId < 1) return { error: "Invalid GitHub job ID" };
+      try {
+        const log = await run(["api", ...(repo.host === "github.com" ? [] : ["--hostname", repo.host]),
+          "--method", "GET", `repos/${repo.slug}/actions/jobs/${jobId}/logs`,
+          "--allow-escape-sequences", "-H", "X-GitHub-Api-Version: 2022-11-28"]);
+        return { tail: log.split("\n").slice(log.endsWith("\n") ? -201 : -200).join("\n") };
+      } catch {
+        return { error: "GitHub job log unavailable" };
+      }
+    },
     async readCI({ repository, commit }) {
       const repo = target(repository);
       if (!repo) return invalidRepository;

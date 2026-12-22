@@ -23,7 +23,14 @@ export function fakeForge() {
   const pullRequests: (ForgePullRequest & Parameters<Forge["openDraft"]>[0])[] = [];
   const ci = new Map<string, Map<string, readonly CIResult[]>>();
   const reads: { repository: string; commit: string }[] = [];
+  const jobLogs = new Map<number, string>();
+  const logReads: Parameters<Forge["readJobLogTail"]>[0][] = [];
   const forge = {
+    async readJobLogTail(request) {
+      logReads.push(request);
+      const tail = jobLogs.get(request.jobId);
+      return tail === undefined ? { error: "Job log unavailable" } : { tail };
+    },
     async readCI({ repository, commit }): Promise<CIReadResult> {
       reads.push({ repository, commit });
       return { commit, results: ci.get(repository)?.get(commit) ?? [] };
@@ -54,7 +61,7 @@ export function fakeForge() {
       return pr;
     },
   } satisfies Forge;
-  return { forge, pullRequests, reads, setCI(repository: string, commit: string, results: readonly CIResult[]) {
+  return { forge, pullRequests, reads, jobLogs, logReads, setCI(repository: string, commit: string, results: readonly CIResult[]) {
     if (!ci.has(repository)) ci.set(repository, new Map());
     ci.get(repository)!.set(commit, results);
   } };

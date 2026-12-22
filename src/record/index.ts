@@ -26,6 +26,7 @@ import { forgeDelivery } from "./migrations/020-forge-delivery.ts";
 import { pullRequests } from "./migrations/021-pull-requests.ts";
 import { forgeGate } from "./migrations/022-forge-gate.ts";
 import { ciReads } from "./migrations/023-ci-reads.ts";
+import { forgeLogs } from "./migrations/024-forge-logs.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -64,7 +65,9 @@ export type CopyCommitResult = { status: "accepted"; commits: readonly CommitMet
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
 type AgentMessage = TaskMessage | Notice;
-export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage };
+export type ForgeMessageFiles = { failureId: string; logs: { name: string; jobId: number }[]; report?: { name: string; text: string } };
+export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage;
+  forgeFiles?: ForgeMessageFiles };
 // Effects from Records predating Goals lack the resolved repository.
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string; repository?: string };
 export type CreateWorkspaceEffect = Workspace & {
@@ -90,6 +93,10 @@ export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; ta
 export type PullRequestRef = { number: number; nodeId: string; url: string };
 export type PullRequestResult = PullRequestRef | { error: string };
 export type DraftResult = { draft: boolean } | { error: string };
+export type FetchForgeLogs = { kind: "fetch-forge-logs"; id: string; taskId: string; attemptId: string; repository: string;
+  pullRequest: PullRequestRef; reason: ForgeGateFailure["reason"]; timeoutMs?: number; jobIds: number[];
+  results: (CIResultRef & { conclusion: string; description?: string; failingJobs?: readonly { id: number; name: string }[] })[] };
+export type ForgeLogTails = Record<number, string | null>;
 type PullRequestStage = "waiting" | "mark-ready" | "ready" | "return-to-draft" | "draft";
 type ForgeGate = { state: "waiting" } | { state: "pending"; previousPass?: CIResultRef[] } |
   { state: "passed"; results: CIResultRef[] } | { state: "failed"; failure: ForgeGateFailure };
@@ -151,6 +158,14 @@ export function openRecord(path: string) {
       result_commit AS resultCommit, checkout, attempt_id AS attemptId, delivery_kind AS deliveryKind, state FROM tasks WHERE id = ?`).get(id) as
       (Omit<Task, "checkout"> & { checkout: string | null }) | undefined;
     if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
+  }
+  function forgeFailureRow(row: { request: string; tails: string | null } | undefined) {
+    if (row) return { request: JSON.parse(row.request) as FetchForgeLogs,
+      tails: row.tails === null ? null : JSON.parse(row.tails) as ForgeLogTails };
+  }
+  function forgeFailure(id: string) {
+    return forgeFailureRow(db.prepare("SELECT request, tails FROM forge_failures WHERE id = ?")
+      .get(id) as { request: string; tails: string | null } | undefined);
   }
   function taskPush(taskId: string, order: "latest" | "active") {
     const row = db.prepare(`SELECT request, result, retry_at AS retryAt FROM git_effects
@@ -274,8 +289,9 @@ export function openRecord(path: string) {
       db.prepare("UPDATE tasks SET result_commit = COALESCE(?, result_commit), state = ? WHERE id = ?")
         .run(commit ?? null, state, taskId);
     },
-    requestMessage(agentId: string | null, message: AgentMessage) {
-      db.prepare("INSERT INTO messages (id, agent_id, message) VALUES (?, ?, ?)").run(message.id, agentId, JSON.stringify(message));
+    requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles) {
+      db.prepare("INSERT INTO messages (id, agent_id, message, forge_files) VALUES (?, ?, ?, ?)")
+        .run(message.id, agentId, JSON.stringify(message), files ? JSON.stringify(files) : null);
     },
     addressChiefNotices(agentId: string) {
       db.prepare("UPDATE messages SET agent_id = ? WHERE agent_id IS NULL").run(agentId);
@@ -423,6 +439,18 @@ export function openRecord(path: string) {
       db.prepare("UPDATE pull_request_effects SET stage = ?, ci = ?, retry_at = ?, error = NULL WHERE id = ?")
         .run(stage, JSON.stringify(gate), nextReadAt, id);
     },
+    requestForgeLogs(effect: FetchForgeLogs) {
+      db.prepare("INSERT INTO forge_failures (id, attempt_id, request) VALUES (?, ?, ?)")
+        .run(effect.id, effect.attemptId, JSON.stringify(effect));
+    },
+    forgeFailure,
+    finishForgeLogs(id: string, tails: ForgeLogTails) {
+      db.prepare("UPDATE forge_failures SET tails = ? WHERE id = ?").run(JSON.stringify(tails), id);
+    },
+    latestForgeFailure(attemptId: string) {
+      return forgeFailureRow(db.prepare("SELECT request, tails FROM forge_failures WHERE attempt_id = ? ORDER BY rowid DESC LIMIT 1")
+        .get(attemptId) as { request: string; tails: string | null } | undefined);
+    },
     stopForgeReads(taskId: string) {
       db.prepare("UPDATE pull_request_effects SET stage = 'draft', ci = NULL, retry_at = NULL WHERE task_id = ? AND stage = 'waiting'")
         .run(taskId);
@@ -512,10 +540,11 @@ export function openRecord(path: string) {
         db.exec(pullRequests);
       }
       if (typeof version === "number" && version >= 0 && version <= 21) db.exec(forgeGate);
-      if (typeof version === "number" && version >= 0 && version <= 22) {
-        db.exec(ciReads);
+      if (typeof version === "number" && version >= 0 && version <= 22) db.exec(ciReads);
+      if (typeof version === "number" && version >= 0 && version <= 23) {
+        db.exec(forgeLogs);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 23) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 24) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -525,6 +554,7 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, goalForTask, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as
       { id: string; sessionLabel: string; blockId: string | null }[],
@@ -609,8 +639,13 @@ export function openRecord(path: string) {
         const { nodeId } = JSON.parse(row.result as string) as PullRequestRef;
         return { ...request, kind: "set-pull-request-draft" as const, nodeId, draft: row.stage === "return-to-draft" };
       }),
-      ...db.prepare("SELECT id, agent_id AS agentId, message FROM messages WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid")
-        .all().map(row => ({ kind: "send-message", ...row, message: JSON.parse(row.message as string) }) as SendMessageEffect),
+      ...db.prepare("SELECT request FROM forge_failures WHERE tails IS NULL ORDER BY rowid")
+        .all().map(row => JSON.parse(row.request as string) as FetchForgeLogs),
+      ...db.prepare(`SELECT id, agent_id AS agentId, message, forge_files FROM messages
+        WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid`).all().map(({ id, agentId, message, forge_files }): SendMessageEffect => ({
+        kind: "send-message", id: id as string, agentId: agentId as string | null, message: JSON.parse(message as string) as AgentMessage,
+        ...(forge_files !== null && { forgeFiles: JSON.parse(forge_files as string) as ForgeMessageFiles }),
+      })),
     ],
     events: () => db.prepare(`SELECT kind, agent_id AS agentId, task_id AS taskId,
       launch_number AS launchNumber, probe_id AS probeId, model_effect_id AS modelEffectId, message_id AS messageId,

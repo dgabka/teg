@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { agentsDirectory, programs, repositoryPaths, testPaths, testRootPrefix } from "../paths.ts";
-import { encode, lines, messages, receive, version } from "../protocol/index.ts";
+import { decode, encode, lines, maxFrameBytes, messages, receive, version } from "../protocol/index.ts";
 import { createKernel } from "../kernel/index.ts";
 import { openRecord } from "../record/index.ts";
 import { bareRepository, fakeClock, fakeForge, fakeHost, fakeModelLogin, fakeSandbox, fixtureGit, fixtureGitConfig, passStartupProbe } from "../testkit/index.ts";
@@ -1029,6 +1029,117 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
     } finally { await update.close(); }
   }
 });
+
+for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief and the sent-back Specialist ${overflow ? "via reports" : "inline"}`,
+  { timeout: 15_000 }, async t => {
+    const root = await realpath(await mkdtemp(testRootPrefix()));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const paths = testPaths(root);
+    await mkdir(paths.runtime);
+    const { source, first } = await bareRepository(root);
+    const repository = "https://github.com/owner/project.git";
+    const config = join(root, "global.gitconfig");
+    process.env.GIT_CONFIG_GLOBAL = config;
+    t.after(() => { process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig; });
+    await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n`);
+    const { forge, pullRequests, setCI, jobLogs, logReads } = fakeForge();
+    const clock = fakeClock();
+    const daemon = await startDaemon({ ...options(paths), clock, forge, host: fakeHost().host,
+      roles: new Map([["engineer", { env: {} }], ["lead", { kind: "chief", env: {} }]]) });
+    t.after(() => daemon.close());
+
+    const observed = openRecord(paths.record);
+    t.after(() => observed.close());
+    const chief = observed.agentStatuses().find(agent => agent.roleKind === "chief")!;
+    async function connect({ agentId, launchNumber }: typeof chief) {
+      const socket = createConnection(paths.launcherSocket);
+      const reader = lines(socket);
+      socket.write(encode({ version, kind: "launch-request", agentId, launchNumber }));
+      const spec = await receive(messages.launchSpec, reader);
+      socket.write(encode({ version, kind: "hello", agentId, launchNumber }));
+      await receive(messages.helloReply, reader);
+      const ack = (id: string) => socket.write(encode({ version, kind: "message-ack", id }));
+      return { socket, reader, spec, ack };
+    }
+    const supervisor = await connect(chief);
+    const created = await daemon.createGoal(editGoal(repository, first));
+    assert.ok(created.ok);
+    const { taskId } = created.value;
+    const specialist = observed.agentStatuses().find(agent => agent.roleKind === "specialist")!;
+    const engineer = await connect(specialist);
+    const task = await receive(messages.taskMessage, engineer.reader);
+    engineer.ack(task.id);
+    const workspace = task.workspace!;
+    await mkdir(join(workspace, ".github/workflows"), { recursive: true });
+    await writeFile(join(workspace, ".github/workflows/ci.yml"), "on: push\n");
+    fixtureGit(workspace, "add", ".github");
+    fixtureGit(workspace, "commit", "-m", "Add automation");
+    const commit = fixtureGit(workspace, "rev-parse", "HEAD");
+    assert.ok((await daemon.reportOutcome(specialist, { attemptId: task.attemptId, result: "done", summary: "Changed", commit })).ok);
+    supervisor.ack((await receive(messages.notice, supervisor.reader)).id); // The accepted attempt, before the Gate result.
+
+    const jobs = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, name: `job-${i + 1}` }));
+    const tail = Array.from({ length: 200 }, (_, i) => `retained line ${i + 51}\n`).join("");
+    for (const { id } of jobs.slice(0, -1)) jobLogs.set(id, `${id}: ${tail}`);
+    const description = overflow ? `Exact start ${"\u0001".repeat(3_000)} exact end` : "Tests timed out in queue";
+    setCI(repository, commit, [
+      { name: "CI", url: "https://example.test/workflow", status: "failed", conclusion: "failure", failingJobs: jobs },
+      { name: "External", url: "https://example.test/status", status: "failed", conclusion: "error", description },
+    ]);
+    clock.advance(30_000);
+    await daemon.renewModelTokens();
+    const noticeFrame = (await supervisor.reader.next()).value!;
+    const notice = decode(messages.notice, noticeFrame);
+    const chiefReport = await checkEvidence(notice.text, supervisor.spec.agentDir);
+    assert.ok(Buffer.byteLength(noticeFrame) <= maxFrameBytes);
+    const inlineNotice = encode({ ...notice, text: chiefReport });
+    assert.equal(Buffer.byteLength(inlineNotice) - 1 > maxFrameBytes, overflow);
+    assert.ok(chiefReport.length < maxFrameBytes, "JSON escaping, not character count, forces overflow");
+    supervisor.ack(notice.id);
+    jobLogs.clear();
+    supervisor.socket.write(encode({ version, kind: "send-back-task", sequence: 1, taskId, instructions: "Fix CI." }));
+    const receipt = await receive(messages.reportReceipt, supervisor.reader);
+    assert.equal(receipt.status, "applied");
+    const taskFrame = (await engineer.reader.next()).value!;
+    const revision = decode(messages.taskMessage, taskFrame);
+    assert.notEqual(revision.attemptId, task.attemptId);
+    assert.match(revision.instructions, /^Fix CI\./);
+    const specialistReport = await checkEvidence(revision.instructions, engineer.spec.agentDir);
+    assert.ok(Buffer.byteLength(taskFrame) <= maxFrameBytes);
+    if (overflow) {
+      const candidate = { ...revision, instructions: revision.instructions.slice(0, revision.instructions.indexOf("Pull request #")) + specialistReport };
+      assert.ok(Buffer.byteLength(encode(candidate)) - 1 > maxFrameBytes);
+      assert.equal(decode(messages.taskMessage, taskFrame).instructions.includes(description), false);
+    }
+    assert.deepEqual(logReads, jobs.map(({ id }) => ({ repository, jobId: id })));
+    assert.notEqual(observed.message(notice.id)?.acknowledgedAt ?? null, null);
+    assert.equal(observed.events().filter(event => event.kind === "message-sent" && event.messageId === notice.id).length, 1);
+
+    async function checkEvidence(text: string, agentDir: string) {
+      assert.ok(text.includes(pullRequests[0].url));
+      const reportPath = text.match(/Report: (.+)$/)?.[1];
+      assert.equal(reportPath !== undefined, overflow);
+      if (reportPath) {
+        assert.match(text, /2 failing results, 30 failing jobs/);
+        assert.equal(dirname(reportPath), agentDir);
+      }
+      const report = reportPath ? (await readFile(reportPath, "utf8")).trimEnd() : text;
+      assert.ok(report.includes(pullRequests[0].url));
+      assert.match(report, /CI \[failure\]: https:\/\/example\.test\/workflow/);
+      assert.match(report, /External \[error\]: https:\/\/example\.test\/status/);
+      assert.ok(report.includes(`Description: ${description}`));
+      assert.match(report, /job-30 \(job 30\): log unavailable/);
+      const logs = [...report.matchAll(/job-\d+ \(job (\d+)\): (\/[^\n]+\.log)$/gm)];
+      assert.equal(logs.length, 29);
+      for (const [, id, path] of logs) {
+        assert.equal(dirname(path), agentDir);
+        const contents = await readFile(path, "utf8");
+        assert.equal(contents.trimEnd().split("\n").length, 200);
+        assert.equal(contents, `${id}: ${tail}`);
+      }
+      return report;
+    }
+  });
 
 for (const restart of [false, true]) {
   test(`acceptance waits for a closed Agent's launcher${restart ? " across restart" : " and reports a kept Workspace"}`,
