@@ -252,8 +252,8 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "fetch-checkout": {
-              const base = record.task(effect.taskId)?.startCommit;
-              if (!base) throw new Error("Checkout effect has no Task start commit");
+              const task = record.task(effect.taskId);
+              if (!task) throw new Error("Checkout effect has no Task");
               // Only effects written before Goal creation moved identification into preflight need this lookup.
               const identified = effect.repository === undefined ? await git.identify(effect.source) :
                 { repository: effect.repository, source: effect.source };
@@ -263,15 +263,19 @@ export async function startDaemon(options: DaemonOptions) {
               }
               const { repository, source } = identified;
               const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
-              const failure = await git.fetchCheckout({ source, gitDir });
-              if (failure) {
-                result = kernel.checkoutFinished(effect.id, failure);
+              const branch = record.goalForTask(effect.taskId)?.branch ?? undefined;
+              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source: task.startCommit ? source : repository });
+              if ("error" in fetched) {
+                result = kernel.checkoutFinished(effect.id, fetched);
                 break;
               }
-              const copied = await git.copyCommit({ id: effect.id, gitDir, kernelDir, commit: base, base });
+              const startCommit = task.startCommit ?? fetched.head;
+              // An unfinished effect can see a new default head after restart. Each seed copy pins its own commit.
+              const id = task.startCommit ? effect.id : `${effect.id}:${startCommit}`;
+              const copied = await git.copyCommit({ id, gitDir, kernelDir, commit: startCommit, base: startCommit });
               if (copied.status === "not-descendant") throw new Error("Task start commit must be its own ancestor");
               result = kernel.checkoutFinished(effect.id, copied.status === "missing-commit" ? { error: "missing-start-commit" }
-                : { repository, gitDir, ...(isAbsolute(source) ? { userCheckout: source } : {}) });
+                : { repository, gitDir, startCommit, baseBranch: fetched.baseBranch, ...(isAbsolute(source) ? { userCheckout: source } : {}) });
               break;
             }
             case "create-workspace":

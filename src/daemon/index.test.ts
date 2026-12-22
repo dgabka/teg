@@ -482,6 +482,49 @@ for (const [failure, probe] of [
   });
 }
 
+test("Tasks without a start commit use the address's default head, while explicit starts are kept", { timeout: 10_000 }, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, author, first, push } = await bareRepository(root);
+  fixtureGit(author, "remote", "add", "origin", source);
+  fixtureGit(author, "switch", "-c", "local");
+  fixtureGit(author, "commit", "--allow-empty", "-m", "unpushed");
+  const localHead = fixtureGit(author, "rev-parse", "HEAD");
+  fixtureGit(author, "switch", "main");
+  const remoteHead = await push("remote head");
+  fixtureGit(source, "branch", "stable/release", remoteHead);
+  fixtureGit(source, "symbolic-ref", "HEAD", "refs/heads/stable/release");
+  fixtureGit(source, "branch", "-f", "main", first);
+  fixtureGit(author, "switch", "local");
+
+  const { host } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host });
+  try {
+    const { stdout } = await exec(process.execPath,
+      [programs.cli, "dev-create-task", "engineer", author, "fix/default", "Edit file.txt."], {
+        env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
+      });
+    const defaultId = /^Task (\S+) created$/m.exec(stdout)?.[1];
+    assert.ok(defaultId);
+    const explicit = await daemon.createGoal(editGoal(author, localHead, "fix/explicit"));
+    assert.ok(explicit.ok);
+    const view = (await status(paths)).stdout;
+    for (const [id, commit] of [[defaultId, remoteHead], [explicit.value.taskId, localHead]]) {
+      const task = daemon.task(id)!;
+      assert.equal(task.state, "assigned");
+      assert.equal(task.resultCommit, commit);
+      assert.equal(task.startCommit, commit);
+      assert.equal(task.baseBranch, "stable/release");
+      const attempt = daemon.attempt(task.attemptId!)!;
+      const workspace = daemon.agent(attempt.agentId)!.spec.workspace!;
+      assert.equal(fixtureGit(workspace.path, "rev-parse", "HEAD"), commit);
+      assert.match(view, new RegExp(`${id}: assigned[^\n]*Base branch: stable/release[^\n]*Start commit: ${commit}`));
+    }
+  } finally { await daemon.close(); }
+});
+
 test("invalid Task sources finish on replay and on submission without blocking valid Tasks", { timeout: 10_000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -503,9 +546,9 @@ test("invalid Task sources finish on replay and on submission without blocking v
     replayId = task.value.taskId;
   } finally { record.close(); }
 
-  const submit = async (repository: string, commit: string, branch: string) => {
+  const submit = async (repository: string, commit: string | undefined, branch: string) => {
     const { stdout } = await exec(process.execPath,
-      [programs.cli, "dev-create-task", input.role, repository, commit, branch, input.instructions], {
+      [programs.cli, "dev-create-task", input.role, repository, ...(commit ? [commit] : []), branch, input.instructions], {
         env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
       });
     const id = /^Task (\S+) created$/m.exec(stdout)?.[1];
@@ -518,6 +561,16 @@ test("invalid Task sources finish on replay and on submission without blocking v
     failed.set(await submit(source, "b".repeat(40), "fix/missing-start"), "missing-start-commit");
     failed.set(await submit(join(root, "missing.git"), first, "fix/missing-repo"), "repository-unavailable");
     failed.set(await submit(`file:///${root}/missing%XX`, first, "fix/malformed-url"), "repository-unavailable");
+    const unreachable = join(root, "unreachable.git");
+    fixtureGit(root, "clone", "--", source, unreachable);
+    fixtureGit(unreachable, "remote", "set-url", "origin", join(root, "gone.git"));
+    failed.set(await submit(unreachable, undefined, "fix/unreachable"), "repository-unavailable");
+    const unborn = join(root, "unborn.git");
+    fixtureGit(root, "init", "--bare", unborn);
+    failed.set(await submit(unborn, undefined, "fix/unborn"), "no-default-branch");
+    fixtureGit(source, "branch", "fix/taken", first);
+    failed.set(await submit(source, undefined, "fix/taken"), "remote-branch-in-use");
+    assert.equal(blocks.size, 0);
     const valid = await daemon.createGoal(input);
     assert.ok(valid.ok);
     assert.ok(daemon.task(valid.value.taskId)?.attemptId);

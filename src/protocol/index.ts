@@ -27,7 +27,8 @@ export const reportOutcome = Type.Object({
   summary: Type.String({ minLength: 1, maxLength: 1000 }),
   commit: Type.Optional(commitId),
 }, exact);
-const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit")]);
+const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit"),
+  Type.Literal("no-default-branch"), Type.Literal("remote-branch-in-use")]);
 export type CheckoutError = Static<typeof checkoutError>;
 const taskState = Type.Union([Type.Literal("pending"), Type.Literal("ready"), Type.Literal("assigned"),
   Type.Literal("done"), Type.Literal("failed")]);
@@ -51,7 +52,7 @@ export const messages = {
   createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
     title: Type.String(), role: id, instructions: Type.String(),
     repository: Type.Optional(Type.Object({ address: Type.String({ pattern: "^[^\\u0000]+$" }),
-      branch: Type.String(), startCommit: commitId }, exact)),
+      branch: Type.String(), startCommit: Type.Optional(commitId) }, exact)),
   }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), goalId: id, taskId: id }, exact),
   statusReply: Type.Object({
@@ -64,6 +65,7 @@ export const messages = {
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState,
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
+      baseBranch: Type.Union([Type.String(), Type.Null()]), startCommit: Type.Union([commitId, Type.Null()]),
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
       reportedResult: Type.Union([reportResult, Type.Null()]),
       outcome: Type.Union([reportResult, copyRejection, Type.Null()]),

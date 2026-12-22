@@ -6,10 +6,11 @@ import { requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
-  repository?: { source: string; branch: string; startCommit: string } &
+  repository?: { source: string; branch: string; startCommit?: string } &
     ({ repository: string } | { error: "repository-unavailable" });
 };
 
+const exactCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const mentionsTeg = /(?:^|[^\p{L}\p{M}\p{N}])teg(?:$|[^\p{L}\p{M}\p{N}])/iu;
 
 function validBranch(branch: string) {
@@ -32,7 +33,8 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   const identity = repository && "repository" in repository ? repository.repository : null;
   if (repository) {
     const { branch } = repository;
-    if (!source || source.includes("\0") || !startCommit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(startCommit) ||
+    if (!source || source.includes("\0") || (repository.startCommit !== undefined &&
+      (typeof repository.startCommit !== "string" || !exactCommit.test(repository.startCommit))) ||
       identity === "" || identity?.includes("\0")) return reject("invalid-message");
     if (typeof branch !== "string" || !validBranch(branch) || mentionsTeg.test(branch)) return reject("invalid-branch");
     if (identity !== null && tx.branchReserved(identity, branch)) return reject("branch-in-use");
@@ -58,7 +60,8 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
   if (effect?.request.kind !== "fetch-checkout") return reject("invalid-message");
   const { taskId } = effect.request;
   const previous = effect.result;
-  if (!previous && tx.task(taskId)?.state !== "pending") return reject("invalid-message");
+  const task = tx.task(taskId);
+  if (!task || (!previous && task.state !== "pending")) return reject("invalid-message");
   const at = options.clock.now();
   if ("error" in result) {
     if (previous) return "error" in previous && previous.error === result.error ? ok(undefined) : reject("invalid-message");
@@ -67,10 +70,12 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
     tx.appendEvent({ kind: "checkout-failed", taskId, error: result.error, at });
   } else {
     if (!result.repository || (effect.request.repository !== undefined && result.repository !== effect.request.repository) ||
-      !result.gitDir.startsWith("/") ||
+      !result.gitDir.startsWith("/") || !result.baseBranch || !exactCommit.test(result.startCommit) ||
+      (task.startCommit !== null && task.startCommit !== result.startCommit) ||
       (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
     if (previous) return "repository" in previous && previous.repository === result.repository &&
-      previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout ? ok(undefined) : reject("invalid-message");
+      previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout &&
+      previous.baseBranch === result.baseBranch && previous.startCommit === result.startCommit ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
     tx.setCheckout(taskId, result);
     tx.appendEvent({ kind: "checkout-fetched", taskId, at });

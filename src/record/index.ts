@@ -16,6 +16,7 @@ import { cancelledDelivery } from "./migrations/010-cancelled-delivery.ts";
 import { taskStates } from "./migrations/011-task-states.ts";
 import { taskLaunchFailures } from "./migrations/012-task-launch-failures.ts";
 import { goals } from "./migrations/013-goals.ts";
+import { taskBase } from "./migrations/014-task-base.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -35,11 +36,13 @@ export type Agent = LaunchIdentity & {
 export type CreateBlockEffect = LaunchIdentity & { kind: "create-block"; id: string; sessionLabel: string };
 type Effect = CreateBlockEffect & { blockId: string | null };
 export type Checkout = { repository: string; gitDir: string; userCheckout?: string };
-export type CheckoutResult = Checkout | { error: CheckoutError };
+type PreparedCheckout = Checkout & { baseBranch: string; startCommit: string };
+export type CheckoutResult = PreparedCheckout | { error: CheckoutError };
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; source: string | null; instructions: string;
-  startCommit: string | null; resultCommit: string | null; checkout: Checkout | null; attemptId: string | null;
+  baseBranch: string | null; startCommit: string | null; resultCommit: string | null;
+  checkout: Checkout | null; attemptId: string | null;
   state: TaskState;
 };
 type OutcomeReport = Omit<ReportOutcome, "attemptId">;
@@ -104,10 +107,14 @@ export function openRecord(path: string) {
     return { ...agent, spec: { ...JSON.parse(launch_spec) as Omit<LaunchSpec, "sessionId">, sessionId: conversation_id } };
   }
   function task(id: string): Task | undefined {
-    const row = db.prepare(`SELECT id, role, source, instructions, start_commit AS startCommit,
+    const row = db.prepare(`SELECT id, role, source, instructions, base_branch AS baseBranch, start_commit AS startCommit,
       result_commit AS resultCommit, checkout, attempt_id AS attemptId, state FROM tasks WHERE id = ?`).get(id) as
       (Omit<Task, "checkout"> & { checkout: string | null }) | undefined;
     if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
+  }
+  function goalForTask(taskId: string) {
+    return db.prepare("SELECT branch, state FROM goals WHERE task_id = ?")
+      .get(taskId) as { branch: string | null; state: "open" | "ready" } | undefined;
   }
   function attempt(id: string): Attempt | undefined {
     const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome FROM attempts WHERE id = ?`)
@@ -251,10 +258,7 @@ export function openRecord(path: string) {
       db.prepare("INSERT INTO goals (id, task_id, title, repository, branch) VALUES (?, ?, ?, ?, ?)")
         .run(goal.id, goal.taskId, goal.title, goal.repository, goal.branch);
     },
-    goalForTask(taskId: string) {
-      return db.prepare("SELECT branch, state FROM goals WHERE task_id = ?")
-        .get(taskId) as { branch: string | null; state: "open" | "ready" } | undefined;
-    },
+    goalForTask,
     branchReserved(repository: string, branch: string) {
       // Git cannot store both a ref and a directory of refs under that name.
       return !!db.prepare(`SELECT 1 FROM goals WHERE repository = ? AND (branch = ? OR
@@ -264,12 +268,13 @@ export function openRecord(path: string) {
     readyGoal(taskId: string, checkout: string | null) {
       db.prepare("UPDATE goals SET state = 'ready', delivered_checkout = ? WHERE task_id = ?").run(checkout, taskId);
     },
-    insertTask(task: Omit<Task, "attemptId">) {
+    insertTask(task: Omit<Task, "attemptId" | "baseBranch">) {
       db.prepare(`INSERT INTO tasks (id, role, source, instructions, start_commit, result_commit, state)
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(task.id, task.role, task.source, task.instructions, task.startCommit, task.resultCommit, task.state);
     },
-    setCheckout(taskId: string, checkout: Checkout) {
-      db.prepare("UPDATE tasks SET checkout = ?, state = 'ready' WHERE id = ?").run(JSON.stringify(checkout), taskId);
+    setCheckout(taskId: string, { baseBranch, startCommit, ...checkout }: PreparedCheckout) {
+      db.prepare(`UPDATE tasks SET checkout = ?, base_branch = ?, start_commit = ?, result_commit = ?, state = 'ready' WHERE id = ?`)
+        .run(JSON.stringify(checkout), baseBranch, startCommit, startCommit, taskId);
     },
     requestGit(effect: GitEffect) {
       db.prepare("INSERT INTO git_effects (id, task_id, agent_id, repository, request) VALUES (?, ?, ?, ?, ?)")
@@ -320,6 +325,8 @@ export function openRecord(path: string) {
   };
   type Tx = typeof tx;
   try {
+    // SQLite requires foreign keys off while replacing a referenced table.
+    db.exec("PRAGMA foreign_keys = OFF");
     transaction(() => {
       const version = db.prepare("PRAGMA user_version").get()?.user_version;
       if (version === 0) db.exec(initial);
@@ -335,15 +342,19 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 10) db.exec(taskStates);
       if (typeof version === "number" && version >= 0 && version <= 11) db.exec(taskLaunchFailures);
       if (typeof version === "number" && version >= 0 && version <= 12) db.exec(goals);
-      else if (version !== 13) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 13) {
+        db.exec(taskBase);
+        if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
+      } else if (version !== 14) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
+    db.exec("PRAGMA foreign_keys = ON");
   } catch (error) {
     db.close();
     throw error;
   }
   return {
-    agent, task, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    agent, task, goalForTask, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus,
     goalStatuses: (): Status["goals"] => (db.prepare(`SELECT g.id, g.title, g.state, g.task_id AS taskId,
       g.branch, g.delivered_checkout AS checkout,
       CASE WHEN a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS resultCommit
@@ -351,7 +362,8 @@ export function openRecord(path: string) {
       (Omit<Status["goals"][number], "delivery"> & { branch: string | null; checkout: string | null })[])
       .map(({ branch, checkout, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null })),
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
-      t.attempt_id AS attemptId, t.result_commit AS resultCommit, e.error AS checkoutError,
+      t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,
+      t.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()

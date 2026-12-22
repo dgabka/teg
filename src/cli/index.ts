@@ -28,7 +28,7 @@ function printStatus({ goals, tasks, agents, probe }: Status) {
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
     const attempt = task.reportedResult || task.outcome
       ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
-    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt}`);
+    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
   }
   console.log("Agents:");
   for (const agent of agents) {
@@ -53,13 +53,15 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "status-request" }, statusResponse, Infinity);
       if (reply.kind === "reject") throw new Error(reply.reason);
       printStatus(reply);
-    } else if (command === "dev-create-task" && args.length === 5) {
-      const [role, address, startCommit, branch, instructions] = args;
+    } else if (command === "dev-create-task" && (args.length === 4 || args.length === 5)) {
+      const [role, address] = args;
+      const [branch, instructions] = args.slice(-2);
+      const startCommit = args.length === 5 ? args[2] : undefined;
       // Resolve local paths in the caller's shell, not the kernel's working directory.
       const source = address && !/^[^/]+:/.test(address) ? resolve(address) : address;
       const title = instructions.split(/\r?\n/, 1)[0];
       const goal = validate(messages.createGoal, { version, kind: "create-goal", title, role, instructions,
-        repository: { address: source, branch, startCommit } });
+        repository: { address: source, branch, ...(startCommit === undefined ? {} : { startCommit }) } });
       const reply = await request(goal, createGoalResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);

@@ -144,7 +144,22 @@ export const git: Git = {
     if (typeof originPath === "object") return originPath;
     return { source, repository: originPath ?? origin };
   },
-  async fetchCheckout({ gitDir, source }) {
+  async fetchCheckout({ gitDir, source, repository, branch }) {
+    const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
+    const refs = await run(["ls-remote", "--symref", "--", repository, "HEAD", ...(goalRef ? [goalRef] : [])]).catch(error => {
+      if (typeof error.code === "number") return unavailable;
+      throw error;
+    });
+    if (typeof refs !== "string") return refs;
+    const advertised = refs.split("\n").map(line => line.split("\t"));
+    if (goalRef && advertised.some(([value, name]) => name === goalRef && !value.startsWith("ref: "))) {
+      return { error: "remote-branch-in-use" };
+    }
+    const baseBranch = advertised.find(([value, name]) => name === "HEAD" && value.startsWith("ref: refs/heads/"))
+      ?.[0].slice("ref: refs/heads/".length);
+    const head = advertised.find(([value, name]) => name === "HEAD" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value))?.[0];
+    if (!baseBranch || !head) return { error: "no-default-branch" };
+
     if (!await exists(gitDir)) {
       const parent = dirname(gitDir);
       await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -162,9 +177,14 @@ export const git: Git = {
     }
     // A real directory lets the sandbox bind it read-only without creating a host-side stub.
     await mkdir(join(gitDir, "hooks"), { recursive: true });
-    const fetched = await sourceCommand([`--git-dir=${gitDir}`, "fetch", "--no-tags", "--no-recurse-submodules", "--",
-      source, "+refs/*:refs/teg-source/*"]);
-    if (fetched === unavailable) return unavailable;
+    const inCheckout = `--git-dir=${gitDir}`;
+    const fetch = [inCheckout, "fetch", "--no-tags", "--no-recurse-submodules", "--"];
+    if (await sourceCommand([...fetch, source, "+refs/*:refs/teg-source/*"])) return unavailable;
+    // The user's Checkout may be behind the address, or the branch may have moved since ls-remote.
+    if (!await hasCommit(inCheckout, head) && await sourceCommand([...fetch, repository, `+${head}:refs/teg-address/HEAD`])) {
+      return unavailable;
+    }
+    return { baseBranch, head };
   },
   async createWorkspace({ gitDir, path, branch, commit }) {
     const inCheckout = [`--git-dir=${gitDir}`];

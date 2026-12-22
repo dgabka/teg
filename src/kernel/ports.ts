@@ -1,4 +1,4 @@
-import type { LaunchSpec } from "../protocol/index.ts";
+import type { CheckoutError, LaunchSpec } from "../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, ModelProvider, ModelTokenResult } from "../record/index.ts";
 
 export interface Sandbox {
@@ -15,7 +15,8 @@ type RepositoryUnavailable = { error: "repository-unavailable" };
 
 export interface Git {
   identify(source: string): Promise<{ source: string; repository: string } | RepositoryUnavailable>;
-  fetchCheckout(request: { source: string; gitDir: string }): Promise<RepositoryUnavailable | undefined>;
+  fetchCheckout(request: { source: string; repository: string; branch?: string; gitDir: string }):
+    Promise<{ baseBranch: string; head: string } | { error: Exclude<CheckoutError, "missing-start-commit"> }>;
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string }):
     Promise<{ path: string; gitDir: string; branch: string }>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
