@@ -63,7 +63,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     tx.startLaunch(identity);
   } else {
     const task = "taskId" in input ? tx.task(input.taskId) : undefined;
-    if ("taskId" in input && task?.state !== "ready") {
+    if ("taskId" in input && (task?.state !== "ready" || task.attemptId !== null)) {
       return reject("invalid-message");
     }
     const roleName = "role" in input ? input.role : task?.role;

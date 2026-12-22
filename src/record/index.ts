@@ -20,6 +20,7 @@ import { taskBase } from "./migrations/014-task-base.ts";
 import { goalAcceptance } from "./migrations/015-goal-acceptance.ts";
 import { reportGoal } from "./migrations/016-report-goal.ts";
 import { notices } from "./migrations/017-notices.ts";
+import { sendBack } from "./migrations/018-send-back.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -65,7 +66,8 @@ type CopyCommitEffect = {
   gitDir: string; commit: string; base: string;
 };
 export type BranchDelivery = { branch: string; gitDir: string; commit: string };
-type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; repository: string };
+// Effects from Records predating send-back lack the attempt ID.
+type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; attemptId?: string; repository: string };
 type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string; taskId: string; agentId: string };
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | RemoveWorkspaceEffect;
@@ -77,7 +79,7 @@ type Event = { at: number } & (
   | { kind: "task-created" | "goal-created" | "goal-ready" | "goal-accepted" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
-  | { kind: "workspace-requested" | "workspace-created" | "task-assigned" |
+  | { kind: "workspace-requested" | "workspace-created" | "task-assigned" | "task-sent-back" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected" | "agent-block-closed" | "agent-retired" |
     "workspace-kept" | "workspace-removed"; taskId: string; agentId: string }
   | (LaunchIdentity & { kind: "message-send-requested" | "message-sent" | "message-acknowledged"; messageId: string })
@@ -221,6 +223,10 @@ export function openRecord(path: string) {
     },
     finishOutcome(attemptId: string, outcome: NonNullable<Attempt["outcome"]>) {
       db.prepare("UPDATE attempts SET outcome = ? WHERE id = ?").run(outcome, attemptId);
+    },
+    reopenTask(taskId: string, instructions: string) {
+      db.prepare("UPDATE tasks SET state = 'ready', instructions = ? WHERE id = ?").run(instructions, taskId);
+      db.prepare("UPDATE goals SET state = 'open', delivered_checkout = NULL WHERE task_id = ?").run(taskId);
     },
     finishTask(taskId: string, state: "done" | "failed", commit?: string) {
       db.prepare("UPDATE tasks SET result_commit = COALESCE(?, result_commit), state = ? WHERE id = ?")
@@ -400,10 +406,11 @@ export function openRecord(path: string) {
         db.exec(goalAcceptance);
       }
       if (typeof version === "number" && version >= 0 && version <= 15) db.exec(reportGoal);
-      if (typeof version === "number" && version >= 0 && version <= 16) {
-        db.exec(notices);
+      if (typeof version === "number" && version >= 0 && version <= 16) db.exec(notices);
+      if (typeof version === "number" && version >= 0 && version <= 17) {
+        db.exec(sendBack);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 17) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 18) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");

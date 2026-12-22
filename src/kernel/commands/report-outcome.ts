@@ -3,7 +3,7 @@ import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate 
 import type { JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
-import { createGoal } from "./task.ts";
+import { createGoal, sendBackTask } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
@@ -18,7 +18,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   identified?: Awaited<ReturnType<Git["identify"]>>) {
   try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
-  const caller = authorize(tx, identity, input.kind === "create-goal" ? "chief" : "specialist");
+  const caller = authorize(tx, identity, input.kind === "report-outcome" ? "specialist" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -32,6 +32,11 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
       source: repository.address, branch: repository.branch, ...identified,
     } }, options);
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId);
+    return result;
+  }
+  if (input.kind === "send-back-task") {
+    const result = sendBackTask(tx, input, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
   const { version: _, kind: _kind, sequence: _sequence, ...outcome } = input;
@@ -101,7 +106,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   if (accepted) {
     tx.finishTask(taskId, "done", commit);
     const goal = tx.goalForTask(taskId);
-    if (goal?.branch) tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId,
+    if (goal?.branch) tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
       repository, gitDir, branch: goal.branch, commit });
   }
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
@@ -113,14 +118,16 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
 export function branchDelivered(tx: Tx, id: string, result: BranchDelivery, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "deliver-branch") return reject("invalid-message");
-  const { taskId, branch, gitDir, commit } = effect.request;
+  const { taskId, attemptId, branch, gitDir, commit } = effect.request;
   if (result.branch !== branch || result.gitDir !== gitDir || result.commit !== commit) return reject("invalid-message");
   if (effect.result) return ok(undefined);
-  const task = tx.task(taskId);
-  if (task?.state !== "done" || task.resultCommit !== commit || tx.goalForTask(taskId)?.state !== "open") {
-    return reject("invalid-message");
-  }
+  const task = tx.task(taskId)!;
+  const latest = tx.attempt(task.attemptId!)!;
   tx.finishGit(id, result);
+  // Delivery may finish after Chief has already sent this attempt back.
+  if (task.state !== "done" || (attemptId !== undefined && latest.id !== attemptId) ||
+    latest.outcome !== "done" || latest.reported?.commit !== commit) return ok(undefined);
+  if (task.resultCommit !== commit || tx.goalForTask(taskId)?.state !== "open") return reject("invalid-message");
   tx.readyGoal(taskId, gitDir);
   tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
   requestChiefNotice(tx, taskId, `Goal ready; branch ${branch} in ${gitDir}.`, options);

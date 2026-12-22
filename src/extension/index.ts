@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, helloResponse, identitySchema, journalReport,
-  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, sameLaunch, validate, version,
+  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, sameLaunch, sendBackTask, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -19,7 +19,7 @@ type Pi = {
   on(event: "session_before_compact", handler: () => { cancel: true }): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
-    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals;
+    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -124,6 +124,14 @@ export default async function teg(pi: Pi) {
           return { content: [{ type: "text", text: JSON.stringify(receipt.result) }] };
         },
       });
+      pi.registerTool({ name: "send_back_task", label: "Send Task back", parameters: sendBackTask,
+        description: "Give an ended Task new instructions in the same Specialist's Conversation and Workspace.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "send-back-task", ...validate(sendBackTask, input) });
+          return { content: [{ type: "text", text: "Task sent back to its Specialist." }] };
+        },
+      });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
         description: "List open and ready Goals, their Tasks, results and delivery, and configured Specialist Roles.",
         async execute(_id, input) {
@@ -174,8 +182,9 @@ export default async function teg(pi: Pi) {
       submit = async command => {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
-        const subject = command.kind === "create-goal" ? "Goal" : "outcome";
-        const disconnected = () => receipt.reject(new Error(`Teg channel closed before the ${subject} receipt`));
+        const subject = command.kind === "create-goal" ? "Goal" : command.kind === "send-back-task" ? "Task send-back" : "Task outcome";
+        const disconnected = () => receipt.reject(new Error(
+          `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
         let ownSequence: number | undefined;
         reporting = reporting.then(async () => {
@@ -204,7 +213,7 @@ export default async function teg(pi: Pi) {
         try {
           const [, verdict] = await Promise.all([reporting, receipt.promise]);
           if (verdict.status === "rejected") {
-            throw new Error(`${command.kind === "create-goal" ? "Goal" : "Task outcome"} rejected: ${verdict.reason}`);
+            throw new Error(`${subject} rejected: ${verdict.reason}`);
           }
           return verdict;
         } finally {

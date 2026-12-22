@@ -1,5 +1,5 @@
 import { maxFrameBytes } from "../../protocol/index.ts";
-import type { CheckoutError, CreateGoalRequest } from "../../protocol/index.ts";
+import type { CheckoutError, CreateGoalRequest, SendBackTask } from "../../protocol/index.ts";
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
@@ -54,6 +54,20 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
     tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId, source, repository: identity });
   }
   return ok({ goalId, taskId });
+}
+
+export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, options: KernelOptions) {
+  const task = tx.task(taskId);
+  const goal = tx.goalForTask(taskId);
+  const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
+  if (!attempt?.outcome || task?.state === "ready" || !goal) return reject("invalid-message");
+  if (goal.state === "accepted") return reject("goal-already-accepted");
+  const agent = tx.agent(attempt.agentId);
+  if (!agent || agent.state === "stopped" || tx.retirement(attempt.agentId) ||
+    Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2) return reject("invalid-message");
+  tx.reopenTask(taskId, instructions);
+  tx.appendEvent({ kind: "task-sent-back", taskId, agentId: attempt.agentId, at: options.clock.now() });
+  return ok(undefined);
 }
 
 function recordCheckoutFailure(tx: Tx, taskId: string, error: CheckoutError, options: KernelOptions) {

@@ -247,6 +247,127 @@ const goalInput = { role: "engineer", title: "Make a change", instructions: "Mak
 const plan = { role: "engineer", title: "Make a plan", instructions: "Make a plan" };
 const preparedCheckout = { repository: "/source", gitDir: "/checkouts/source.git", baseBranch: "main", startCommit: commit };
 
+for (const deliveryPending of [false, true]) test(`Chief sends repository work back when delivery is ${deliveryPending ? "pending" : "finished"}`, t => {
+  const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1",
+    "attempt-1", "message-1", "effect-1", "copy-1", "delivery-1", ...chiefIds,
+    "other", "c11a1b37-7cea-4f4a-9a05-de7df8010303", "other-launch", "attempt-2", "message-2", "copy-2", "notice-2",
+    "delivery-2", "notice-3"]);
+  assert.ok(kernel.createGoal(goalInput).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  const workspace = { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1", gitDir: preparedCheckout.gitDir };
+  assert.ok(kernel.workspaceCreated("workspace-1", workspace).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.hello(specialist).ok);
+  const first = "2".repeat(40);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "First change", commit: first }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted" }).ok);
+  const delivery = { branch: start.branch, gitDir: workspace.gitDir, commit: first };
+  if (!deliveryPending) assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
+  assert.equal(kernel.status().goals[0].state, deliveryPending ? "open" : "ready");
+
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = { agentId: "chief", launchNumber: 1 };
+  assert.ok(kernel.launch({ role: "engineer" }).ok);
+  assert.ok(kernel.modelTokenFinished("other-launch", { expires: 600_000 }).ok);
+  assert.ok(kernel.hello({ agentId: "other", launchNumber: 1 }).ok);
+  const command = { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Add the second change" } as const;
+  assert.deepEqual(kernel.applyReport(chief, command), { ok: true, value: undefined });
+  assert.equal(kernel.status().goals[0].state, "open");
+  assert.equal(kernel.status().goals[0].delivery, null);
+  const waiting = record.pendingEffects();
+  assert.equal(kernel.dispatch("task-1", ["other"]).ok, false);
+  assert.deepEqual(record.readyTasks(), ["task-1"]);
+  assert.deepEqual(record.pendingEffects(), waiting);
+  assert.deepEqual(kernel.dispatch("task-1", ["other", specialist.agentId]),
+    { ok: true, value: { id: "attempt-2", taskId: "task-1", agentId: specialist.agentId } });
+  assert.deepEqual(record.message("message-2")?.message, { version: 1, kind: "task-message", id: "message-2",
+    taskId: "task-1", attemptId: "attempt-2", workspace: workspace.path, instructions: command.instructions });
+  assert.equal(record.attempt("attempt-1")?.outcome, "done");
+
+  assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
+  assert.equal(kernel.status().goals[0].state, "open");
+  const second = "3".repeat(40);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "Second change", commit: second }).ok);
+  const copy = record.pendingEffects().find(effect => effect.kind === "copy-commit");
+  assert.equal(copy?.base, first);
+  assert.ok(kernel.copyCommitFinished("copy-2", { status: "accepted" }).ok);
+  assert.equal(kernel.status().goals[0].state, "open");
+  assert.ok(kernel.branchDelivered("delivery-2", { ...delivery, commit: second }).ok);
+  assert.equal(kernel.status().goals[0].state, "ready");
+  assert.equal(kernel.status().goals[0].resultCommit, second);
+  const events = record.events();
+  assert.deepEqual(kernel.applyReport(chief, command), { ok: true, value: undefined });
+  assert.deepEqual(record.events(), events);
+});
+
+test("rejected send-backs leave the Record unchanged", t => {
+  const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds, "attempt-1", "message-1",
+    "notice-1", "notice-2", "task-2", "other", "c11a1b37-7cea-4f4a-9a05-de7df8010303",
+    "other-launch", "attempt-2", "message-2", "notice-3"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = { agentId: "chief", launchNumber: 1 };
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.createGoal(plan).ok);
+  const command = { version: 1 as const, kind: "send-back-task" as const, sequence: 1, taskId: "task-1", instructions: "Revise it" };
+  const snapshot = () => ({ status: kernel.status(), events: record.events(), effects: record.pendingEffects(),
+    task: record.task("task-1"), stoppedTask: record.task("task-2") });
+  const rejectsUnchanged = (identity = chief, input = command) => {
+    const before = snapshot();
+    assert.equal(kernel.applyReport(identity, input).ok, false);
+    assert.deepEqual(snapshot(), before);
+  };
+  rejectsUnchanged(); // No attempt.
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  rejectsUnchanged(); // Running attempt.
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Planned" }).ok);
+  rejectsUnchanged(specialist);
+  rejectsUnchanged(chief, { ...command, instructions: "\\".repeat(9000) });
+  assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
+  rejectsUnchanged();
+  assert.ok(kernel.createGoal(plan).ok);
+  assert.ok(kernel.dispatch("task-2", []).ok);
+  assert.ok(kernel.modelTokenFinished("other-launch", { error: "login unavailable" }).ok);
+  assert.equal(record.agent("other")?.state, "stopped");
+  rejectsUnchanged(chief, { ...command, taskId: "task-2" });
+});
+
+for (const outcome of ["failed", "blocked", "missing-commit", "not-descendant"] as const) {
+  test(`Chief sends back a Task after ${outcome}`, t => {
+    const rejectsCommit = outcome === "missing-commit" || outcome === "not-descendant";
+    const { kernel, record, roles } = setup(t, ["task-1", ...(rejectsCommit ? ["fetch-1"] : []), "agent-1", conversation,
+      rejectsCommit ? "workspace-1" : "effect-1", "attempt-1", "message-1", ...(rejectsCommit ? ["copy-1"] : []), ...chiefIds,
+      "other", "c11a1b37-7cea-4f4a-9a05-de7df8010303", "other-launch"]);
+    assert.ok(kernel.createGoal(rejectsCommit ? goalInput : plan).ok);
+    if (rejectsCommit) assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const specialist = { agentId: "agent-1", launchNumber: 1 };
+    if (!rejectsCommit) {
+      assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: outcome, summary: "Need changes" }).ok);
+    } else {
+      assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+      assert.ok(kernel.copyCommitFinished("copy-1", { status: outcome }).ok);
+    }
+    roles.set("lead", { kind: "chief", env: {} });
+    assert.ok(kernel.ensureChief([]).ok);
+    const chief = record.agent("chief")!;
+    assert.ok(kernel.applyReport(chief, { version: 1, kind: "send-back-task", sequence: 1,
+      taskId: "task-1", instructions: "Try again" }).ok);
+    assert.ok(record.readyTasks().includes("task-1"));
+    assert.equal(record.attempt("attempt-1")?.outcome, outcome);
+    if (!rejectsCommit) {
+      assert.ok(kernel.launch({ role: "engineer" }).ok);
+      assert.ok(kernel.modelTokenFinished("other-launch", { expires: 600_000 }).ok);
+      assert.ok(kernel.hello({ agentId: "other", launchNumber: 1 }).ok);
+      assert.equal(kernel.dispatch("task-1", ["other"]).ok, false);
+      assert.equal(record.task("task-1")?.attemptId, "attempt-1");
+    }
+  });
+}
+
 test("checkout failure requests one Chief notice even before Chief is launched", t => {
   const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "notice-1", ...launchIds]);
   roles.set("lead", { kind: "chief", env: {} });

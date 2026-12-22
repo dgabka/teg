@@ -272,6 +272,94 @@ test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at 
   } finally { await daemon.close(); }
 });
 
+test("Chief sends a Task back and the same Specialist delivers a second commit", {
+  timeout: 25_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const { source } = await bareRepository(paths.home);
+  const initial = "Write the first revision";
+  const instructions = "Write the second revision";
+  const prompt = "Send the Task back for revision";
+  let taskId: string;
+  const endpoint = await startScriptedModel(Array.from({ length: 16 }, () => (body: string) => {
+    const { input } = JSON.parse(body) as { input: { role?: string; type?: string;
+      content?: { text?: string }[]; output?: string }[] };
+    const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
+    const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
+    if (taskIndex === -1) {
+      const promptIndex = input.findIndex(entry => entry.role === "user" && text(entry).includes(prompt));
+      if (promptIndex !== -1 && !input.slice(promptIndex).some(entry => entry.type === "function_call_output")) {
+        return { tool: "send_back_task", args: { taskId, instructions } };
+      }
+      return "Noted";
+    }
+    const task = text(input[taskIndex]);
+    const attemptId = /^Attempt: (.+)$/m.exec(task)![1];
+    const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
+    if (outputs.length === 0) {
+      const revision = task.includes(instructions) ? "second" : "first";
+      return { tool: "bash", args: { command: `set -e; echo ${revision} >file.txt; git add file.txt; ` +
+        `git -c user.name='Fixture Author' -c user.email=author@example.invalid commit -m 'Write ${revision} revision'; git rev-parse HEAD` } };
+    }
+    if (outputs.length === 1) {
+      const commit = outputs[0].output!.trim().split("\n").at(-1);
+      assert.match(commit ?? "", /^[a-f0-9]{40}$/);
+      return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated file", commit } };
+    }
+    return "Reported";
+  }));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  const record = openRecord(paths.record);
+  try {
+    const [chief] = record.agentStatuses();
+    const created = await daemon.createGoal({ title: "Update file", role: "engineer", instructions: initial,
+      repository: { address: source, branch: "fix/file" } });
+    assert.ok(created.ok);
+    taskId = created.value.taskId;
+    const goal = () => record.goalStatuses()[0];
+    const deadline = Date.now() + 15_000;
+    async function waitFor(condition: () => boolean, message: string) {
+      while (!condition()) {
+        assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ goal: goal(), task: daemon.task(taskId),
+          agents: record.agentStatuses(), modelRequests: endpoint.requests.length })}`);
+        await delay(25);
+      }
+    }
+    await waitFor(() => goal().state === "ready" && daemon.agent(chief.agentId)?.state === "idle", "First delivery or Chief missing");
+    const first = goal().resultCommit!;
+    const firstAttempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+    const agent = daemon.agent(firstAttempt.agentId)!;
+    await rex.submitPrompt(session, daemon.agent(chief.agentId)!.blockId!, prompt);
+    await waitFor(() => goal().state === "ready" && goal().resultCommit !== first, "Second delivery missing");
+    const second = goal().resultCommit!;
+    const attempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+    assert.notEqual(attempt.id, firstAttempt.id);
+    assert.equal(attempt.agentId, agent.agentId);
+    assert.equal(daemon.agent(agent.agentId)?.launchNumber, agent.launchNumber);
+    const workspace = agent.spec.workspace!.path;
+    assert.equal(fixtureGit(workspace, "rev-parse", `${second}^`), first);
+    assert.equal(fixtureGit(workspace, "rev-parse", "refs/heads/fix/file"), second);
+    assert.equal(fixtureGit(workspace, "show", `${second}:file.txt`), "second");
+    const sessions = join(agent.spec.agentDir, "sessions");
+    const [file, ...others] = readdirSync(sessions, { recursive: true, encoding: "utf8" }).filter(path => path.endsWith(".jsonl"));
+    assert.deepEqual(others, []);
+    const entries = readFileSync(join(sessions, file), "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
+    const taskMessages = entries.filter(entry => entry.customType === "teg-task");
+    assert.equal(taskMessages.length, 2);
+    assert.match(taskMessages[1].content, new RegExp(instructions));
+  } finally {
+    record.close();
+    await daemon.close();
+  }
+});
+
 test("a configured Specialist loads its extension without exposing the rest of the home", {
   timeout: 20_000, skip: linux,
 }, async t => {

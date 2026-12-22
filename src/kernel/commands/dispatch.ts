@@ -10,14 +10,18 @@ import { planWorkspace } from "./task.ts";
 export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions) {
   const task = tx.task(taskId);
   if (task?.state !== "ready") return reject("invalid-message");
-  // The launch specification is immutable, including the Task's Workspace grant.
+  // A ready Task with an earlier attempt is waiting for its original Agent.
+  const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
   const idle = tx.idleAgents(task.role).find(agent => {
     if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;
+    if (previous) return agent.agentId === previous.agentId;
+    // The launch specification is immutable, including the Task's Workspace grant.
     if (!task.checkout) return agent.spec.workspace === undefined;
     const workspace = tx.workspaceIntent(agent.agentId, task.checkout.repository);
     return workspace?.branch === planWorkspace(task, task.checkout, agent.agentId, options).branch &&
       workspace.path === agent.spec.workspace?.path && workspace.gitDir === agent.spec.workspace?.gitDir;
   });
+  if (previous && !idle) return reject("invalid-message");
   const selected = idle ? ok(idle) : launch(tx, { taskId }, options, false);
   if (!selected.ok) return selected;
   const { agentId } = selected.value;
