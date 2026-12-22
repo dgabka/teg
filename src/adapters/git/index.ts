@@ -360,6 +360,28 @@ export const git: Git = {
     if (result.status === "accepted") await copyGit([destination, "update-ref", ref, commit]);
     return result;
   },
+  async readWorkflows({ kernelDir, commit }) {
+    const destination = `--git-dir=${kernelDir}`;
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(destination, commit)) {
+      throw new Error("Workflow inspection requires an exact commit from the kernel repository");
+    }
+    const entries = await copyGit([destination, "ls-tree", "-z", "--full-tree", commit, "--", ".github/workflows/"], undefined, true);
+    const files = [];
+    for (const entry of entries.split("\0")) {
+      if (!entry.endsWith(".yml") && !entry.endsWith(".yaml")) continue;
+      const match = /^100(?:644|755) blob ([a-f0-9]+)\t\.github\/workflows\/[^/]+$/.exec(entry);
+      if (!match) continue;
+      try {
+        const raw = await copyGit([destination, "cat-file", "blob", match[1]], undefined, true);
+        files.push(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(raw, "latin1")));
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "ERR_ENCODING_INVALID_ENCODED_DATA" && code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+        files.push(null);
+      }
+    }
+    return files;
+  },
   async pushBranch({ kernelDir, repository, branch, commit, lastPushed }) {
     const destination = `--git-dir=${kernelDir}`;
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(destination, commit)) {

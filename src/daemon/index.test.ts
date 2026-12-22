@@ -831,7 +831,15 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
   const { roles: _roles, ...wiring } = options(paths);
   const clock = fakeClock();
   const { forge, pullRequests } = fakeForge();
+  const { setDraft } = forge;
+  const mutations: boolean[] = [];
+  forge.setDraft = async request => {
+    mutations.push(request.draft);
+    const result = await setDraft(request);
+    return mutations.length === 1 ? { error: "GitHub API reply lost" } : result;
+  };
   const startup = { ...wiring, root, clock, host: fakeHost().host, forge };
+  const hasCI = recovery === "before draft creation";
   const daemon = await startDaemon(startup);
   const branch = "fix/forge";
   const ref = `refs/heads/${branch}`;
@@ -845,6 +853,11 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
     const attempt = daemon.attempt(daemon.task(created.value.taskId)!.attemptId!)!;
     const { workspace } = repositoryPaths(paths.state, repository);
     const path = workspace(attempt.agentId);
+    if (hasCI) {
+      await mkdir(join(path, ".github/workflows"), { recursive: true });
+      await writeFile(join(path, ".github/workflows/ci.yml"), "on: push\n");
+      fixtureGit(path, "add", ".github");
+    }
     fixtureGit(path, "commit", "--allow-empty", "-m", "change");
     commit = fixtureGit(path, "rev-parse", "HEAD");
     await writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
@@ -895,11 +908,23 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
     if (recovery === "after draft creation") assert.ok(!("error" in await forge.openDraft(intent)));
     // Stop with the intent on disk but no recorded result, even if the draft already exists.
   });
+  if (!hasCI) {
+    const interrupted = await startDaemon(startup);
+    try {
+      assert.match((await status(paths)).stdout, /: open \| Title: Edit file/);
+      assert.match((await status(paths)).stdout, /Pull request: GitHub API reply lost \| retry scheduled/);
+      assert.equal(pullRequests[0].draft, false);
+      assert.deepEqual(mutations, [false]);
+    } finally { await interrupted.close(); }
+    clock.advance(30_000);
+  }
   const recovered = await startDaemon(startup);
   try {
     const { stdout } = await status(paths);
-    assert.match(stdout, /: open \| Title: Edit file/);
-    assert.match(stdout, /Pull request: .*\/pull\/1 \| draft waiting for CI/);
+    assert.match(stdout, hasCI ? /: open \| Title: Edit file/ : /: ready \| Title: Edit file/);
+    assert.match(stdout, hasCI ? /Pull request: .*\/pull\/1 \| draft \| forge Gate waiting/ : /Pull request: .*\/pull\/1 \| ready/);
+    assert.equal(pullRequests[0].draft, hasCI);
+    assert.deepEqual(mutations, hasCI ? [] : [false]);
     assert.equal(pullRequests.length, 1);
     assert.equal(pullRequests[0].baseBranch, "release");
     assert.equal(pullRequests[0].title, "Edit file.txt.");
@@ -909,7 +934,9 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
 
   if (recovery === "after draft creation") {
     const pr = pullRequests[0];
+    let revised: string;
     await withKernel(async (kernel, record) => {
+      assert.equal(record.events().filter(event => event.kind === "goal-ready").length, 1);
       const chief = kernel.status().agents.find(agent => agent.roleKind === "chief")!;
       const firstAttempt = record.attempt(record.task(taskId)!.attemptId!)!;
       const specialist = record.agent(firstAttempt.agentId)!;
@@ -919,15 +946,33 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
       const dispatched = kernel.dispatch(taskId, [specialist.agentId]);
       assert.ok(dispatched.ok);
       const path = workspace(specialist.agentId);
-      fixtureGit(path, "commit", "--allow-empty", "-m", "revision");
-      const revised = fixtureGit(path, "rev-parse", "HEAD");
+      await mkdir(join(path, ".github/workflows"), { recursive: true });
+      await writeFile(join(path, ".github/workflows/ci.yaml"), "on: [pull_request]\n");
+      fixtureGit(path, "add", ".github");
+      fixtureGit(path, "commit", "-m", "revision");
+      revised = fixtureGit(path, "rev-parse", "HEAD");
       assert.ok(kernel.reportOutcome(specialist, { attemptId: dispatched.value.id, result: "done", summary: "Revised", commit: revised }).ok);
     });
+    let draftAttempts = 0;
+    forge.setDraft = async request => {
+      assert.equal(request.draft, true);
+      assert.equal(fixtureGit(source, "rev-parse", ref), commit);
+      return ++draftAttempts === 1 ? { error: "Could not return to draft" } : setDraft(request);
+    };
     const updateDescription = forge.updateDescription;
     let updates = 0;
     forge.updateDescription = async request => ++updates === 1 ? { error: "GitHub API call failed" } : updateDescription(request);
     const update = await startDaemon(startup);
     try {
+      assert.match((await status(paths)).stdout, /Pull request: Could not return to draft \| retry scheduled/);
+      assert.equal(fixtureGit(source, "rev-parse", ref), commit);
+      assert.equal(pr.draft, false);
+      assert.equal(updates, 0);
+      clock.advance(30_000);
+      await update.renewModelTokens();
+      assert.equal(draftAttempts, 2);
+      assert.equal(pr.draft, true);
+      assert.equal(fixtureGit(source, "rev-parse", ref), revised!);
       assert.match((await status(paths)).stdout, /Pull request: GitHub API call failed \| retry scheduled/);
       assert.equal(pr.body, "Changed");
       clock.advance(29_999);
@@ -935,8 +980,8 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
       assert.equal(updates, 1);
       clock.advance(1);
       await update.renewModelTokens();
-      assert.deepEqual(pullRequests.map(({ number, body }) => ({ number, body })), [{ number: 1, body: "Revised" }]);
-      assert.match((await status(paths)).stdout, /Pull request: .*\/pull\/1 \| draft waiting for CI/);
+      assert.deepEqual(pullRequests.map(({ number, body, draft }) => ({ number, body, draft })), [{ number: 1, body: "Revised", draft: true }]);
+      assert.match((await status(paths)).stdout, /Pull request: .*\/pull\/1 \| draft \| forge Gate waiting/);
     } finally { await update.close(); }
   }
 });

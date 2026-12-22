@@ -51,6 +51,18 @@ export function githubForge(run = runGh): Forge {
   }
   const invalidRepository = { error: "Invalid GitHub repository address" };
   return {
+    async setDraft({ repository, nodeId, draft }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      const mutation = draft ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+      const query = `mutation($id: ID!) { ${mutation}(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }`;
+      const result = await api({ ...repo, endpoint: "graphql" }, "POST", ["-f", `query=${query}`, "-f", `id=${nodeId}`]);
+      if (!result.ok) return { error: result.error };
+      const schema = Type.Object({ data: Type.Object({ [mutation]: Type.Object({
+        pullRequest: Type.Object({ id: Type.Literal(nodeId), isDraft: Type.Literal(draft) }),
+      }) }) });
+      return Value.Check(schema, result.value) ? { draft } : invalidResponse;
+    },
     async findPullRequest({ repository, branch }) {
       const repo = target(repository);
       if (!repo) return invalidRepository;

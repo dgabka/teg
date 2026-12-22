@@ -1,11 +1,11 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, PullRequestResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ModelTokenResult, PullRequestResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
-import { applyReport, branchDelivered, copyCommitFinished, pullRequestFinished, pushBranchFinished, reportOutcome } from "./commands/report-outcome.ts";
+import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
@@ -85,6 +85,10 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => pushBranchFinished(tx, id, result, options)),
     pullRequestFinished: (id: string, result: PullRequestResult) =>
       record.transaction(tx => pullRequestFinished(tx, id, result, options)),
+    workflowsInspected: (id: string, files: readonly (string | null)[]) =>
+      record.transaction(tx => workflowsInspected(tx, id, files, options)),
+    pullRequestDraftFinished: (id: string, draft: boolean, result: DraftResult) =>
+      record.transaction(tx => pullRequestDraftFinished(tx, id, draft, result, options)),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()
       ? dispatch(tx, taskId, connected, options) : reject("sandbox-probe-failed")),
     messageSent: (identity: LaunchIdentity, id: string) => record.transaction(tx => messageSent(tx, identity, id, options.clock)),

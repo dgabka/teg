@@ -35,6 +35,12 @@ export function fakeForge() {
       pullRequests.push(pr);
       return pr;
     },
+    async setDraft({ repository, nodeId, draft }) {
+      const pr = pullRequests.find(pr => pr.repository === repository && pr.nodeId === nodeId && pr.open);
+      if (!pr) return { error: "Pull request not found" };
+      pr.draft = draft;
+      return { draft };
+    },
     async updateDescription({ repository, number, body }) {
       const pr = pullRequests.find(pr => pr.repository === repository && pr.number === number);
       if (!pr) return { error: "Pull request not found" };

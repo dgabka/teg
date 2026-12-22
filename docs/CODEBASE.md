@@ -104,7 +104,7 @@ Ports are the interfaces the kernel defines in `src/kernel/ports.ts` and adapter
 
 **Paths.** Configuration is in `~/.config/teg/`, state in `~/.local/state/teg/`, Memory in `~/.local/share/teg/`, and sockets in the user's runtime directory. Code takes them from `paths`, and tests pass a temporary root.
 
-**Dependencies.** The runtime dependencies are the sandbox runtime, pinned to an exact version, and TypeBox. A ticket that adds another says why in its report.
+**Dependencies.** The runtime dependencies are the sandbox runtime (pinned to an exact version), TypeBox, and `yaml` for reading GitHub workflow triggers. A ticket that adds another says why in its report.
 
 **Tests.** Node's built-in runner. A module's tests sit beside it as `*.test.ts` and go through its `index.ts`. Tests that need a private Rex server, the real sandbox or the whole system are in `tests/integration/`, `tests/conformance/` and `tests/scenarios/`. Protocol fixtures are data files, so the same checks run on Bun.
 

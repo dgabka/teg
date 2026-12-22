@@ -13,7 +13,7 @@ import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
-import type { PullRequestDelivery, PullRequestResult } from "../record/index.ts";
+import type { DraftResult, PullRequestDelivery, PullRequestResult } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
@@ -213,6 +213,19 @@ async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Pr
   return { number, nodeId, url };
 }
 
+async function setPullRequestDraft(forge: Forge, request: {
+  repository: string; branch: string; baseBranch: string; nodeId: string; draft: boolean;
+}): Promise<DraftResult> {
+  const { repository, branch, baseBranch, nodeId, draft } = request;
+  const pr = await forge.findPullRequest({ repository, branch });
+  if (pr && "error" in pr) return pr;
+  if (!pr?.open || pr.nodeId !== nodeId || pr.baseBranch !== baseBranch) {
+    return { error: "Pull request no longer matches the recorded open pull request" };
+  }
+  // The mutation may have succeeded before its result reached the Record.
+  return pr.draft === draft ? { draft } : forge.setDraft({ repository, nodeId, draft });
+}
+
 type DaemonOptions = Pick<KernelOptions, "home"> &
   Partial<Pick<KernelOptions, "clock" | "newId">> &
   (Pick<KernelOptions, "roles" | "userCheckouts" | "forges"> | { roles?: never; userCheckouts?: never; forges?: never; root?: string }) & {
@@ -269,7 +282,7 @@ export async function startDaemon(options: DaemonOptions) {
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
         const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
-          effect.kind === "deliver-pull-request" ||
+          effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
@@ -344,6 +357,14 @@ export async function startDaemon(options: DaemonOptions) {
             }
             case "deliver-pull-request":
               result = kernel.pullRequestFinished(effect.id, await deliverPullRequest(forge, effect));
+              break;
+            case "inspect-workflows": {
+              const { kernelDir } = repositoryPaths(options.state, effect.repository);
+              result = kernel.workflowsInspected(effect.id, await git.readWorkflows({ ...effect, kernelDir }));
+              break;
+            }
+            case "set-pull-request-draft":
+              result = kernel.pullRequestDraftFinished(effect.id, effect.draft, await setPullRequestDraft(forge, effect));
               break;
             case "retire-agent": {
               const { agentId } = effect;

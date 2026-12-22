@@ -24,6 +24,7 @@ export interface Git {
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
   deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery>;
   pushBranch(request: PushBranch & { kernelDir: string }): Promise<PushResult>;
+  readWorkflows(request: { kernelDir: string; commit: string }): Promise<(string | null)[]>;
 }
 
 export type ForgePullRequest = {
@@ -36,6 +37,7 @@ export interface Forge {
   openDraft(request: { repository: string; branch: string; baseBranch: string; title: string; body: string }):
     Promise<ForgePullRequest | ForgeError>;
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
+  setDraft(request: { repository: string; nodeId: string; draft: boolean }): Promise<{ draft: boolean } | ForgeError>;
 }
 
 export interface ModelLogin {

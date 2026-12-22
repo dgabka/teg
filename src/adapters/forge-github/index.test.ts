@@ -44,6 +44,19 @@ test("patches only the description of the same pull request", async () => {
   assert.deepEqual(await forge.updateDescription({ repository: request.repository, number: 1347, body }), { ...pr, body });
 });
 
+// Payload fields from https://docs.github.com/en/graphql/reference/pulls
+for (const [draft, mutation] of [[false, "markPullRequestReadyForReview"], [true, "convertPullRequestToDraft"]] as const) {
+  test(`${mutation} targets the pull request node ID on its forge`, async () => {
+    const query = `mutation($id: ID!) { ${mutation}(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }`;
+    const args = ["--hostname", "forge.example", "--method", "POST", "graphql", "-f", `query=${query}`, "-f", `id=${pr.nodeId}`];
+    const request = { repository: "git@forge.example:octocat/Hello-World.git", nodeId: pr.nodeId, draft };
+    const payload = (id: string, isDraft: boolean) => ({ data: { [mutation]: { pullRequest: { id, isDraft } } } });
+    assert.deepEqual(await replay(args, payload(pr.nodeId, draft)).setDraft(request), { draft });
+    assert.deepEqual(await replay(args, payload("another-node", draft)).setDraft(request), { error: "Unexpected GitHub pull request response" });
+    assert.deepEqual(await replay(args, payload(pr.nodeId, !draft)).setDraft(request), { error: "Unexpected GitHub pull request response" });
+  });
+}
+
 test("a gh failure or invalid reply is an error, not a missing pull request", async () => {
   const forge = githubForge(async () => { throw new Error("gh: HTTP 403"); });
   assert.deepEqual(await forge.findPullRequest(request), { error: "GitHub API call failed" });

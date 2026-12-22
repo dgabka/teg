@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { git } from "../adapters/git/index.ts";
 import { testRootPrefix } from "../paths.ts";
 import { encode, maxFrameBytes } from "../protocol/index.ts";
 import { openRecord } from "../record/index.ts";
-import { fakeClock, passStartupProbe } from "../testkit/index.ts";
+import { bareRepository, fakeClock, fakeForge, fixtureGit, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
 import type { KernelOptions } from "./index.ts";
 
@@ -293,6 +294,64 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
   }
 });
 
+for (const [name, file, contents, hasCI] of [
+  ["push string", "ci.yml", "on: push", true],
+  ["pull request list", "ci.yaml", "on: [pull_request]", true],
+  ["filtered pull request target map", "ci.yml", "on:\n  pull_request_target:\n    branches: [release]\n    paths: ['src/**']", true],
+  ["unparsable workflow", "ci.yml", "on: [", true],
+  ["manual-only workflow", "ci.yml", "on: workflow_dispatch", false],
+  ["nested workflow", "sub/ci.yml", "on: push", false],
+  ["non-YAML file", "ci.json", "{\"on\":\"push\"}", false],
+] as const) test(`the delivered commit's forge Gate: ${name}`, async t => {
+  const root = mkdtempSync(testRootPrefix());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { source: kernelDir, author, first } = await bareRepository(root);
+  const workflow = join(author, ".github/workflows", file);
+  mkdirSync(dirname(workflow), { recursive: true });
+  writeFileSync(workflow, contents);
+  fixtureGit(author, "add", ".github");
+  fixtureGit(author, "commit", "-m", "Add automation");
+  const commit = fixtureGit(author, "rev-parse", "HEAD");
+  fixtureGit(author, "push", kernelDir, "HEAD:refs/heads/delivered"); // The kernel repository's HEAD is still `first`.
+
+  const { kernel, roles } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
+    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const repository = "https://github.com/owner/project.git";
+  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository, startCommit: first } }).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository, startCommit: first }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
+    { attemptId: "attempt-1", result: "done", summary: "Added automation", commit }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+  assert.ok(kernel.pushBranchFinished("delivery-1", { status: "pushed" }).ok);
+  const { forge } = fakeForge();
+  const delivery = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+  const pr = await forge.openDraft(delivery);
+  assert.ok(!("error" in pr));
+  const { number, nodeId, url } = pr;
+  assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
+  const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
+  assert.equal(inspection.commit, commit);
+  assert.ok(kernel.workflowsInspected(inspection.id, await git.readWorkflows({ ...inspection, kernelDir })).ok);
+  const mutation = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft");
+  if (hasCI) {
+    assert.equal(mutation, undefined);
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url, forgeGate: "waiting" });
+    assert.equal(kernel.status().goals[0].state, "open");
+  } else {
+    assert.equal(mutation?.draft, false);
+    assert.ok(kernel.pullRequestDraftFinished(mutation.id, mutation.draft, await forge.setDraft(mutation)).ok);
+    assert.equal(pr.draft, false);
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "ready", url });
+    assert.equal(kernel.status().goals[0].state, "ready");
+    const notice = kernel.pendingEffects().find(effect => effect.kind === "send-message" && effect.id === "notice-2");
+    assert.ok(notice?.kind === "send-message" && notice.message.kind === "notice");
+    assert.equal(notice.message.text, `Goal ready; pull request ${url}.`);
+  }
+});
+
 for (const summary of ["Notes about tEg", "Goal: goal-1", "Task: task-1", "Attempt: attempt-1", "Agent: agent-1"]) {
   for (const local of [false, true]) test(`done report with ${summary} is ${local ? "accepted locally" : "rejected for GitHub"}`, t => {
     const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1", "copy-1"]);
@@ -411,6 +470,8 @@ for (const scenario of ["local delivered", "local pending", "forge retrying", "f
       const pr = { number: 1, nodeId: "PR_1", url: "https://github.com/owner/project/pull/1" };
       assert.equal(kernel.pullRequestFinished("delivery-2", pr).ok, false);
       assert.ok(kernel.pullRequestFinished("delivery-1", pr).ok);
+      assert.ok(kernel.workflowsInspected("delivery-1", []).ok);
+      assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"));
       assert.deepEqual(pendingDrafts().map(({ commit, body }) => ({ commit, body })), [{ commit: second, body: "Second change" }]);
     } else {
       assert.equal(next, undefined);

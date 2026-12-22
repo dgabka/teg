@@ -95,7 +95,8 @@ const baseMessages = {
       }, exact)),
       pullRequest: Type.Optional(Type.Union([
         Type.Object({ state: Type.Literal("pending") }, exact),
-        Type.Object({ state: Type.Literal("draft"), url: Type.String() }, exact),
+        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("waiting")) }, exact),
+        Type.Object({ state: Type.Literal("ready"), url: Type.String() }, exact),
         Type.Object({ state: Type.Union([Type.Literal("retrying"), Type.Literal("stopped")]), error: Type.String() }, exact),
       ])),
     }, exact)),
