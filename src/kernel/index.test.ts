@@ -83,7 +83,7 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
     tasks: [{ id: "task-1", state: "ready", role: "engineer", agentId: null, attemptId: null,
       baseBranch: null, startCommit: null, resultCommit: null, reportedResult: null, outcome: null }],
     agents: [{ agentId: "agent-1", roleKind: "specialist", state: "starting", launchNumber: 1 }],
-    probe: result,
+    keptWorkspaces: [], probe: result,
   });
   assert.deepEqual(record.events(), events);
   assert.deepEqual(record.pendingEffects(), effects);
@@ -206,7 +206,7 @@ test("checkout completion records the resolved start and base once before dispat
 
 test("a repository Goal becomes ready only when its accepted branch delivery is recorded", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,
-    "workspace-1", "attempt-1", "message-1", "copy-1", "delivery-1"]);
+    "workspace-1", "attempt-1", "message-1", "copy-1", "delivery-1", "task-2", "fetch-2"]);
   const branch = "fix/integration-tests";
   const repository = "/source";
   const gitDir = "/checkouts/source.git";
@@ -227,6 +227,11 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.deepEqual(kernel.status().goals, [{ ...goal, resultCommit: accepted }]);
   const delivery = { branch, gitDir, commit: accepted };
   assert.ok(record.pendingEffects().some(effect => effect.kind === "deliver-branch" && effect.id === "delivery-1"));
+  const beforeDelivery = record.events();
+  const pendingDelivery = record.pendingEffects();
+  assert.deepEqual(kernel.acceptGoal({ goalId: goal.id, commit: accepted }), { ok: false, reason: "goal-not-ready" });
+  assert.deepEqual(record.events(), beforeDelivery);
+  assert.deepEqual(record.pendingEffects(), pendingDelivery);
   assert.equal(kernel.branchDelivered("delivery-1", { ...delivery, commit }).ok, false);
   assert.deepEqual(kernel.status().goals, [{ ...goal, resultCommit: accepted }]);
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
@@ -234,7 +239,42 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.deepEqual(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }), { ok: false, reason: "branch-in-use" });
   const events = record.events();
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
+  const ready = kernel.status();
+  const pending = record.pendingEffects();
+  assert.deepEqual(kernel.acceptGoal({ goalId: goal.id, commit }), { ok: false, reason: "commit-mismatch" });
+  assert.deepEqual(kernel.acceptGoal({ goalId: goal.id }), { ok: false, reason: "commit-required" });
+  assert.deepEqual(kernel.status(), ready);
   assert.deepEqual(record.events(), events);
+  assert.deepEqual(record.pendingEffects(), pending);
+  assert.ok(kernel.acceptGoal({ goalId: goal.id, commit: accepted }).ok);
+  assert.deepEqual(kernel.status().goals, [{ ...ready.goals[0], state: "accepted" }]);
+  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }).ok);
+});
+
+test("a Specialist remains available until its other Goal has been accepted", t => {
+  const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1", "task-2", "attempt-2", "message-2"]);
+  assert.ok(kernel.createGoal(plan).ok);
+  const first = kernel.dispatch("task-1", []);
+  assert.ok(first.ok);
+  const identity = { agentId: first.value.agentId, launchNumber: 1 };
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block-1").ok);
+  assert.ok(kernel.hello(identity).ok);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.value.id, result: "done", summary: "Planned" }).ok);
+  assert.ok(kernel.createGoal({ ...plan, title: "Follow up" }).ok);
+  const second = kernel.dispatch("task-2", [identity.agentId]);
+  assert.ok(second.ok);
+  assert.equal(second.value.agentId, identity.agentId);
+  assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
+  assert.ok(!record.pendingEffects().some(effect => effect.kind === "retire-agent"));
+  assert.ok(kernel.reportOutcome(identity, { attemptId: second.value.id, result: "done", summary: "Followed up" }).ok);
+  assert.ok(kernel.acceptGoal({ goalId: "goal-2" }).ok);
+  assert.equal(record.pendingEffects().filter(effect => effect.kind === "retire-agent").length, 1);
+  assert.equal(kernel.launchSpec(identity).ok, false);
+  assert.ok(kernel.agentBlockClosed(identity.agentId).ok);
+  assert.ok(kernel.agentDisconnected(identity.agentId).ok);
+  assert.equal(kernel.status().agents[0].state, "retired");
+  assert.equal(kernel.launch({ agentId: identity.agentId }).ok, false);
 });
 
 for (const withRepository of [false, true]) {
@@ -254,6 +294,19 @@ for (const withRepository of [false, true]) {
     const events = record.events();
     assert.ok(kernel.applyReport(identity, report).ok);
     assert.deepEqual(record.events(), events);
+    const before = kernel.status();
+    const pending = record.pendingEffects();
+    assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1", commit }), { ok: false, reason: "unexpected-commit" });
+    assert.deepEqual(kernel.status(), before);
+    assert.deepEqual(record.events(), events);
+    assert.deepEqual(record.pendingEffects(), pending);
+    assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
+    assert.equal(kernel.status().goals[0].state, "accepted");
+    const acceptedEvents = record.events();
+    const acceptedEffects = record.pendingEffects();
+    assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1" }), { ok: false, reason: "goal-already-accepted" });
+    assert.deepEqual(record.events(), acceptedEvents);
+    assert.deepEqual(record.pendingEffects(), acceptedEffects);
   });
 }
 

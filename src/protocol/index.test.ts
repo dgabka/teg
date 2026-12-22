@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { decode, lines, maxFrameBytes, messages, ProtocolError } from "./index.ts";
+import { agentCommand, decode, lines, maxFrameBytes, messages, ProtocolError, userCommand } from "./index.ts";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/v1.json", import.meta.url), "utf8")) as {
   schema: keyof typeof messages;
@@ -15,6 +15,12 @@ for (const { schema, line, valid } of fixtures) {
     else assert.throws(() => decode(messages[schema], line), ProtocolError);
   });
 }
+
+test("the user command to accept a Goal is not an Agent command", () => {
+  const line = '{"version":1,"kind":"accept-goal","goalId":"goal-1"}';
+  assert.equal(decode(userCommand, line).kind, "accept-goal");
+  assert.throws(() => decode(agentCommand, line), ProtocolError);
+});
 
 test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {
   const data = Buffer.from('{"agentId":"ż"}\n{}\n');

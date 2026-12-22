@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
+import { acceptGoalResponse, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -18,7 +18,7 @@ async function request<T extends TSchema>(command: object, schema: T, limit?: nu
   } finally { socket.destroy(); }
 }
 
-function printStatus({ goals, tasks, agents, probe }: Status) {
+function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
   console.log("Goals:");
   for (const goal of goals) {
     console.log(`  ${goal.id}: ${goal.state} | Title: ${goal.title} | Task: ${goal.taskId} | Result commit: ${goal.resultCommit ?? "—"} | Branch: ${goal.delivery?.branch ?? "—"} | Teg checkout: ${goal.delivery?.checkout ?? "—"}`);
@@ -35,6 +35,13 @@ function printStatus({ goals, tasks, agents, probe }: Status) {
     const error = agent.launchError ? ` | Error: ${agent.launchError}` : "";
     const renewal = agent.renewalError === undefined ? "" : ` | Renewal error: ${agent.renewalError}`;
     console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}${error} | Role kind: ${agent.roleKind}${renewal}`);
+  }
+  if (keptWorkspaces.length) {
+    console.log("Kept Workspaces:");
+    for (const { path, branch, agentId, changes } of keptWorkspaces) {
+      console.log(`  ${path} | Branch: ${branch} | Agent: ${agentId}`);
+      for (const change of changes) console.log(`    ${JSON.stringify(change)}`);
+    }
   }
   if (!probe) {
     console.log("Startup probe: no result yet");
@@ -53,6 +60,11 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "status-request" }, statusResponse, Infinity);
       if (reply.kind === "reject") throw new Error(reply.reason);
       printStatus(reply);
+    } else if (command === "accept" && (args.length === 1 || args.length === 2)) {
+      const [goalId, commit] = args;
+      const reply = await request({ version, kind: "accept-goal", goalId, commit }, acceptGoalResponse);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      console.log(`Goal ${reply.goalId} accepted`);
     } else if (command === "dev-create-task" && (args.length === 4 || args.length === 5)) {
       const [role, address] = args;
       const [branch, instructions] = args.slice(-2);
@@ -66,7 +78,7 @@ if (import.meta.main) {
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status");
+      throw new Error("Usage: teg status | teg accept GOAL [COMMIT]");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

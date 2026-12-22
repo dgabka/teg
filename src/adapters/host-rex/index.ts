@@ -38,6 +38,17 @@ export function rexHost(server: RexServer, cwd: string): Host {
       if (existing.length > 1) throw new Error(`Multiple Rex sessions named ${label}`);
       return existing[0]?.session_id ?? await createSession(server, label);
     },
+    async closeBlock({ id, sessionLabel, blockId }) {
+      const sessions = (await listSessions(server)).filter(session => session.label === sessionLabel);
+      if (sessions.length > 1) throw new Error(`Multiple Rex sessions named ${sessionLabel}`);
+      if (!sessions.length) return;
+      const sessionId = sessions[0].session_id;
+      // Creation can have reached Rex without its result reaching the Record.
+      const matches = (block: { block_id: string; label: string }) => block.block_id === blockId || block.label === `teg:${id}`;
+      for (const block of (await listBlocks(server, sessionId)).filter(matches)) {
+        await call(server, "block.close", { session_id: sessionId, block_id: block.block_id });
+      }
+    },
     async createBlock({ id, sessionId, command, visible, replaceBlockId }) {
       // Rex's idempotency key expires; the label lets a later daemon adopt the block.
       const label = `teg:${id}`;

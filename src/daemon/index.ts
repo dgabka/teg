@@ -26,7 +26,8 @@ function crash(error: unknown): never {
 
 type Connection = { identity: LaunchIdentity; socket: Socket; ready: boolean; delivery?: Promise<void> };
 
-async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>) {
+async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>,
+  disconnected: (agentId: string) => void) {
   const reader = lines(socket.iterator({ destroyOnReturn: false }));
   const reject = (reason: RejectionReason) => {
     if (socket.writable) socket.end(encode({ version, kind: "reject", reason }));
@@ -41,7 +42,10 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
     if (connected.has(request.agentId)) { reject("launch-mismatch"); return; }
     connection = { identity: request, socket, ready: false };
     connected.set(request.agentId, connection);
-    socket.once("close", () => connected.delete(request.agentId));
+    socket.once("close", () => {
+      connected.delete(request.agentId);
+      disconnected(request.agentId);
+    });
     socket.write(encode({ version, kind: "launch-spec", ...launch.value }));
     hello = await receive(messages.hello, reader);
     if (!sameLaunch(request, hello)) { reject("launch-mismatch"); return; }
@@ -138,9 +142,10 @@ async function listen(path: string, handleConnection: (socket: Socket) => Promis
   };
 }
 
-async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>) {
+async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>,
+  disconnected: (agentId: string) => void) {
   const connected = new Map<string, Connection>();
-  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects));
+  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects, disconnected));
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
     running: () => [...connected.keys()],
@@ -165,6 +170,13 @@ function listenForUser(path: string, kernel: Kernel,
     }
     if (command.kind === "status-request") {
       socket.end(encode({ version, kind: "status-reply", ...kernel.status() }));
+      return;
+    }
+    if (command.kind === "accept-goal") {
+      const result = kernel.acceptGoal(command);
+      if (socket.writable) socket.end(encode(result.ok ? { version, kind: "goal-accepted", ...result.value }
+        : { version, kind: "reject", reason: result.reason }));
+      if (result.ok) void runEffects().catch(crash);
       return;
     }
     const { title, role, repository, instructions } = command;
@@ -228,7 +240,10 @@ export async function startDaemon(options: DaemonOptions) {
         }
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
         const pending = record.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
-          effect.kind === "deliver-branch" || (kernel.launchesAllowed() && (effect.kind !== "send-message" || listener.deliveryChannel(effect.agentId))));
+          effect.kind === "deliver-branch" || effect.kind === "remove-workspace" ||
+          (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
+            : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
+              (!record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
         if (!pending.length) return;
         for (const effect of pending) {
           let result;
@@ -240,6 +255,7 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "create-block": {
+              if (record.retirement(effect.agentId)) continue;
               result = kernel.prepareAuthenticatedBlock(effect.id);
               if (!result.ok || !result.value) break;
               // The block intent also names the session to provision if absent.
@@ -291,7 +307,22 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.branchDelivered(effect.id, await git.deliverBranch({ ...effect, kernelDir }));
               break;
             }
+            case "retire-agent": {
+              const { agentId } = effect;
+              if (!effect.blockClosed) {
+                for (const block of record.agentBlocks(agentId)) await options.host.closeBlock(block);
+                result = kernel.agentBlockClosed(agentId);
+              } else {
+                result = kernel.agentDisconnected(agentId);
+              }
+              break;
+            }
+            case "remove-workspace": {
+              result = kernel.workspaceRemovalFinished(effect.id, await git.removeWorkspace(effect));
+              break;
+            }
             case "send-message": {
+              if (record.retirement(effect.agentId)) continue;
               const connection = listener.deliveryChannel(effect.agentId);
               if (!connection) continue;
               const { socket, identity } = connection;
@@ -316,7 +347,9 @@ export async function startDaemon(options: DaemonOptions) {
   let listener: Awaited<ReturnType<typeof listenForLauncher>>;
   try {
     kernel.recoverFailedLaunches();
-    listener = await listenForLauncher(options.launcherSocket, kernel, runEffects);
+    listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
+      if (!closing && record.retirement(agentId)) void runEffects().catch(crash);
+    });
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
     try {

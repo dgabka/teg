@@ -42,6 +42,9 @@ export function fakeHost() {
       if (!blocks.has(request.id)) blocks.set(request.id, request);
       return `block:${request.id}`;
     },
+    async closeBlock({ id, sessionLabel }) {
+      if (blocks.get(id)?.sessionId === sessions.get(sessionLabel)) blocks.delete(id);
+    },
   };
   return { host, sessions, blocks };
 }

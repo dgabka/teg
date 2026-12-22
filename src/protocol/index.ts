@@ -45,7 +45,9 @@ export const modelCombination = Type.Object({
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
-  Type.Literal("invalid-title"), Type.Literal("invalid-branch"), Type.Literal("branch-in-use")]);
+  Type.Literal("invalid-title"), Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
+  Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
+  Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 export const messages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
@@ -55,10 +57,13 @@ export const messages = {
       branch: Type.String(), startCommit: Type.Optional(commitId) }, exact)),
   }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), goalId: id, taskId: id }, exact),
+  acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
+    commit: Type.Optional(commitId) }, exact),
+  goalAccepted: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-accepted"), goalId: id }, exact),
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
     goals: Type.Array(Type.Object({
-      id, title: Type.String(), taskId: id, state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
+      id, title: Type.String(), taskId: id, state: Type.Union([Type.Literal("open"), Type.Literal("ready"), Type.Literal("accepted")]),
       resultCommit: Type.Union([commitId, Type.Null()]),
       delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
     }, exact)),
@@ -77,6 +82,8 @@ export const messages = {
       launchError: Type.Optional(Type.Literal("model-login-failed")),
       renewalError: Type.Optional(Type.String()),
     }, exact)),
+    keptWorkspaces: Type.Array(Type.Object({ agentId: id, path: absolutePath, branch: Type.String(),
+      changes: Type.Array(Type.String(), { minItems: 1 }) }, exact)),
     probe: Type.Union([sandboxProbeResult, Type.Null()]),
   }, exact),
   launchRequest: Type.Object(launch("launch-request"), exact),
@@ -116,7 +123,9 @@ export const messages = {
   ]),
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
-export const userCommand = Type.Union([messages.statusRequest, messages.createGoal]);
+export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal]);
+export const acceptGoalResponse = Type.Union([messages.goalAccepted, messages.rejection]);
+export type AcceptGoalRequest = Omit<Static<typeof messages.acceptGoal>, "kind" | "version">;
 export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);
 export const createGoalResponse = Type.Union([messages.goalCreated, messages.rejection]);
 export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" | "version">;

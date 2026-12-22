@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { testRootPrefix } from "../../paths.ts";
@@ -56,6 +56,38 @@ test("Teg fetches into a private checkout and creates a repeatable worktree with
   const manual = await files(author);
   assert.deepEqual(await git.fetchCheckout({ ...local, gitDir }), { baseBranch: "main", head: commit });
   assert.deepEqual(await files(author), manual);
+});
+
+test("Workspace removal deletes only clean or ignored-only Workspaces and their branches", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, first: commit } = await bareRepository(root);
+  const gitDir = join(root, "checkout.git");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  await mkdir(join(gitDir, "info"), { recursive: true });
+  await writeFile(join(gitDir, "info", "exclude"), "ignored.txt\n");
+  for (const [kind, changes] of [["clean", []], ["ignored", []], ["already-removed", []], ["modified", [" M file.txt"]],
+    ["staged", ["M  file.txt"]], ["untracked", ["?? untracked.txt"]], ["assumed-unchanged", ["Index hides changes: file.txt"]]] as const) {
+    const path = join(root, kind);
+    const branch = `teg/task/${kind}`;
+    const workspace = await git.createWorkspace({ gitDir, path, branch, commit });
+    if (kind === "ignored") await writeFile(join(path, "ignored.txt"), kind);
+    if (kind === "modified" || kind === "staged" || kind === "assumed-unchanged") await writeFile(join(path, "file.txt"), kind);
+    if (kind === "staged") fixtureGit(path, "add", "file.txt");
+    if (kind === "assumed-unchanged") fixtureGit(path, "update-index", "--assume-unchanged", "file.txt");
+    if (kind === "untracked") await writeFile(join(path, "untracked.txt"), kind);
+    if (kind === "already-removed") fixtureGit(gitDir, "worktree", "remove", path);
+    const result = changes.length ? { removed: false, changes } : { removed: true };
+    assert.deepEqual(await git.removeWorkspace(workspace), result, kind);
+    assert.deepEqual(await git.removeWorkspace(workspace), result, `${kind} retry`);
+    if (changes.length) {
+      assert.equal(fixtureGit(gitDir, "rev-parse", branch), commit);
+      assert.equal(await readFile(join(path, kind === "untracked" ? "untracked.txt" : "file.txt"), "utf8"), kind);
+    } else {
+      await assert.rejects(stat(path), { code: "ENOENT" });
+      assert.equal(fixtureGit(gitDir, "branch", "--list", branch), "");
+    }
+  }
 });
 
 test("checkout preparation fetches the address's default branch instead of using the user's HEAD", async t => {

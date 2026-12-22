@@ -1,5 +1,6 @@
-import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
+import type { AcceptGoalRequest, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
+import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
@@ -26,7 +27,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
   }
   return {
     status: (): Status => ({
-      goals: record.goalStatuses(), tasks: record.taskStatuses(), agents: record.agentStatuses(), probe: record.sandboxProbe()?.result ?? null,
+      goals: record.goalStatuses(), tasks: record.taskStatuses(), agents: record.agentStatuses(),
+      keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
     }),
     launchesAllowed,
     requestSandboxProbe() {
@@ -37,6 +39,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     sandboxProbeFinished: (id: string, result: SandboxProbeResult) =>
       record.transaction(tx => sandboxProbeFinished(tx, id, result, options.clock)),
     createGoal: (input: CreateGoal) => record.transaction(tx => createGoal(tx, input, options)),
+    acceptGoal: (input: AcceptGoalRequest) => record.transaction(tx => acceptGoal(tx, input, options)),
+    agentBlockClosed: (agentId: string) => record.transaction(tx => agentBlockClosed(tx, agentId, options)),
+    agentDisconnected: (agentId: string) => record.transaction(tx => agentDisconnected(tx, agentId, options)),
+    workspaceRemovalFinished: (id: string, result: WorkspaceRemoval) =>
+      record.transaction(tx => workspaceRemovalFinished(tx, id, result, options)),
     checkoutFinished: (id: string, result: CheckoutResult) => record.transaction(tx => checkoutFinished(tx, id, result, options)),
     reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) =>
       record.transaction(tx => reportOutcome(tx, identity, input, options)),
@@ -69,7 +76,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {
       if (!launchesAllowed()) return reject("sandbox-probe-failed");
       const agent = record.agent(agentId);
-      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId)) return reject("launch-mismatch");
+      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId) || record.retirement(agentId)) return reject("launch-mismatch");
       const rejection = authenticationRejection(record.launchModelStatus(agent));
       if (rejection) return reject(rejection);
       return agent.modelExpires !== null ? ok(agent.spec) : reject("launch-mismatch");

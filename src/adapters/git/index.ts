@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { StdioOptions } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Git } from "../../kernel/index.ts";
@@ -203,6 +203,40 @@ export const git: Git = {
       await run([...inCheckout, "worktree", "add", "--no-guess-remote", "-b", branch, "--", path, commit]);
     }
     return { path, gitDir, branch };
+  },
+  async removeWorkspace({ gitDir, path, branch }) {
+    const checkout = `--git-dir=${gitDir}`;
+    const parent = await realpath(dirname(path)).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return dirname(path);
+    });
+    const location = join(parent, basename(path));
+    const listed = (await run([checkout, "worktree", "list", "--porcelain", "-z"])).split("\0");
+    const registered = listed.includes(`worktree ${location}`);
+    if (await exists(location)) {
+      const workspace = ["-C", location];
+      if (!registered || !(await lstat(location)).isDirectory() ||
+        await run([...workspace, "rev-parse", "--show-toplevel"]) !== location ||
+        await realpath(await run([...workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"])) !== await realpath(gitDir)) {
+        return { removed: false, changes: ["Workspace does not match the recorded worktree"] };
+      }
+      const changes = (await run([...workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+        "--ignore-submodules=none", "--no-renames"])).split("\0").filter(Boolean);
+      // Git status and unforced removal can both skip these index entries.
+      const unchecked = (await run([...workspace, "ls-files", "-v", "-z"])).split("\0").filter(entry => /^[a-zS] /.test(entry));
+      changes.push(...unchecked.map(entry => `Index hides changes: ${entry.slice(2)}`));
+      if (changes.length) return { removed: false, changes };
+    }
+    if (registered) await run([checkout, "worktree", "remove", "--", location]);
+    // The worktree may already be gone while its branch still awaits removal.
+    const branchExists = await run([checkout, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, error => {
+      if (error.code === 1) return false;
+      throw error;
+    });
+    if (branchExists) {
+      await run([checkout, "branch", "-D", "--", branch]);
+    }
+    return { removed: true };
   },
   async copyCommit({ gitDir, kernelDir, id, commit, base }) {
     if (![commit, base].every(oid => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid))) {

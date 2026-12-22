@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -17,9 +18,11 @@ import { startDaemon } from "./index.ts";
 
 const roles = new Map([["engineer", { env: {} }]]);
 const exec = promisify(execFile);
-const status = (paths: ReturnType<typeof testPaths>) => exec(process.execPath, [programs.cli, "status"], {
+const cli = (paths: ReturnType<typeof testPaths>, ...args: string[]) => exec(process.execPath, [programs.cli, ...args], {
   env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime }, timeout: 5000,
 });
+
+const status = (paths: ReturnType<typeof testPaths>) => cli(paths, "status");
 
 const plan = { role: "engineer", title: "Make a plan", instructions: "Make a plan" };
 const editGoal = (address: string, startCommit: string, branch = "fix/file") => ({
@@ -150,7 +153,7 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
-  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status\n" });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT]\n" });
 });
 
 test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {
@@ -774,6 +777,95 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
       } finally { observed.close(); }
     } finally { await restarted.close(); }
   });
+}
+
+for (const restart of [false, true]) {
+  test(`acceptance waits for a closed Agent's launcher${restart ? " across restart" : " and reports a kept Workspace"}`,
+    { timeout: 15_000 }, async t => {
+      const root = await realpath(await mkdtemp(testRootPrefix()));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const paths = testPaths(root);
+      await mkdir(paths.runtime);
+      const { source, first } = await bareRepository(root);
+      const { host, blocks } = fakeHost();
+      const rolesWithChief = new Map<string, { env: Record<string, string>; kind?: "chief" }>(roles);
+      rolesWithChief.set("lead", { env: {}, kind: "chief" });
+      const closedBlocks: string[] = [];
+      const wiring = { ...options(paths), roles: rolesWithChief, host: { ...host, async closeBlock(request: Parameters<typeof host.closeBlock>[0]) {
+        await host.closeBlock(request);
+        closedBlocks.push(request.id);
+      } } };
+      let daemon = await startDaemon(wiring);
+      try {
+        const goal = await daemon.createGoal(editGoal(source, first));
+        assert.ok(goal.ok);
+        const { goalId, taskId } = goal.value;
+        const attempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+        const { agentId, launchNumber, blockId } = daemon.agent(attempt.agentId)!;
+        const { workspace, gitDir } = repositoryPaths(paths.state, source);
+        const path = workspace(agentId);
+        if (restart) {
+          fixtureGit(path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "change");
+        }
+        const commit = fixtureGit(path, "rev-parse", "HEAD");
+        const accept = () => cli(paths, "accept", goalId, ...(restart ? [commit] : []));
+        const identity = { agentId, launchNumber };
+        const launcher = createConnection(paths.launcherSocket);
+        try {
+          const reader = lines(launcher);
+          launcher.write(encode({ version, kind: "launch-request", ...identity }));
+          await receive(messages.launchSpec, reader);
+          launcher.write(encode({ version, kind: "hello", ...identity }));
+          await receive(messages.helloReply, reader);
+          const task = await receive(messages.taskMessage, reader);
+          launcher.write(encode({ version, kind: "message-ack", id: task.id }));
+          assert.ok((await daemon.reportOutcome(identity, { attemptId: attempt.id, result: "done", summary: "Reviewed",
+            ...(restart ? { commit } : {}) })).ok);
+          if (!restart) await writeFile(join(path, "scratch.txt"), "keep this");
+          await accept();
+          await daemon.renewModelTokens();
+          assert.deepEqual(closedBlocks, [blockId!.slice("block:".length)]);
+          assert.ok(!blocks.has(closedBlocks[0]));
+          assert.equal(blocks.size, 1); // Chief
+          assert.notEqual(daemon.agent(agentId)?.state, "retired");
+          assert.ok((await stat(path)).isDirectory());
+          const disconnected = once(launcher, "close");
+          if (restart) {
+            await daemon.close();
+            await disconnected;
+            assert.ok((await stat(path)).isDirectory());
+            daemon = await startDaemon(wiring);
+          } else {
+            launcher.end();
+            await disconnected;
+            await daemon.renewModelTokens();
+          }
+        } finally { launcher.destroy(); }
+        assert.equal(daemon.agent(agentId)?.state, "retired");
+        assert.equal(closedBlocks.length, 1);
+        const { stdout } = await status(paths);
+        assert.ok(stdout.includes(`${goalId}: accepted`));
+        assert.ok(stdout.includes(`${agentId}: retired`));
+        const branch = `teg/${taskId}/${agentId}`;
+        if (restart) {
+          assert.equal(fixtureGit(gitDir, "rev-parse", "refs/heads/fix/file"), commit);
+          await assert.rejects(stat(path), { code: "ENOENT" });
+          assert.equal(fixtureGit(gitDir, "branch", "--list", branch), "");
+        } else {
+          assert.ok(stdout.includes("?? scratch.txt"));
+          assert.ok(stdout.includes(path));
+          assert.equal(fixtureGit(gitDir, "rev-parse", branch), commit);
+          assert.ok((await stat(join(path, "scratch.txt"))).isFile());
+        }
+        await assert.rejects(accept(), { stderr: /goal-already-accepted/ });
+        const observed = openRecord(paths.record);
+        try {
+          assert.deepEqual(observed.events().filter(event => ["goal-accepted", "agent-block-closed", "agent-retired",
+            "workspace-removed", "workspace-kept"].includes(event.kind)).map(event => event.kind),
+          ["goal-accepted", "agent-block-closed", "agent-retired", restart ? "workspace-removed" : "workspace-kept"]);
+        } finally { observed.close(); }
+      } finally { await daemon.close(); }
+    });
 }
 
 test("a non-descendant or missing commit does not change the Task or its result", async t => {

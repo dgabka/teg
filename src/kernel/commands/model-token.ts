@@ -28,7 +28,7 @@ export function renewModelTokens(tx: Tx, running: readonly string[], clock: Cloc
   const providers = new Map<ModelProvider, Agent[]>();
   for (const id of new Set(running)) {
     const agent = tx.agent(id);
-    if (!agent || tx.launchModelStatus(agent) !== "ready") continue;
+    if (!agent || tx.retirement(id) || tx.launchModelStatus(agent) !== "ready") continue;
     if (!providers.has(agent.provider)) providers.set(agent.provider, []);
     providers.get(agent.provider)!.push(agent);
   }
