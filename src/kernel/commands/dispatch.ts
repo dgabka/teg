@@ -12,7 +12,7 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (task?.state !== "ready") return reject("invalid-message");
   // The launch specification is immutable, including the Task's Workspace grant.
   const idle = tx.idleAgents(task.role).find(agent => {
-    if (!connected.includes(agent.agentId)) return false;
+    if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;
     if (!task.checkout) return agent.spec.workspace === undefined;
     const workspace = tx.workspaceIntent(agent.agentId, task.checkout.repository);
     return workspace?.branch === planWorkspace(task, task.checkout, agent.agentId, options).branch &&

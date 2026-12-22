@@ -1,7 +1,7 @@
 import type { JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, ModelTokenResult, RecordStore, Workspace } from "../record/index.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
-import { blockCreated, hello, launch } from "./commands/launch.ts";
+import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, reportOutcome } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
@@ -56,6 +56,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       return task ? requestWorkspace(tx, task, agentId, options) : reject("invalid-message");
     }),
     workspaceCreated: (id: string, workspace: Workspace) => record.transaction(tx => workspaceCreated(tx, id, workspace, options)),
+    ensureChief: (connected: readonly string[]) => record.transaction(tx => launchesAllowed()
+      ? ensureChief(tx, connected, options) : reject("sandbox-probe-failed")),
     launch: (input: Launch, launcherConnected = false) => record.transaction(tx => launchesAllowed()
       ? launch(tx, input, options, launcherConnected) : reject("sandbox-probe-failed")),
     prepareAuthenticatedBlock: (id: string) => record.transaction(tx => prepareAuthenticatedBlock(tx, id, options.clock)),

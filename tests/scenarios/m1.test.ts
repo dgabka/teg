@@ -48,6 +48,9 @@ async function scratch(t: TestContext) {
   await mkdir(paths.config, { recursive: true });
   await writeFile(join(paths.config, "engineer.md"), "Work only in the Workspace and report your outcome.");
   await writeFile(paths.configFile, JSON.stringify({ checkouts: [], roles: [{
+    name: "lead", kind: "chief", instructions: "engineer.md",
+    model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" },
+  }, {
     name: "engineer", kind: "specialist", instructions: "engineer.md",
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" },
   }] }));
@@ -94,7 +97,7 @@ test("a development Task runs in a hidden, sandboxed Pi and appears in status at
   }, "Reported the commit."]);
   t.after(() => endpoint.close());
   const { taskId, blocks } = await withKernel(checkout, env, [runner, paths.rexSocket, endpoint.url], async () => {
-    assert.deepEqual(await rex.listSessions(), []);
+    assert.deepEqual((await rex.listSessions()).map(session => session.label), ["teg"]);
     const taskId = await submit();
     const deadline = Date.now() + 10_000;
     let status: string;
@@ -116,7 +119,10 @@ test("a development Task runs in a hidden, sandboxed Pi and appears in status at
   try {
     const attempt = record.attempt(record.task(taskId)!.attemptId!)!;
     const agent = record.agent(attempt.agentId)!;
-    assert.deepEqual(blocks.map(block => [block.block_id, block.placement]), [[agent.blockId, "detached"]]);
+    const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks.find(block => block.block_id === record.agent(chief.agentId)!.blockId)?.placement, "placed");
+    assert.equal(blocks.find(block => block.block_id === agent.blockId)?.placement, "detached");
     assert.ok(endpoint.requests[0]?.body.includes(instructions));
     assert.ok(endpoint.requests[0].body.includes(taskId));
     assert.ok(commit);

@@ -14,12 +14,17 @@ Start with the [walkthrough](docs/WALKTHROUGH.md) to see the intended Goal workf
 
 Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi profile logged into the configured provider. Run `nix develop` and `npm ci` from the Teg Checkout.
 
-1. Save `~/.config/teg/config.json` with one Specialist Role. Set `model` to a combination available in your Pi profile. Put the Role's instructions in `engineer.md` beside `config.json`, for example: “Work only in the Workspace and report the exact commit with `report_task_outcome`.”
+1. Save `~/.config/teg/config.json` with exactly one Chief Role and a Specialist Role. Set each `model` to a combination available in your Pi profile. Beside `config.json`, create `chief.md` with Chief's instructions and `engineer.md` with the Specialist's, for example: “Work only in the Workspace and report the exact commit with `report_task_outcome`.”
 
    ```json
    {
      "checkouts": [],
      "roles": [{
+       "name": "chief",
+       "kind": "chief",
+       "model": { "provider": "openai-codex", "id": "gpt-6.2-sol", "thinking": "low" },
+       "instructions": "chief.md"
+     }, {
        "name": "engineer",
        "kind": "specialist",
        "model": { "provider": "openai-codex", "id": "gpt-6.2-sol", "thinking": "low" },
@@ -28,7 +33,7 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
    }
    ```
 
-2. Start the kernel in the foreground. Set `REX_SOCKET` to the absolute Unix socket path of your running local Rex server. Teg creates the `teg` session when it needs to launch the first Agent; leave that name for Teg.
+2. Start the kernel in the foreground. Set `REX_SOCKET` to the absolute Unix socket path of your running local Rex server. After the startup probe passes, Chief opens in a visible tab of the `teg` session. Leave that session name for Teg.
 
    ```sh
    node src/daemon/index.ts --rex-socket "$REX_SOCKET"

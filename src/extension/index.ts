@@ -110,7 +110,7 @@ export default async function teg(pi: Pi) {
     pi.on("session_before_compact", () => ({ cancel: true }));
     pi.on("session_shutdown", () => stop.abort());
     let submit: ((outcome: ReportOutcome) => Promise<void>) | undefined;
-    pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
+    if (reply.roleKind === "specialist") pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
       description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done.",
       parameters: reportOutcome,
       async execute(_id, input) {

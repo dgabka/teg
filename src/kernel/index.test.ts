@@ -27,6 +27,33 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   return { record, roles, kernel };
 }
 
+test("startup keeps a connected Chief and replaces only a disconnected launch", t => {
+  const { kernel, roles, record } = setup(t, [...launchIds, "probe-2", "probe-3", "effect-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = record.agent("agent-1")!;
+  assert.equal(chief.roleKind, "chief");
+  assert.equal(chief.spec.workspace, undefined);
+  assert.deepEqual(chief.spec.confinement.writable, [chief.spec.agentDir]);
+  assert.equal(chief.spec.confinement.localSockets, false);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "old").ok);
+  assert.deepEqual(kernel.hello(chief), { ok: true, value: "chief" });
+  assert.equal(kernel.launch({ role: "lead" }).ok, false);
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([chief.agentId]).ok);
+  assert.deepEqual(record.pendingEffects(), []);
+  assert.deepEqual(record.agent(chief.agentId), { ...chief, modelExpires: 600_000, state: "idle", blockId: "old" });
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.equal(kernel.status().agents.length, 1);
+  assert.equal(record.agent(chief.agentId)?.launchNumber, 2);
+  assert.deepEqual(record.agent(chief.agentId)?.spec, chief.spec);
+  assert.ok(kernel.ensureChief([]).ok); // Replay the outstanding intent, not a third launch.
+  assert.ok(kernel.modelTokenFinished("effect-2", { expires: 600_000 }).ok);
+  assert.deepEqual(kernel.prepareAuthenticatedBlock("effect-2"), { ok: true, value: { visible: true, replaceBlockId: "old" } });
+});
+
 test("a failed startup probe is recorded and prevents a launch", t => {
   const { kernel, record } = setup(t, undefined, false);
   assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
@@ -37,6 +64,7 @@ test("a failed startup probe is recorded and prevents a launch", t => {
   assert.ok(kernel.sandboxProbeFinished(intent.value, result).ok);
   assert.deepEqual(record.sandboxProbe()?.result, result);
   assert.deepEqual(kernel.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
+  assert.deepEqual(kernel.ensureChief([]), { ok: false, reason: "sandbox-probe-failed" });
   assert.deepEqual(record.pendingEffects(), []);
   assert.equal(record.agent("agent-1"), undefined);
 });
@@ -54,7 +82,7 @@ test("status reads Tasks, Agents and the latest startup probe without changing t
     goals: [{ id: "goal-1", taskId: "task-1", title: "Prepare a plan", state: "open", resultCommit: null, delivery: null }],
     tasks: [{ id: "task-1", state: "ready", role: "engineer", agentId: null, attemptId: null,
       resultCommit: null, reportedResult: null, outcome: null }],
-    agents: [{ agentId: "agent-1", state: "starting", launchNumber: 1 }],
+    agents: [{ agentId: "agent-1", roleKind: "specialist", state: "starting", launchNumber: 1 }],
     probe: result,
   });
   assert.deepEqual(record.events(), events);
@@ -143,7 +171,7 @@ for (const recovering of [false, true]) {
       kind: "task-launch-failed", taskId: "task-1", agentId: "agent-1", error: "model-login-failed", at: 42,
     }]);
     assert.deepEqual(kernel.status().agents, [{
-      agentId: "agent-1", launchNumber: 1, state: "stopped", launchError: "model-login-failed",
+      agentId: "agent-1", roleKind: "specialist", launchNumber: 1, state: "stopped", launchError: "model-login-failed",
     }]);
     assert.ok(kernel.modelTokenFinished("effect-1", failure).ok);
     assert.ok(kernel.recoverFailedLaunches().ok);

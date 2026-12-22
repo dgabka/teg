@@ -38,16 +38,22 @@ export function rexHost(server: RexServer, cwd: string): Host {
       if (existing.length > 1) throw new Error(`Multiple Rex sessions named ${label}`);
       return existing[0]?.session_id ?? await createSession(server, label);
     },
-    async createBlock({ id, sessionId, command }) {
+    async createBlock({ id, sessionId, command, visible, replaceBlockId }) {
       // Rex's idempotency key expires; the label lets a later daemon adopt the block.
       const label = `teg:${id}`;
-      const existing = (await listBlocks(server, sessionId)).filter(block => block.label === label);
+      const blocks = await listBlocks(server, sessionId);
+      if (replaceBlockId && blocks.some(block => block.block_id === replaceBlockId)) {
+        await call(server, "block.close", { session_id: sessionId, block_id: replaceBlockId });
+      }
+      const existing = blocks.filter(block => block.label === label);
       if (existing.length > 1) throw new Error(`Multiple Rex blocks for effect ${id}`);
       if (existing.length === 1) return existing[0].block_id;
-      return decode(rexResults.block, await call(server, "session.new_block", {
-        session_id: sessionId, flavor: "com.superlogical.terminal.shell", label, idempotency_key: label,
-        options: { shell: "none", command, cwd, env: server.env },
-      })).block_id;
+      const target = { session_id: sessionId, idempotency_key: label };
+      const block = { flavor: "com.superlogical.terminal.shell", label, options: { shell: "none", command, cwd, env: server.env } };
+      if (visible) {
+        return decode(rexResults.window, await call(server, "session.new_window", { ...target, layout: { block } })).block_ids[0];
+      }
+      return decode(rexResults.block, await call(server, "session.new_block", { ...target, ...block })).block_id;
     },
   };
 }

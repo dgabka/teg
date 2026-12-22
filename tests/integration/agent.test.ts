@@ -71,15 +71,21 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
   }
 });
 
-test("sandboxed Pi uses the issued bearer token and reads the renewal without relaunching", {
+test("visible Chief reads the Checkout, cannot write repositories and renews its token without relaunching", {
   timeout: 20_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
   const profileAuth = join(paths.piProfile, "auth.json");
+  const { author, source } = await bareRepository(paths.home);
+  const { gitDir, kernelDir } = repositoryPaths(paths.state, source);
+  for (const dir of [gitDir, kernelDir]) fixtureGit(paths.root, "clone", "--bare", source, dir);
   const endpoint = await startScriptedModel([{ tool: "bash", args: {
-    command: `if test -r '${profileAuth}'; then printf visible; else printf hidden; fi`,
+    command: `if test -r '${profileAuth}'; then printf visible; else printf hidden; fi; ` +
+      `printf ':'; cat '${author}/file.txt'; ` +
+      `for dir in '${author}' '${gitDir}' '${kernelDir}'; do ` +
+      `if (echo changed > "$dir/chief-write") 2>/dev/null; then printf ':writable'; else printf ':denied'; fi; done`,
   } }, "First answer", "Second answer"]);
   t.after(() => endpoint.close());
   const rexSession = await rex.createSession("teg");
@@ -91,7 +97,7 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   await writeFile(join(agentDir, "settings.json"), JSON.stringify({ transport: "sse" }));
   const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
-  const roles = new Map([["engineer", { env, provider: "openai-codex" }]]);
+  const roles = new Map([["lead", { kind: "chief" as const, env, provider: "openai-codex" }]]);
   const clock = fakeClock(Date.now());
   // Codex reads this claim to form its account header. These are unsigned fixture strings, not real tokens.
   const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
@@ -101,7 +107,13 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
   const writeProfile = (entry: typeof first) => writeFile(profileAuth, JSON.stringify({ "openai-codex": entry }), { mode: 0o600 });
   await writeProfile(first);
   const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, clock, newId: () => ids.shift()!,
-    modelLogin: piModelLogin(paths.piProfile, rex.env), host: rex.host });
+    userCheckouts: [author], modelLogin: piModelLogin(paths.piProfile, rex.env), host: { ...rex.host,
+      async createBlock(request) {
+        const block = await rex.host.createBlock(request);
+        assert.equal(await rex.host.createBlock(request), block);
+        return block;
+      },
+    } });
   async function waitFor(condition: () => boolean, message: string) {
     for (let attempt = 0; attempt < 160; attempt++) {
       if (condition()) return;
@@ -110,11 +122,14 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
     assert.fail(message);
   }
   try {
-    const launch = await daemon.launch({ role: "engineer" });
-    assert.ok(launch.ok);
-    const { agentId, launchNumber } = launch.value;
+    const { agentId, launchNumber, blockId } = daemon.agent("agent-1")!;
+    assert.ok(blockId);
+    const [block, ...extra] = await rex.listBlocks(rexSession);
+    assert.deepEqual(extra, []);
+    assert.equal(block.block_id, blockId);
+    assert.equal(block.placement, "placed");
+    assert.ok(block.window_id);
     await waitFor(() => daemon.agent(agentId)?.state === "idle", "Pi did not reach idle");
-    const blockId = daemon.agent(agentId)!.blockId!;
     const agentAuth = join(agentDir, "auth.json");
     assert.deepEqual(JSON.parse(await readFile(agentAuth, "utf8")), {
       "openai-codex": { ...first, refresh: "not-issued-by-teg" },
@@ -124,7 +139,8 @@ test("sandboxed Pi uses the issued bearer token and reads the renewal without re
     assert.equal(endpoint.requests[0].headers.authorization, `Bearer ${first.access}`);
     assert.match(endpoint.requests[0].body, /First typed prompt/);
     const toolResult = JSON.parse(endpoint.requests[1].body).input.find((item: { type: string }) => item.type === "function_call_output");
-    assert.equal(toolResult?.output, "hidden");
+    assert.equal(toolResult?.output, "hidden:first:denied:denied:denied");
+    for (const dir of [author, gitDir, kernelDir]) await assert.rejects(stat(join(dir, "chief-write")), { code: "ENOENT" });
 
     await writeProfile(second);
     clock.advance(3_600_000 - 360_000);
@@ -174,6 +190,9 @@ test("a configured Specialist loads its extension without exposing the rest of t
     }
   `);
   await writeFile(configFile, JSON.stringify({ checkouts: [], roles: [{
+    name: "lead", kind: "chief", instructions: "specialist.md",
+    model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" },
+  }, {
     name: "reviewer", kind: "specialist", instructions: "specialist.md", extensions: [extension],
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" },
   }] }));

@@ -14,6 +14,7 @@ const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) =
   version: Type.Literal(version), kind: Type.Literal(kind), ...identitySchema.properties,
 });
 const exact = { additionalProperties: false };
+const roleKind = Type.Union([Type.Literal("chief"), Type.Literal("director"), Type.Literal("specialist")]);
 const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const commitId = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
@@ -68,7 +69,7 @@ export const messages = {
       outcome: Type.Union([reportResult, copyRejection, Type.Null()]),
     }, exact)),
     agents: Type.Array(Type.Object({
-      ...identitySchema.properties,
+      ...identitySchema.properties, roleKind,
       state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"),
         Type.Literal("waiting-on-user"), Type.Literal("stopped"), Type.Literal("retired")]),
       launchError: Type.Optional(Type.Literal("model-login-failed")),
@@ -99,7 +100,7 @@ export const messages = {
     }, exact),
   }, exact),
   hello: Type.Object(launch("hello"), exact),
-  helloReply: Type.Object(launch("hello-reply"), exact),
+  helloReply: Type.Object({ ...launch("hello-reply"), roleKind }, exact),
   taskMessage: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("task-message"),
     id, taskId: id, attemptId: id, workspace: Type.Union([absolutePath, Type.Null()]), instructions: Type.String(),
@@ -149,6 +150,7 @@ export const rexResults = {
   sessions: Type.Object({ sessions: Type.Union([Type.Null(), Type.Array(Type.Object({
     session_id: Type.String({ minLength: 1 }), label: Type.String(),
   }))]) }),
+  window: Type.Object({ block_ids: Type.Tuple([Type.String({ minLength: 1 })]) }),
   block: Type.Object({ block_id: Type.String({ minLength: 1 }) }),
   blocks: Type.Object({ blocks: Type.Union([Type.Null(), Type.Array(Type.Object({
     block_id: Type.String({ minLength: 1 }), label: Type.String(), placement: Type.String(),

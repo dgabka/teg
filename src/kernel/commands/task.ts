@@ -86,7 +86,8 @@ export function planWorkspace(task: Task, checkout: Checkout, agentId: string, o
 export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: KernelOptions,
   initial?: { launchNumber: number; workspace: Workspace }) {
   const checkout = task.checkout;
-  if (!checkout || !task.resultCommit || tx.agent(agentId)?.role !== task.role) return reject("invalid-message");
+  const agent = tx.agent(agentId);
+  if (!checkout || !task.resultCommit || agent?.role !== task.role || agent.roleKind !== "specialist") return reject("invalid-message");
   const existing = tx.workspaceIntent(agentId, checkout.repository);
   if (existing !== undefined) return ok(existing ?? undefined);
   // A new Workspace goes into the initial launch specification, which cannot change later.

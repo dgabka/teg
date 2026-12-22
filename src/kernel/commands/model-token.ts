@@ -48,13 +48,17 @@ export function renewModelTokens(tx: Tx, running: readonly string[], clock: Cloc
 
 export function prepareAuthenticatedBlock(tx: Tx, id: string, clock: Clock) {
   const effect = tx.modelTokenEffect(id);
-  if (!effect?.result || "error" in effect.result) return reject("invalid-message");
+  if (!effect?.result || "error" in effect.result || effect.blockEffectId === null) return reject("invalid-message");
   const at = clock.now();
-  if (effect.result.expires > at + renewBeforeMs) return ok(true);
+  if (effect.result.expires > at + renewBeforeMs) {
+    const block = tx.effect(effect.blockEffectId)!;
+    const visible = tx.agent(block.agentId)!.roleKind === "chief";
+    return ok({ visible, replaceBlockId: visible ? tx.previousBlock(block) : undefined });
+  }
   // An unfinished block effect can outlive the credentials from its original launch.
   tx.retryModelToken(id);
   tx.appendEvent({ kind: "model-token-requested", modelEffectId: id, at });
-  return ok(false);
+  return ok(undefined);
 }
 
 function settleFailedAssignment(tx: Tx, agentId: string, at: number) {

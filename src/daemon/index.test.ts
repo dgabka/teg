@@ -45,17 +45,24 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   await writeFile(extensions[0], "export default function () {}\n");
   const mcpServers = { tools: { command: "node", args: [join(checkout, "server.ts")] } };
   await writeFile(join(paths.config, "config.json"), JSON.stringify({ checkouts: [checkout], roles: [
+    { name: "lead", kind: "chief", model, instructions: "engineer.md" },
     { name: "reviewer", kind: "specialist", model, instructions: "engineer.md", extensions, mcpServers, localSockets: true },
   ] }));
   const { roles: _roles, ...wiring } = options(paths);
   const { modelLogin, requests } = fakeModelLogin();
-  const daemon = await startDaemon({ ...wiring, root, modelLogin, host: fakeHost().host });
+  const { host, blocks } = fakeHost();
+  const startup = { ...wiring, root, modelLogin, host };
+  const daemon = await startDaemon(startup);
   try {
     const launch = await daemon.launch({ role: "reviewer" });
     assert.ok(launch.ok);
     const agent = daemon.agent(launch.value.agentId)!;
     assert.equal(agent.roleKind, "specialist");
-    assert.equal(requests[0].provider, "github-copilot");
+    assert.equal(requests[1].provider, "github-copilot");
+    assert.deepEqual([...blocks.values()].map(block => block.visible), [true, false]);
+    const { stdout } = await status(paths);
+    assert.match(stdout, /Role kind: chief/);
+    assert.match(stdout, /Role kind: specialist/);
     assert.deepEqual(agent.spec.model, model);
     assert.equal(agent.spec.instructions, instructions);
     assert.deepEqual(agent.spec.extensions, extensions);
@@ -63,6 +70,13 @@ test("startup loads the configured Specialist and Checkout into the launch speci
     assert.deepEqual(agent.spec.confinement.readOnly, [checkout, ...extensions]);
     assert.equal(agent.spec.confinement.localSockets, true);
   } finally { await daemon.close(); }
+  const [oldChief, specialist] = blocks.keys();
+  const restarted = await startDaemon(startup);
+  try {
+    assert.ok(!blocks.has(oldChief));
+    assert.ok(blocks.has(specialist));
+    assert.deepEqual([...blocks.values()].map(block => block.visible), [false, true]);
+  } finally { await restarted.close(); }
 });
 
 test("invalid configuration prevents startup and identifies the field", async t => {
@@ -80,18 +94,22 @@ test("invalid configuration prevents startup and identifies the field", async t 
     model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" } };
   const { roles: _roles, ...wiring } = options(paths);
   const startup = { ...wiring, root, piProfile: paths.piProfile, host: fakeHost().host };
+  const chief = { ...role, kind: "chief" };
   await assert.rejects(startDaemon(startup), /config\.json.*ENOENT/);
   for (const [json, diagnostic] of [
     ["{", /Invalid JSON/],
+    [JSON.stringify({ checkouts: [], roles: [role] }), /\/roles.*chief/],
+    [JSON.stringify({ checkouts: [], roles: [chief, { ...chief, name: "other" }] }), /\/roles\/1\/kind/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, localSockets: true }] }), /\/roles\/0\/localSockets/],
     [JSON.stringify({ checkouts: [], roles: [{ ...role, kind: "unknown" }] }), /\/roles\/0\/kind/],
     [JSON.stringify({ checkouts: [], roles: [{ ...role, model: undefined }] }), /\/roles\/0\/model/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "missing.md" }] }), /\/roles\/0\/instructions/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...role, instructions: "oversize.md" }] }), /\/roles\/0.*Too large/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [join(root, "missing.ts")] }] }), /\/roles\/0\/extensions\/0/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [paths.config] }] }), /\/roles\/0\/extensions\/0/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...role, extensions: [alias] }] }), /\/roles\/0\/extensions\/0.*protected directory/],
-    [JSON.stringify({ checkouts: ["missing-checkout"], roles: [role] }), /\/checkouts\/0/],
-    [JSON.stringify({ checkouts: ["role.md"], roles: [role] }), /\/checkouts\/0/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, instructions: "missing.md" }] }), /\/roles\/0\/instructions/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, instructions: "oversize.md" }] }), /\/roles\/0.*Too large/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, extensions: [join(root, "missing.ts")] }] }), /\/roles\/0\/extensions\/0/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, extensions: [paths.config] }] }), /\/roles\/0\/extensions\/0/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, extensions: [alias] }] }), /\/roles\/0\/extensions\/0.*protected directory/],
+    [JSON.stringify({ checkouts: ["missing-checkout"], roles: [chief] }), /\/checkouts\/0/],
+    [JSON.stringify({ checkouts: ["role.md"], roles: [chief] }), /\/checkouts\/0/],
     [JSON.stringify({ checkouts: [], roles: [role, role] }), /\/roles\/1\/name/],
   ] as const) {
     await writeFile(paths.configFile, json);
@@ -750,7 +768,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
       assert.equal(effect.kind, "create-block");
-      await host.createBlock({ id: effect.id, sessionId: await host.ensureSession(effect.sessionLabel),
+      await host.createBlock({ id: effect.id, visible: false, sessionId: await host.ensureSession(effect.sessionLabel),
         command: [process.execPath, programs.launcher, paths.launcherSocket, "agent-1", "1"] });
       assert.equal(record.agent("agent-1")?.blockId, null);
     } finally {

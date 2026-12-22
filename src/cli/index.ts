@@ -34,7 +34,7 @@ function printStatus({ goals, tasks, agents, probe }: Status) {
   for (const agent of agents) {
     const error = agent.launchError ? ` | Error: ${agent.launchError}` : "";
     const renewal = agent.renewalError === undefined ? "" : ` | Renewal error: ${agent.renewalError}`;
-    console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}${error}${renewal}`);
+    console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}${error} | Role kind: ${agent.roleKind}${renewal}`);
   }
   if (!probe) {
     console.log("Startup probe: no result yet");

@@ -22,7 +22,7 @@ export type ModelTokenResult = { expires: number } | { error: string };
 export type ModelTokenEffect = { kind: "model-token"; id: string; provider: ModelProvider;
   targets: LaunchIdentity[]; blockEffectId: string | null };
 
-export type RoleKind = "chief" | "director" | "specialist";
+export type RoleKind = Status["agents"][number]["roleKind"];
 export type Agent = LaunchIdentity & {
   role: string;
   roleKind: RoleKind;
@@ -155,6 +155,14 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus,
+    chief() {
+      const row = db.prepare("SELECT id FROM agents WHERE role_kind = 'chief'").get();
+      return row && agent(row.id as string);
+    },
+    previousBlock({ agentId, launchNumber }: LaunchIdentity) {
+      return db.prepare(`SELECT block_id FROM effects WHERE agent_id = ? AND launch_number < ? AND block_id IS NOT NULL
+        ORDER BY launch_number DESC LIMIT 1`).get(agentId, launchNumber)?.block_id as string | undefined;
+    },
     idleAgents(role: string) {
       return (db.prepare(`SELECT id FROM agents WHERE role = ? AND state = 'idle' AND NOT ${assigned} ORDER BY rowid`)
         .all(role) as { id: string }[]).map(({ id }) => agent(id)!);
@@ -349,7 +357,7 @@ export function openRecord(path: string) {
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
       .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Status["tasks"],
     agentStatuses: () => {
-      const agents = db.prepare(`SELECT ${agentStatus}, provider, ${failedLaunch} AS launchFailed
+      const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
         FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];
       const errors = new Map<ModelProvider, string | null>();
       return agents.map(({ provider, launchFailed, ...agent }): Status["agents"][number] => {

@@ -53,7 +53,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
   const result = kernel.hello(hello);
   if (!result.ok) { reject(result.reason); return; }
   socket.setTimeout(0);
-  socket.write(encode({ ...hello, kind: "hello-reply" }));
+  socket.write(encode({ ...hello, kind: "hello-reply", roleKind: result.value }));
   connection.ready = true;
   // The effect queue serves every Agent, so this Agent's commands are read while it runs.
   const requestEffects = () => { void runEffects().catch(crash); };
@@ -245,7 +245,7 @@ export async function startDaemon(options: DaemonOptions) {
               // The block intent also names the session to provision if absent.
               const sessionId = await options.host.ensureSession(effect.sessionLabel);
               const blockId = await options.host.createBlock({
-                id: effect.id, sessionId,
+                id: effect.id, sessionId, ...result.value,
                 command: [process.execPath, programs.launcher, options.launcherSocket, effect.agentId, String(effect.launchNumber)],
               });
               result = kernel.blockCreated(effect.id, blockId);
@@ -320,6 +320,7 @@ export async function startDaemon(options: DaemonOptions) {
       const intent = kernel.requestSandboxProbe();
       const outcome = await runStartupProbe(options.sandbox ?? sandbox, options);
       if (!kernel.sandboxProbeFinished(intent.value, outcome).ok) throw new Error("Startup probe result rejected");
+      if (kernel.launchesAllowed() && !kernel.ensureChief(listener.running()).ok) throw new Error("Chief launch rejected");
       await runEffects();
     } catch (error) {
       await closeSockets();

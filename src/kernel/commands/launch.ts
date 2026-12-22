@@ -39,6 +39,19 @@ export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDi
   };
 }
 
+export function ensureChief(tx: Tx, connected: readonly string[], options: KernelOptions) {
+  const chief = tx.chief();
+  if (chief) {
+    // Replay unfinished creation by label, even if Rex already started the launcher.
+    if (connected.includes(chief.agentId) || (chief.blockId === null && tx.launchModelStatus(chief) !== "failed")) {
+      return ok(undefined);
+    }
+    return launch(tx, { agentId: chief.agentId }, options, false);
+  }
+  const role = [...options.roles].find(([, role]) => role.kind === "chief");
+  return role ? launch(tx, { role: role[0] }, options, false) : ok(undefined);
+}
+
 export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherConnected: boolean) {
   let identity: LaunchIdentity;
   let initial: { task: Task; workspace: Workspace } | undefined;
@@ -56,7 +69,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     const roleName = "role" in input ? input.role : task?.role;
     if (!roleName) return reject("invalid-message");
     const role = options.roles.get(roleName);
-    if (!role) return reject("invalid-message");
+    if (!role || (task && role.kind && role.kind !== "specialist")) return reject("invalid-message");
+    if (role.kind === "chief" && (tx.chief() || role.localSockets)) return reject("invalid-message");
     const provider = role.model?.provider ?? role.provider ?? "openai-codex";
     if (provider !== "openai-codex" && provider !== "github-copilot") return reject("invalid-message");
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
@@ -117,5 +131,5 @@ export function hello(tx: Tx, { agentId, launchNumber }: LaunchIdentity, clock: 
   for (const { id } of tx.resendMessages(agentId)) {
     tx.appendEvent({ kind: "message-send-requested", agentId, launchNumber, messageId: id, at: clock.now() });
   }
-  return ok(undefined);
+  return ok(agent.roleKind);
 }

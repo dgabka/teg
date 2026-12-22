@@ -9,7 +9,7 @@ const configuration = Type.Object({
   checkouts: Type.Array(path),
   roles: Type.Array(Type.Object({
     name: Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" }),
-    kind: Type.Literal("specialist"),
+    kind: Type.Union([Type.Literal("specialist"), Type.Literal("chief")]),
     model: modelCombination,
     instructions: path,
     extensions,
@@ -27,9 +27,16 @@ export function parseConfiguration(json: string) {
     throw new Error(`${error.path || "/"}: ${error.message}`);
   }
   const names = new Set<string>();
+  let hasChief = false;
   for (const [i, role] of value.roles.entries()) {
     if (names.has(role.name)) throw new Error(`/roles/${i}/name: Duplicate Role name`);
     names.add(role.name);
+    if (role.kind === "chief") {
+      if (hasChief) throw new Error(`/roles/${i}/kind: Only one chief Role is allowed`);
+      if ("localSockets" in role) throw new Error(`/roles/${i}/localSockets: Not allowed for chief`);
+      hasChief = true;
+    }
   }
+  if (!hasChief) throw new Error("/roles: Expected one Role of kind chief");
   return value;
 }

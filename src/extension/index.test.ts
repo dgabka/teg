@@ -12,6 +12,24 @@ import { channelEnv, encode, launchEnv, lines, messages, receive } from "../prot
 const extension = new URL("./index.ts", import.meta.url).href;
 const identity = { agentId: "bun-agent", launchNumber: 3 };
 
+test("Chief does not register the Specialist outcome tool", { timeout: 5000 }, async t => {
+  const child = spawn("bun", ["--eval", `
+    import teg from ${JSON.stringify(extension)};
+    await teg({ on() {}, registerTool(tool) {
+      if (tool.name === "report_task_outcome") throw new Error("Specialist tool registered for Chief");
+    } });
+  `], {
+    env: { ...process.env, [channelEnv]: "3", [launchEnv]: JSON.stringify(identity) },
+    stdio: ["ignore", "ignore", "inherit", "pipe"], signal: t.signal,
+  });
+  const closed = once(child, "close");
+  const channel = child.stdio[3];
+  assert.ok(channel instanceof Duplex);
+  await receive(messages.hello, lines(channel));
+  channel.end(encode({ version: 1, kind: "hello-reply", roleKind: "chief", ...identity }));
+  assert.deepEqual(await closed, [0, null]);
+});
+
 test("the extension delivers fragmented Tasks exactly and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "teg-extension-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -41,7 +59,7 @@ test("the extension delivers fragmented Tasks exactly and acknowledges persisted
     assert(channel instanceof Duplex);
     const reader = lines(channel);
     assert.deepEqual(await receive(messages.hello, reader), { version: 1, kind: "hello", ...identity });
-    channel.write(encode({ version: 1, kind: "hello-reply", ...identity }) + task("already-on-disk"));
+    channel.write(encode({ version: 1, kind: "hello-reply", roleKind: "specialist", ...identity }) + task("already-on-disk"));
     assert.deepEqual(await receive(messages.messageAck, reader), ack("already-on-disk"));
     // Place the first byte of a multibyte character at the end of a descriptor read.
     const boundary = 4096;
@@ -114,7 +132,7 @@ test("journaled reports wait for their own receipt even while a Task message awa
     const reader = lines(channel);
     const appended = lines(child.stdout!);
     await receive(messages.hello, reader);
-    channel.write(encode({ version: 1, kind: "hello-reply", ...identity }));
+    channel.write(encode({ version: 1, kind: "hello-reply", roleKind: "specialist", ...identity }));
     assert.deepEqual(await receive(messages.reportOutcome, reader), report(2));
     assert.deepEqual(await receive(messages.reportOutcome, reader), report(3));
     channel.write(encode(receipt(2)) + encode(receipt(3)));
