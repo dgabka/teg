@@ -31,7 +31,10 @@ export type ForgePullRequest = {
   number: number; nodeId: string; url: string; body: string | null; baseBranch: string; draft: boolean; open: boolean;
 };
 type ForgeError = { error: string };
-export type CIResult = CIResultRef & { status: "passed" | "failed" | "pending" };
+export type CIResult = CIResultRef & {
+  status: "passed" | "failed" | "pending";
+  failingJobs?: readonly { id: number; name: string }[];
+};
 export type CIReadResult = { commit: string; results: readonly CIResult[] } | ForgeError;
 
 export interface Forge {
@@ -40,8 +43,7 @@ export interface Forge {
     Promise<ForgePullRequest | ForgeError>;
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
   setDraft(request: { repository: string; nodeId: string; draft: boolean }): Promise<{ draft: boolean } | ForgeError>;
-  // Optional until the GitHub adapter supports reading CI (TASK-031).
-  readCI?(request: { repository: string; commit: string }): Promise<CIReadResult>;
+  readCI(request: { repository: string; commit: string }): Promise<CIReadResult>;
 }
 
 export interface ModelLogin {

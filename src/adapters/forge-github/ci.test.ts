@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { githubForge } from "./index.ts";
+
+// Replay fixtures based on RESEARCH.md's GitHub probes and the GitHub REST examples.
+const slug = "octocat/Hello-World";
+const repositoryUrl = `https://github.com/${slug}`;
+const commit = "827efc6d56897b048c772eb4087f854f46256132";
+const request = { repository: `${repositoryUrl}.git`, commit };
+const runsPath = `actions/runs?head_sha=${commit}&per_page=100`;
+const checksPath = `commits/${commit}/check-runs?filter=all&per_page=100`;
+const statusesPath = `commits/${commit}/status?per_page=100`;
+const runs = (workflow_runs: unknown[]) => ({ total_count: workflow_runs.length, workflow_runs });
+const checks = (check_runs: unknown[]) => ({ total_count: check_runs.length, check_runs });
+const statuses = (statuses: unknown[]) => ({ sha: commit, state: "pending", total_count: statuses.length, statuses });
+
+function replayCI(overrides: Record<string, unknown> = {}, host = "github.com") {
+  const pages = new Map(Object.entries({
+    [runsPath]: [runs([])], [checksPath]: [checks([])], [statusesPath]: [statuses([])], ...overrides,
+  }));
+  const expected = ["api", ...(host === "github.com" ? [] : ["--hostname", host]), "--method", "GET"];
+  const calls: string[][] = [];
+  const forge = githubForge(async args => {
+    calls.push(args);
+    const path = args[expected.length]?.slice(`repos/${slug}/`.length);
+    if (!pages.has(path)) throw new Error("Unrecorded endpoint");
+    return JSON.stringify(pages.get(path));
+  });
+  return async (input = request) => {
+    const result = await forge.readCI(input);
+    assert.deepEqual(calls.map(args => JSON.stringify(args)).sort(), [...pages.keys()].map(path => JSON.stringify([
+      ...expected, `repos/${slug}/${path}`, "--paginate", "--slurp", "-H", "X-GitHub-Api-Version: 2022-11-28",
+    ])).sort());
+    return result;
+  };
+}
+
+test("a workflow that has not run and an empty pending combined status give no evidence", async () => {
+  assert.deepEqual(await replayCI()(), { commit, results: [] });
+});
+
+const run = (id: number, overrides = {}) => ({
+  id, workflow_id: 17, run_number: id, run_attempt: 1, check_suite_id: id + 100,
+  event: "push", head_sha: commit, name: "CI", path: ".github/workflows/ci.yml",
+  html_url: `${repositoryUrl}/actions/runs/${id}`, status: "completed", conclusion: "success", ...overrides,
+});
+const check = (id: number, overrides = {}) => ({
+  id, head_sha: commit, name: "Lint", html_url: `${repositoryUrl}/runs/${id}`, app: { id: 21 },
+  check_suite: { id: 501 }, status: "completed", conclusion: "failure", ...overrides,
+});
+
+test("reads pending checks and the newest runs per workflow and event across pages, on the exact head", async () => {
+  const previous = "7638417db6d59f3c431d3e1f261cc637155684cd";
+  const result = await replayCI({
+    [runsPath]: [
+      { total_count: 4, workflow_runs: [run(10), run(20, { event: "pull_request" })] },
+      { total_count: 4, workflow_runs: [run(30, { status: "queued", conclusion: null }), run(40, { head_sha: previous })] },
+    ],
+    [checksPath]: [checks([
+      check(41, { check_suite: { id: 110 } }), // Action job of a superseded run, not standalone
+      check(42, { head_sha: previous, conclusion: "success" }),
+      check(43, { status: "in_progress", conclusion: null }),
+    ])],
+  })();
+  assert.deepEqual(result, { commit, results: [
+    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "pending" },
+    { name: "CI", url: `${repositoryUrl}/actions/runs/20`, status: "passed" },
+    { name: "Lint", url: `${repositoryUrl}/runs/43`, status: "pending" },
+  ] });
+});
+
+const attemptJobs = (id: number, attempt = 1) => `actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`;
+const job = (id: number, name: string, conclusion: string | null, status = "completed") => ({ id, name, status, conclusion });
+
+test("a failed workflow reports the failing job IDs and names from all pages of its latest attempt", async () => {
+  const result = await replayCI({
+    [runsPath]: [runs([run(30, { run_attempt: 2, conclusion: "failure" })])],
+    [attemptJobs(30, 2)]: [
+      { total_count: 3, jobs: [job(101, "build", "success"), job(102, "unit", "failure")] },
+      { total_count: 3, jobs: [job(103, "integration", "timed_out")] },
+    ],
+  })();
+  assert.deepEqual(result, { commit, results: [{
+    name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "failed",
+    failingJobs: [{ id: 102, name: "unit" }, { id: 103, name: "integration" }],
+  }] });
+});
+
+for (const [conclusion, status] of [["success", "passed"], ["failure", "failed"], [null, "pending"]] as const) {
+  test(`a run waiting for deployment approval is ${status} based on its other jobs`, async () => {
+    const waitingCheck = status === "failed";
+    const result = await replayCI({
+      [runsPath]: [runs([run(30, { status: waitingCheck ? "in_progress" : "waiting", conclusion: null })])],
+      ...(waitingCheck ? { [checksPath]: [checks([
+        check(106, { name: "deploy", check_suite: { id: 130 }, status: "waiting", conclusion: null }),
+      ])] } : {}),
+      [attemptJobs(30)]: [{ total_count: 2, jobs: [
+        job(105, "test", conclusion, conclusion === null ? "in_progress" : "completed"),
+        job(106, "deploy", null, "waiting"),
+      ] }],
+    })();
+    assert.deepEqual(result, { commit, results: [{
+      name: "CI", url: `${repositoryUrl}/actions/runs/30`, status,
+      ...(status === "failed" ? { failingJobs: [{ id: 105, name: "test" }] } : {}),
+    }] });
+  });
+}
+
+test("uses a completed workflow's own conclusion for tolerated failures and all-skipped jobs", async () => {
+  const result = await replayCI({
+    [runsPath]: [runs([run(30), run(31, { workflow_id: 18, name: "Docs", conclusion: "skipped" })])],
+    [checksPath]: [checks([
+      check(110, { name: "tolerated failure", check_suite: { id: 130 } }),
+      check(111, { name: "docs only", check_suite: { id: 131 }, conclusion: "skipped" }),
+    ])],
+    [attemptJobs(31)]: [{ total_count: 1, jobs: [job(111, "docs only", "skipped")] }],
+  })();
+  assert.deepEqual(result, { commit, results: [
+    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "passed" },
+    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", failingJobs: [{ id: 111, name: "docs only" }] },
+  ] });
+});
+
+test("standalone App checks and commit statuses count separately, newest per name or context", async () => {
+  const external = (id: number, context: string, state: string) => ({ id, context, state, target_url: `https://ci.example/${id}` });
+  const result = await replayCI({
+    [checksPath]: [
+      { total_count: 3, check_runs: [check(501, { conclusion: "success" })] },
+      { total_count: 3, check_runs: [check(503), check(502, { name: "Report", conclusion: "neutral", check_suite: null })] },
+    ],
+    [statusesPath]: [
+      { ...statuses([external(601, "Lint", "success"), external(602, "deploy", "pending")]), total_count: 4, state: "failure" },
+      { ...statuses([external(603, "Lint", "failure"), external(604, "build", "error")]), total_count: 4, state: "failure" },
+    ],
+  })();
+  assert.deepEqual(result, { commit, results: [
+    { name: "Lint", url: `${repositoryUrl}/runs/503`, status: "failed" },
+    { name: "Report", url: `${repositoryUrl}/runs/502`, status: "passed" },
+    { name: "Lint", url: "https://ci.example/603", status: "failed" },
+    { name: "deploy", url: "https://ci.example/602", status: "pending" },
+    { name: "build", url: "https://ci.example/604", status: "failed" },
+  ] });
+});
+
+test("passing results on the previous commit alone do not count", async () => {
+  const previous = "7638417db6d59f3c431d3e1f261cc637155684cd";
+  const result = await replayCI({
+    [runsPath]: [runs([run(10, { head_sha: previous, pull_requests: [{ head: { sha: commit } }] })])],
+    [checksPath]: [checks([check(41, { head_sha: previous, conclusion: "success" })])],
+  })();
+  assert.deepEqual(result, { commit, results: [] });
+});
+
+test("does not return partial evidence when a status page names another commit", async () => {
+  assert.deepEqual(await replayCI({ [statusesPath]: [statuses([]), { ...statuses([]), sha: "another-sha" }] })(),
+    { error: "Unexpected GitHub CI response" });
+});
+
+test("reads CI from the selected enterprise host", async () => {
+  assert.deepEqual(await replayCI({}, "forge.example")({ ...request, repository: `git@forge.example:${slug}.git` }),
+    { commit, results: [] });
+});

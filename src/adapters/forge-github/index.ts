@@ -3,10 +3,12 @@ import { promisify } from "node:util";
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import type { Forge } from "../../kernel/index.ts";
+import { invalidCI, readGitHubCI } from "./ci.ts";
 
 const exec = promisify(execFile);
 const runGh = (args: string[]) => exec("gh", args, {
   env: { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1" }, timeout: 15_000,
+  maxBuffer: 64 * 1024 * 1024,
 }).then(({ stdout }) => stdout);
 
 function target(repository: string) {
@@ -16,7 +18,7 @@ function target(repository: string) {
   const path = (url?.pathname.slice(1) ?? scp?.[2])?.replace(/\/$/, "").replace(/\.git$/, "");
   const parts = path?.match(/^([a-z0-9][a-z0-9-]*)\/([a-z0-9_.-]+)$/i);
   if (!path || !host || !/^[a-z0-9][a-z0-9.-]*$/.test(host) || !parts || parts[2] === "." || parts[2] === "..") return;
-  return { host, owner: parts[1], endpoint: `repos/${path}/pulls`, path: path.toLowerCase() };
+  return { host, owner: parts[1], slug: path, endpoint: `repos/${path}/pulls`, path: path.toLowerCase() };
 }
 
 const response = Type.Object({
@@ -30,7 +32,8 @@ const response = Type.Object({
 const invalidResponse = { error: "Unexpected GitHub pull request response" };
 
 export function githubForge(run = runGh): Forge {
-  async function api({ host, endpoint }: NonNullable<ReturnType<typeof target>>, method: string, fields: string[]) {
+  async function api({ host, endpoint }: NonNullable<ReturnType<typeof target>>, method: string, fields: string[],
+    malformed = invalidResponse) {
     let stdout: string;
     try {
       stdout = await run(["api", ...(host === "github.com" ? [] : ["--hostname", host]), "--method", method, endpoint, ...fields]);
@@ -39,7 +42,7 @@ export function githubForge(run = runGh): Forge {
       return { ok: false as const, error: "GitHub API call failed" };
     }
     try { return { ok: true as const, value: JSON.parse(stdout) as unknown }; }
-    catch { return { ok: false as const, ...invalidResponse }; }
+    catch { return { ok: false as const, ...malformed }; }
   }
   function pullRequest(value: unknown, { host, path }: NonNullable<ReturnType<typeof target>>, branch?: string, number?: number) {
     if (!Value.Check(response, value) || value.head.repo.full_name.toLowerCase() !== path ||
@@ -51,6 +54,13 @@ export function githubForge(run = runGh): Forge {
   }
   const invalidRepository = { error: "Invalid GitHub repository address" };
   return {
+    async readCI({ repository, commit }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return { error: "Invalid GitHub commit ID" };
+      return readGitHubCI(repo, commit, path => api({ ...repo, endpoint: `repos/${repo.slug}/${path}` }, "GET",
+        ["--paginate", "--slurp", "-H", "X-GitHub-Api-Version: 2022-11-28"], invalidCI));
+    },
     async setDraft({ repository, nodeId, draft }) {
       const repo = target(repository);
       if (!repo) return invalidRepository;

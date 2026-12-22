@@ -368,7 +368,7 @@ export async function startDaemon(options: DaemonOptions) {
             case "read-ci": {
               const { id, readAt, repository, commit } = effect;
               if (!record.ciReadPending(id, readAt)) continue;
-              const reply = await forge.readCI?.({ repository, commit }) ?? { error: "Forge does not support reading CI" };
+              const reply = await forge.readCI({ repository, commit });
               result = kernel.ciReadFinished(id, readAt, reply);
               break;
             }
