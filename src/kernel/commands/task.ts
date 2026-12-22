@@ -85,6 +85,7 @@ export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, opt
   if (!agent || agent.state === "stopped" || tx.retirement(attempt.agentId) ||
     Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2) return reject("invalid-message");
   tx.reopenTask(taskId, instructions);
+  tx.stopForgeReads(taskId);
   tx.appendEvent({ kind: "task-sent-back", taskId, agentId: attempt.agentId, at: options.clock.now() });
   return ok(undefined);
 }

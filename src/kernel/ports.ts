@@ -1,4 +1,4 @@
-import type { CheckoutError, LaunchSpec } from "../protocol/index.ts";
+import type { CheckoutError, CIResultRef, LaunchSpec } from "../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 
 export interface Sandbox {
@@ -31,6 +31,8 @@ export type ForgePullRequest = {
   number: number; nodeId: string; url: string; body: string | null; baseBranch: string; draft: boolean; open: boolean;
 };
 type ForgeError = { error: string };
+export type CIResult = CIResultRef & { status: "passed" | "failed" | "pending" };
+export type CIReadResult = { commit: string; results: readonly CIResult[] } | ForgeError;
 
 export interface Forge {
   findPullRequest(request: { repository: string; branch: string }): Promise<ForgePullRequest | null | ForgeError>;
@@ -38,6 +40,8 @@ export interface Forge {
     Promise<ForgePullRequest | ForgeError>;
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
   setDraft(request: { repository: string; nodeId: string; draft: boolean }): Promise<{ draft: boolean } | ForgeError>;
+  // Optional until the GitHub adapter supports reading CI (TASK-031).
+  readCI?(request: { repository: string; commit: string }): Promise<CIReadResult>;
 }
 
 export interface ModelLogin {

@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { identitySchema, messages, validate, version } from "../../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
 import type { RoleKind, Task, Tx, Workspace } from "../../record/index.ts";
+import type { forgeGateDefaults } from "../configuration.ts";
 import type { Clock } from "../ports.ts";
 import { authenticationRejection, requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
@@ -16,6 +17,7 @@ export type KernelOptions = {
   home: string;
   userCheckouts?: readonly string[];
   forges?: readonly { host: string; kind?: "github"; mirrorOnly?: boolean }[];
+  forgeGate?: Partial<typeof forgeGateDefaults>;
   piProfile?: string;
   agentsDirectory: string;
   clock: Clock;

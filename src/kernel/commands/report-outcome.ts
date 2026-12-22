@@ -175,7 +175,7 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
     const blocked = mentionsInternalReference(goal.title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
       ? { error: "Pull request title or summary contains an internal reference or invalid text" } : undefined;
     tx.requestPullRequest({ kind: "deliver-pull-request", id, taskId, repository, branch, baseBranch: task.baseBranch,
-      commit, title: goal.title, body }, blocked);
+      commit, title: goal.title, body }, at, blocked);
     if (blocked) tx.appendEvent({ kind: "pull-request-failed", taskId, at, ...blocked });
   } else {
     if (result.status === "remote-branch-changed") tx.stopPushes(taskId, result);
@@ -191,10 +191,11 @@ export function pullRequestFinished(tx: Tx, id: string, result: PullRequestResul
   if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
   if (!effect.first) return reject("invalid-message");
   const { taskId } = effect.request;
-  if ("error" in result) deferPullRequest(tx, id, taskId, result.error, options.clock.now());
+  const at = options.clock.now();
+  if ("error" in result) deferPullRequest(tx, id, taskId, result.error, at);
   else {
-    tx.finishPullRequest(id, result);
-    tx.appendEvent({ kind: "pull-request-delivered", taskId, at: options.clock.now() });
+    tx.finishPullRequest(id, result, at);
+    tx.appendEvent({ kind: "pull-request-delivered", taskId, at });
   }
   return ok(undefined);
 }
@@ -230,10 +231,12 @@ export function workflowsInspected(tx: Tx, id: string, workflows: readonly (stri
   if (!effect?.result || "error" in effect.result) return reject("invalid-message");
   if (effect.stage !== null) return ok(undefined);
   const { taskId } = effect.request;
-  if (workflows.some(runsCI)) {
-    tx.setPullRequestStage(id, "waiting");
-    tx.appendEvent({ kind: "forge-gate-waiting", taskId, at: options.clock.now() });
-  } else tx.setPullRequestStage(id, currentDelivery(tx, effect.request) ? "mark-ready" : "draft");
+  if (!currentDelivery(tx, effect.request)) tx.setPullRequestStage(id, "draft");
+  else if (workflows.some(runsCI)) {
+    const at = options.clock.now();
+    tx.setForgeGate(id, { state: "waiting" }, "waiting", at);
+    tx.appendEvent({ kind: "forge-gate-waiting", taskId, at });
+  } else tx.setPullRequestStage(id, "mark-ready");
   return ok(undefined);
 }
 

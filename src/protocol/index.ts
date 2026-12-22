@@ -62,6 +62,13 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
 }, exact)) }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const listGoals = Type.Object({}, exact);
+const ciResultRef = Type.Object({ name: Type.String(), url: Type.String() }, exact);
+const forgeGateFailure = Type.Object({
+  reason: Type.Union([Type.Literal("ci-failed"), Type.Literal("first-result-timeout"), Type.Literal("completion-timeout")]),
+  results: Type.Array(ciResultRef),
+}, exact);
+export type CIResultRef = Static<typeof ciResultRef>;
+export type ForgeGateFailure = Static<typeof forgeGateFailure>;
 const baseMessages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
@@ -95,9 +102,13 @@ const baseMessages = {
       }, exact)),
       pullRequest: Type.Optional(Type.Union([
         Type.Object({ state: Type.Literal("pending") }, exact),
-        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("waiting")) }, exact),
-        Type.Object({ state: Type.Literal("ready"), url: Type.String() }, exact),
-        Type.Object({ state: Type.Union([Type.Literal("retrying"), Type.Literal("stopped")]), error: Type.String() }, exact),
+        Type.Object({ state: Type.Literal("draft"), url: Type.String(),
+          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])),
+        }, exact),
+        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure }, exact),
+        Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")) }, exact),
+        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")) }, exact),
+        Type.Object({ state: Type.Literal("stopped"), error: Type.String() }, exact),
       ])),
     }, exact)),
     agents: Type.Array(Type.Object({

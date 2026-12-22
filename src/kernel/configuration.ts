@@ -10,9 +10,12 @@ const forge = Type.Object({
   kind: Type.Optional(Type.Literal("github")),
   mirrorOnly: Type.Optional(Type.Boolean()),
 }, exact);
+export const forgeGateDefaults = { firstResultTimeoutMs: 600_000, completionTimeoutMs: 7_200_000 };
+const timeout = Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
 const configuration = Type.Object({
   checkouts: Type.Array(path),
   forges: Type.Optional(Type.Array(forge)),
+  forgeGate: Type.Optional(Type.Object({ firstResultTimeoutMs: timeout, completionTimeoutMs: timeout }, exact)),
   roles: Type.Array(Type.Object({
     name: Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" }),
     kind: Type.Union([Type.Literal("specialist"), Type.Literal("chief")]),
@@ -52,6 +55,10 @@ export function parseConfiguration(json: string) {
       throw new Error(`/forges/${i}/kind: Expected a forge kind unless the host is mirror-only`);
     }
     hosts.add(host);
+  }
+  const { firstResultTimeoutMs, completionTimeoutMs } = { ...forgeGateDefaults, ...value.forgeGate };
+  if (completionTimeoutMs < firstResultTimeoutMs) {
+    throw new Error("/forgeGate/completionTimeoutMs: Must be at least firstResultTimeoutMs");
   }
   return value;
 }

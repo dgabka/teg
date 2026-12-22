@@ -58,4 +58,6 @@ Use a local Rex server, an absolute `XDG_RUNTIME_DIR` for your user, and a Pi pr
 
 Teg pushes GitHub results using your Git credentials. It recognizes `github.com` by default. In `config.json`, add `{"host": "git.example.com", "kind": "github"}` to the optional `forges` array to recognize another GitHub host, or add `{"host": "github.com", "mirrorOnly": true}` to keep results local for that host. Chief can also keep an individual Goal local with `repository.keepLocal` in `create_goal`.
 
-`teg status` shows push failures and whether delivery stopped because the branch changed outside Teg. A successful push leaves the Goal open; Teg does not yet open a pull request.
+`teg status` shows push failures, the pull request and its forge Gate, if any. Teg opens a draft pull request after pushing. If CI applies, the pull request stays a draft until the forge Gate passes. The GitHub adapter does not report CI results yet.
+
+To override the [forge Gate limits](docs/ARCHITECTURE.md#gates), set `forgeGate.firstResultTimeoutMs` or `forgeGate.completionTimeoutMs` in `config.json`. Both are positive whole milliseconds. The completion limit must be at least the first-result limit.

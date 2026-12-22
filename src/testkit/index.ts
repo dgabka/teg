@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir, userInfo } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { createSession, listBlocks, listSessions, rexHost, submitPrompt } from "../adapters/host-rex/index.ts";
-import type { Forge, ForgePullRequest, Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
+import type { CIReadResult, CIResult, Forge, ForgePullRequest, Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
 export { startScriptedModel } from "./scripted-model.ts";
@@ -21,7 +21,13 @@ export function fakeModelLogin(issue: ModelLogin["issue"] = async () => ({ expir
 
 export function fakeForge() {
   const pullRequests: (ForgePullRequest & Parameters<Forge["openDraft"]>[0])[] = [];
-  const forge: Forge = {
+  const ci = new Map<string, Map<string, readonly CIResult[]>>();
+  const reads: { repository: string; commit: string }[] = [];
+  const forge = {
+    async readCI({ repository, commit }): Promise<CIReadResult> {
+      reads.push({ repository, commit });
+      return { commit, results: ci.get(repository)?.get(commit) ?? [] };
+    },
     async findPullRequest({ repository, branch }) {
       return pullRequests.find(pr => pr.repository === repository && pr.branch === branch) ?? null;
     },
@@ -47,8 +53,11 @@ export function fakeForge() {
       pr.body = body;
       return pr;
     },
-  };
-  return { forge, pullRequests };
+  } satisfies Forge;
+  return { forge, pullRequests, reads, setCI(repository: string, commit: string, results: readonly CIResult[]) {
+    if (!ci.has(repository)) ci.set(repository, new Map());
+    ci.get(repository)!.set(commit, results);
+  } };
 }
 
 export const fakeSandbox = (probe: Sandbox["probe"] = async () => []): Sandbox => ({

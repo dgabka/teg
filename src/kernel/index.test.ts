@@ -8,13 +8,13 @@ import { encode, maxFrameBytes } from "../protocol/index.ts";
 import { openRecord } from "../record/index.ts";
 import { bareRepository, fakeClock, fakeForge, fixtureGit, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
-import type { KernelOptions } from "./index.ts";
+import type { CIResult, KernelOptions } from "./index.ts";
 
 const conversation = "a11a1b37-7cea-4f4a-9a05-de7df8010303";
 const launchIds = ["agent-1", conversation, "effect-1"];
 
 function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "effect-2"], probed = true,
-  forges?: KernelOptions["forges"]) {
+  forges?: KernelOptions["forges"], clock = fakeClock(42)) {
   const record = openRecord(":memory:");
   t.after(() => record.close());
   const roles = new Map<string, KernelOptions["roles"] extends ReadonlyMap<string, infer Role> ? Role : never>([
@@ -22,7 +22,7 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   ]);
   const startupIds = ["probe-1", ...ids.flatMap(id => id.startsWith("task-") ? [id.replace("task-", "goal-"), id] : [id])];
   const kernel = createKernel(record, {
-    roles, forges, clock: fakeClock(42), newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
+    roles, forges, clock, newId: () => startupIds.shift()!, agentDirectory: () => "/agents/agent-1",
     workspaceDirectory: () => "/workspaces/agent-1",
     home: "/home/user", agentsDirectory: "/agents",
   });
@@ -294,6 +294,29 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
   }
 });
 
+async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commit: string) {
+  const clock = fakeClock(42);
+  const { kernel, roles } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
+    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2"], true, undefined, clock);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const repository = "https://github.com/owner/project.git";
+  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository, startCommit: first } }).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository, startCommit: first }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
+    { attemptId: "attempt-1", result: "done", summary: "Added automation", commit }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+  assert.ok(kernel.pushBranchFinished("delivery-1", { status: "pushed" }).ok);
+  const fake = fakeForge();
+  const delivery = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+  const pr = await fake.forge.openDraft(delivery);
+  assert.ok(!("error" in pr));
+  const { number, nodeId, url } = pr;
+  assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
+  return { kernel, clock, repository, ...fake, pr };
+}
+
 for (const [name, file, contents, hasCI] of [
   ["push string", "ci.yml", "on: push", true],
   ["pull request list", "ci.yaml", "on: [pull_request]", true],
@@ -314,24 +337,8 @@ for (const [name, file, contents, hasCI] of [
   const commit = fixtureGit(author, "rev-parse", "HEAD");
   fixtureGit(author, "push", kernelDir, "HEAD:refs/heads/delivered"); // The kernel repository's HEAD is still `first`.
 
-  const { kernel, roles } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
-    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2"]);
-  roles.set("lead", { kind: "chief", env: {} });
-  assert.ok(kernel.ensureChief([]).ok);
-  const repository = "https://github.com/owner/project.git";
-  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository, startCommit: first } }).ok);
-  assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository, startCommit: first }).ok);
-  assert.ok(kernel.dispatch("task-1", []).ok);
-  assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
-    { attemptId: "attempt-1", result: "done", summary: "Added automation", commit }).ok);
-  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
-  assert.ok(kernel.pushBranchFinished("delivery-1", { status: "pushed" }).ok);
-  const { forge } = fakeForge();
-  const delivery = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
-  const pr = await forge.openDraft(delivery);
-  assert.ok(!("error" in pr));
-  const { number, nodeId, url } = pr;
-  assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
+  const { kernel, forge, pr } = await deliverDraft(t, first, commit);
+  const { url } = pr;
   const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
   assert.equal(inspection.commit, commit);
   assert.ok(kernel.workflowsInspected(inspection.id, await git.readWorkflows({ ...inspection, kernelDir })).ok);
@@ -351,6 +358,73 @@ for (const [name, file, contents, hasCI] of [
     assert.equal(notice.message.text, `Goal ready; pull request ${url}.`);
   }
 });
+
+const passedCheck = { name: "Tests", url: "https://example.test/tests", status: "passed" } as const;
+const laterCheck = { name: "Lint", url: "https://example.test/lint", status: "passed" } as const;
+const failingCheck = { name: "Build", url: "https://example.test/build", status: "failed" } as const;
+const pendingCheck = { ...passedCheck, status: "pending" } as const;
+
+async function startForgeReads(t: Parameters<typeof setup>[0]) {
+  const delivered = "2".repeat(40);
+  const { kernel, clock, repository, forge, pr, setCI } = await deliverDraft(t, commit, delivered);
+  clock.advance(15_000); // The limits start at draft delivery, not workflow inspection or the first read.
+  const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
+  assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
+  const poll = () => kernel.pendingEffects().find(effect => effect.kind === "read-ci");
+  return { kernel, clock, forge, pr, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
+    setCI(repository, returnedCommit, results);
+    const effect = poll();
+    assert.ok(effect);
+    assert.equal(effect.commit, delivered);
+    const reply = await forge.readCI({ repository: effect.repository, commit: returnedCommit });
+    assert.ok(kernel.ciReadFinished(effect.id, effect.readAt, reply).ok);
+    return kernel.status().tasks[0].pullRequest;
+  } };
+}
+
+test("a newly appearing CI result delays readiness until the result set is stable", async t => {
+  const { kernel, clock, forge, pr, poll, read } = await startForgeReads(t);
+  const pending = { state: "draft", url: pr.url, forgeGate: "pending" };
+  assert.deepEqual(await read([passedCheck]), pending);
+  clock.advance(29_999);
+  assert.equal(poll(), undefined);
+  clock.advance(1);
+  assert.deepEqual(await read([passedCheck, laterCheck]), pending);
+  clock.advance(30_000);
+  assert.deepEqual(await read([laterCheck, passedCheck]), { ...pending, forgeGate: "passed" });
+  const ready = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+  assert.equal(ready.draft, false);
+  assert.ok(kernel.pullRequestDraftFinished(ready.id, ready.draft, await forge.setDraft(ready)).ok);
+  assert.equal(kernel.status().goals[0].state, "ready");
+  clock.advance(30_000);
+  assert.equal(poll(), undefined);
+});
+
+for (const reason of ["ci-failed", "first-result-timeout", "completion-timeout"] as const) {
+  test(`the forge Gate stops reading on ${reason}`, async t => {
+    const { kernel, clock, pr, poll, read } = await startForgeReads(t);
+    if (reason === "first-result-timeout") {
+      // Even if an adapter supplies results for another commit, they do not count.
+      assert.deepEqual(await read([passedCheck], commit), { state: "draft", url: pr.url, forgeGate: "waiting" });
+      clock.advance(584_999);
+      assert.deepEqual(await read([]), { state: "draft", url: pr.url, forgeGate: "waiting" });
+      clock.advance(1);
+    } else {
+      assert.deepEqual(await read([failingCheck, pendingCheck]), { state: "draft", url: pr.url, forgeGate: "pending" });
+      clock.advance(reason === "completion-timeout" ? 7_185_000 : 30_000);
+    }
+    const failed = reason === "first-result-timeout" ? [] : [failingCheck];
+    assert.deepEqual(await read(reason === "completion-timeout" ? [...failed, pendingCheck] : failed), {
+      state: "draft", url: pr.url, forgeGate: "failed",
+      forgeGateFailure: { reason, results: failed.map(({ name, url }) => ({ name, url })) },
+    });
+    assert.equal(kernel.status().goals[0].state, "open");
+    assert.ok(pr.draft);
+    clock.advance(30_000);
+    assert.equal(poll(), undefined);
+    assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"));
+  });
+}
 
 for (const summary of ["Notes about tEg", "Goal: goal-1", "Task: task-1", "Attempt: attempt-1", "Agent: agent-1"]) {
   for (const local of [false, true]) test(`done report with ${summary} is ${local ? "accepted locally" : "rejected for GitHub"}`, t => {

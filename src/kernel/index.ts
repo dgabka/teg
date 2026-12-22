@@ -3,6 +3,7 @@ import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, Repo
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ModelTokenResult, PullRequestResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
+import { ciReadFinished } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -11,14 +12,14 @@ import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-pr
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateGoal } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
-import type { Git } from "./ports.ts";
+import type { CIReadResult, Git } from "./ports.ts";
 
 export { parseConfiguration } from "./configuration.ts";
 export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";
 export type { CreateGoal } from "./commands/task.ts";
-export type { Clock, Forge, ForgePullRequest, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
+export type { CIReadResult, CIResult, Clock, Forge, ForgePullRequest, Git, Host, ModelLogin, Sandbox } from "./ports.ts";
 
 export function createKernel(record: RecordStore, options: KernelOptions) {
   let probeId: string | undefined;
@@ -87,6 +88,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => pullRequestFinished(tx, id, result, options)),
     workflowsInspected: (id: string, files: readonly (string | null)[]) =>
       record.transaction(tx => workflowsInspected(tx, id, files, options)),
+    ciReadFinished: (id: string, readAt: number, reply: CIReadResult) =>
+      record.transaction(tx => ciReadFinished(tx, id, readAt, reply, options)),
     pullRequestDraftFinished: (id: string, draft: boolean, result: DraftResult) =>
       record.transaction(tx => pullRequestDraftFinished(tx, id, draft, result, options)),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()

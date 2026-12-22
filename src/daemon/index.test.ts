@@ -122,6 +122,8 @@ test("invalid configuration prevents startup and identifies the field", async t 
     [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "forge.example" }] }), /\/forges\/0\/kind/],
     [JSON.stringify({ checkouts: [], roles: [chief], forges: [{ host: "GitHub.com", kind: "github" },
       { host: "github.com", mirrorOnly: true }] }), /\/forges\/1\/host/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forgeGate: { firstResultTimeoutMs: 0 } }), /\/forgeGate\/firstResultTimeoutMs/],
+    [JSON.stringify({ checkouts: [], roles: [chief], forgeGate: { completionTimeoutMs: 1 } }), /\/forgeGate\/completionTimeoutMs/],
   ] as const) {
     await writeFile(paths.configFile, json);
     await assert.rejects(startDaemon(startup), diagnostic);
@@ -824,22 +826,23 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
   await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n`);
   await writeFile(join(paths.config, "role.md"), "Work only in the Workspace.");
   const model = { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "high" };
-  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], forges: [{ host: "Forge.Example", kind: "github" }], roles: [
-    { name: "lead", kind: "chief", model, instructions: "role.md" },
-    { name: "engineer", kind: "specialist", model, instructions: "role.md" },
-  ] }));
+  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], forges: [{ host: "Forge.Example", kind: "github" }],
+    forgeGate: { firstResultTimeoutMs: 60_000, completionTimeoutMs: 90_000 }, roles: [
+      { name: "lead", kind: "chief", model, instructions: "role.md" },
+      { name: "engineer", kind: "specialist", model, instructions: "role.md" },
+    ] }));
   const { roles: _roles, ...wiring } = options(paths);
   const clock = fakeClock();
-  const { forge, pullRequests } = fakeForge();
+  const { forge, pullRequests, reads, setCI } = fakeForge();
   const { setDraft } = forge;
+  const hasCI = recovery === "before draft creation";
   const mutations: boolean[] = [];
   forge.setDraft = async request => {
     mutations.push(request.draft);
     const result = await setDraft(request);
-    return mutations.length === 1 ? { error: "GitHub API reply lost" } : result;
+    return !hasCI && mutations.length === 1 ? { error: "GitHub API reply lost" } : result;
   };
   const startup = { ...wiring, root, clock, host: fakeHost().host, forge };
-  const hasCI = recovery === "before draft creation";
   const daemon = await startDaemon(startup);
   const branch = "fix/forge";
   const ref = `refs/heads/${branch}`;
@@ -930,7 +933,31 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
     assert.equal(pullRequests[0].title, "Edit file.txt.");
     assert.equal(fixtureGit(source, "rev-parse", ref), commit);
     assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
+    assert.deepEqual(reads, hasCI ? [{ repository, commit }] : []);
+    if (hasCI) {
+      setCI(repository, commit, [{ name: "Tests", url: "https://example.test/ci", status: "passed" }]);
+      clock.advance(30_000);
+      await recovered.renewModelTokens();
+      assert.match((await status(paths)).stdout, /draft \| forge Gate pending/);
+    }
   } finally { await recovered.close(); }
+
+  if (hasCI) {
+    clock.advance(29_999);
+    const polling = await startDaemon(startup);
+    try {
+      assert.equal(reads.length, 2);
+      assert.ok(pullRequests[0].draft);
+      clock.advance(1);
+      await polling.renewModelTokens();
+      assert.match((await status(paths)).stdout, /ready \| forge Gate passed/);
+      assert.equal(pullRequests[0].draft, false);
+      assert.deepEqual(mutations, [false]);
+      clock.advance(30_000);
+      await polling.renewModelTokens();
+      assert.deepEqual(reads, Array.from({ length: 3 }, () => ({ repository, commit })));
+    } finally { await polling.close(); }
+  }
 
   if (recovery === "after draft creation") {
     const pr = pullRequests[0];
@@ -982,6 +1009,23 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
       await update.renewModelTokens();
       assert.deepEqual(pullRequests.map(({ number, body, draft }) => ({ number, body, draft })), [{ number: 1, body: "Revised", draft: true }]);
       assert.match((await status(paths)).stdout, /Pull request: .*\/pull\/1 \| draft \| forge Gate waiting/);
+      assert.deepEqual(reads, [{ repository, commit: revised! }]);
+      setCI(repository, revised!, [
+        { name: "Build", url: "https://example.test/build", status: "failed" },
+        { name: "Tests", url: "https://example.test/tests", status: "pending" },
+      ]);
+      clock.advance(30_000);
+      await update.renewModelTokens();
+      assert.match((await status(paths)).stdout, /draft \| forge Gate pending/);
+      clock.advance(30_000);
+      await update.renewModelTokens();
+      const failed = (await status(paths)).stdout;
+      assert.match(failed, /draft \| forge Gate failed/);
+      assert.match(failed, /CI did not finish before the completion limit/);
+      assert.match(failed, /"Build": "https:\/\/example\.test\/build"/);
+      clock.advance(30_000);
+      await update.renewModelTokens();
+      assert.deepEqual(reads, Array.from({ length: 3 }, () => ({ repository, commit: revised! })));
     } finally { await update.close(); }
   }
 });

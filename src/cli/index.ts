@@ -36,10 +36,16 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
       console.log(`    GitHub delivery: ${branch} at ${commit} | ${detail[state]}`);
     }
     const pr = task.pullRequest;
-    if (pr?.state === "draft") console.log(`    Pull request: ${pr.url} | draft${pr.forgeGate === "waiting" ? " | forge Gate waiting" : ""}`);
-    else if (pr?.state === "ready") console.log(`    Pull request: ${pr.url} | ready`);
+    const gate = pr && "forgeGate" in pr && pr.forgeGate ? ` | forge Gate ${pr.forgeGate}` : "";
+    if (pr?.state === "draft" || pr?.state === "ready") console.log(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
     else if (pr?.state === "pending") console.log("    Pull request: pending");
-    else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}`);
+    else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
+    if (pr && "forgeGateFailure" in pr) {
+      const { reason, results } = pr.forgeGateFailure;
+      if (reason === "first-result-timeout") console.log("      No CI result arrived before the first-result limit");
+      if (reason === "completion-timeout") console.log("      CI did not finish before the completion limit");
+      for (const { name, url } of results) console.log(`      ${JSON.stringify(name)}: ${JSON.stringify(url)}`);
+    }
   }
   console.log("Agents:");
   for (const agent of agents) {
