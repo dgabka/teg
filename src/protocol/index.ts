@@ -3,6 +3,8 @@ import type { Static, TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 
 export const version = 1;
+// Even with worst-case JSON escaping of text and IDs, a notice fits one frame.
+export const maxNoticeText = 1500;
 const id = Type.String({ minLength: 1, maxLength: 256 });
 export const identitySchema = Type.Object({
   agentId: id,
@@ -122,6 +124,10 @@ const baseMessages = {
     version: Type.Literal(version), kind: Type.Literal("task-message"),
     id, taskId: id, attemptId: id, workspace: Type.Union([absolutePath, Type.Null()]), instructions: Type.String(),
   }, exact),
+  notice: Type.Object({
+    version: Type.Literal(version), kind: Type.Literal("notice"), id, ...goalIds.properties,
+    text: Type.String({ minLength: 1, maxLength: maxNoticeText }),
+  }, exact),
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
@@ -152,13 +158,16 @@ export const createGoalResponse = Type.Union([messages.goalCreated, messages.rej
 export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" | "version">;
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
-export const agentDelivery = Type.Union([messages.taskMessage, messages.reportReceipt, messages.goalsReply, messages.rejection]);
+export const agentDelivery = Type.Union([
+  messages.taskMessage, messages.notice, messages.reportReceipt, messages.goalsReply, messages.rejection,
+]);
 export const journalReport = Type.Union([messages.reportOutcome, messages.chiefCreateGoal]);
 export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, journalReport]);
 export type ReportOutcome = Static<typeof reportOutcome>;
 export type JournalReport = Static<typeof journalReport>;
 export type ReportReceipt = Static<typeof messages.reportReceipt>;
 export type TaskMessage = Static<typeof messages.taskMessage>;
+export type Notice = Static<typeof messages.notice>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];

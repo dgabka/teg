@@ -57,11 +57,11 @@ test("Chief replays unconfirmed creation, returns IDs and reads Goals without jo
   assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 4);
 });
 
-test("the extension delivers fragmented Tasks exactly and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {
+test("the extension delivers fragmented Tasks and notices once and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "teg-extension-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const conversation = join(root, "conversation.jsonl");
-  const entry = (id: string) => encode({ type: "custom_message", customType: "teg-task", details: { id } });
+  const entry = (id: string, customType = "teg-task") => encode({ type: "custom_message", customType, details: { id } });
   await writeFile(conversation, entry("already-on-disk"));
   const child = spawn("bun", ["--eval", `
     import teg from ${JSON.stringify(extension)};
@@ -108,9 +108,22 @@ test("the extension delivers fragmented Tasks exactly and acknowledges persisted
     await appendFile(conversation, entry("new"));
     assert.deepEqual(await next, ack("new"));
     assert.deepEqual(await receive(messages.messageAck, reader), ack("new"));
+    const notice = encode({ version: 1, kind: "notice", id: "notice-1", goalId: "goal-1", taskId: "task-1", text: "Goal ready." });
+    channel.write(notice + notice);
+    const noticeAck = receive(messages.messageAck, reader);
+    for (let tries = 0; !injected.includes("teg-notice") && child.exitCode === null && tries < 100; tries++) await delay(10);
+    assert.equal(await Promise.race([noticeAck.then(() => "ack"), delay(100, "pending")]), "pending");
+    assert.deepEqual(injected.trim().split("\n").slice(1).map(line => JSON.parse(line)), [{
+      message: { customType: "teg-notice", display: true, details: { id: "notice-1" },
+        content: "Goal: goal-1\nTask: task-1\n\nGoal ready." },
+      options: { deliverAs: "followUp", triggerTurn: true },
+    }]);
+    await appendFile(conversation, entry("notice-1", "teg-notice"));
+    assert.deepEqual(await noticeAck, ack("notice-1"));
+    assert.deepEqual(await receive(messages.messageAck, reader), ack("notice-1"));
     channel.end();
     assert.deepEqual(await closed, [0, null], stderr);
-    assert.equal(injected.trim().split("\n").length, 1);
+    assert.equal(injected.trim().split("\n").length, 2);
     assert.match(stderr, /kernel acknowledged bun-agent launch 3/);
   } finally {
     channel?.destroy();

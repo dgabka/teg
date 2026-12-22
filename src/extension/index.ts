@@ -8,7 +8,8 @@ import {
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
-const customType = "teg-task";
+const taskType = "teg-task";
+const noticeType = "teg-notice";
 const reportType = "teg-report";
 const receiptType = "teg-report-receipt";
 
@@ -56,7 +57,7 @@ async function conversationLines(file: string | undefined) {
   return contents.split("\n").slice(0, -1);
 }
 
-async function onDisk(file: string | undefined, id: string) {
+async function onDisk(file: string | undefined, customType: string, id: string) {
   for (const line of await conversationLines(file)) {
     if (!line.includes(customType)) continue;
     const entry = JSON.parse(line);
@@ -231,14 +232,15 @@ export default async function teg(pi: Pi) {
           // Pi can persist this message after a model turn that itself waits for a receipt.
           delivering = delivering.then(async () => {
             signal.throwIfAborted();
-            const { id, taskId, attemptId, workspace, instructions } = message;
+            const { id, taskId } = message;
+            const customType = message.kind === "notice" ? noticeType : taskType;
             if (!persisted.has(id)) {
-              if (!await onDisk(sessionManager.getSessionFile(), id)) {
-                pi.sendMessage({ customType, display: true, details: { id },
-                  content: `Task: ${taskId}\nAttempt: ${attemptId}\nWorkspace: ${workspace ?? "none"}\n\n${instructions}`,
-                }, { deliverAs: "followUp", triggerTurn: true });
+              if (!await onDisk(sessionManager.getSessionFile(), customType, id)) {
+                const content = message.kind === "notice" ? `Goal: ${message.goalId}\nTask: ${taskId}\n\n${message.text}`
+                  : `Task: ${taskId}\nAttempt: ${message.attemptId}\nWorkspace: ${message.workspace ?? "none"}\n\n${message.instructions}`;
+                pi.sendMessage({ customType, content, display: true, details: { id } }, { deliverAs: "followUp", triggerTurn: true });
                 // Pi signals message_end before appending, and defers the first Conversation write.
-                while (!await onDisk(sessionManager.getSessionFile(), id)) await delay(50, undefined, { signal });
+                while (!await onDisk(sessionManager.getSessionFile(), customType, id)) await delay(50, undefined, { signal });
               }
               persisted.add(id);
             }

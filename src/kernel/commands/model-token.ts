@@ -1,6 +1,8 @@
 import type { LaunchIdentity, RejectionReason } from "../../protocol/index.ts";
 import type { Agent, CreateBlockEffect, ModelProvider, ModelTokenEffect, ModelTokenResult, Tx } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
+import type { KernelOptions } from "./launch.ts";
+import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 // Pi starts refreshing OAuth credentials itself at five minutes. Export with a
@@ -61,7 +63,7 @@ export function prepareAuthenticatedBlock(tx: Tx, id: string, clock: Clock) {
   return ok(undefined);
 }
 
-function settleFailedAssignment(tx: Tx, agentId: string, at: number) {
+function settleFailedAssignment(tx: Tx, agentId: string, at: number, options: KernelOptions) {
   // An outcome already reported by a previous launch can still finish independently.
   const attempt = tx.unreportedAssignment(agentId);
   if (!attempt) return;
@@ -69,25 +71,26 @@ function settleFailedAssignment(tx: Tx, agentId: string, at: number) {
   tx.finishTask(attempt.taskId, "failed");
   tx.cancelTaskDelivery(agentId, attempt.id, at);
   tx.appendEvent({ kind: "task-launch-failed", taskId: attempt.taskId, agentId, error: "model-login-failed", at });
+  requestChiefNotice(tx, attempt.taskId, "Task launch failed: model-login-failed.", options);
 }
 
-export function recoverFailedLaunches(tx: Tx, clock: Clock) {
-  const at = clock.now();
-  for (const { id } of tx.failedLaunchAgents()) settleFailedAssignment(tx, id, at);
+export function recoverFailedLaunches(tx: Tx, options: KernelOptions) {
+  const at = options.clock.now();
+  for (const { id } of tx.failedLaunchAgents()) settleFailedAssignment(tx, id, at, options);
   return ok(undefined);
 }
 
-export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult, clock: Clock) {
+export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult, options: KernelOptions) {
   const effect = tx.modelTokenEffect(id);
   if (!effect) return reject("invalid-message");
   if (effect.result) return JSON.stringify(effect.result) === JSON.stringify(result) ? ok(undefined) : reject("invalid-message");
-  const at = clock.now();
+  const at = options.clock.now();
   if ("expires" in result && result.expires <= at + renewBeforeMs) result = { error: "issued model token expires too soon" };
   tx.finishModelToken(effect, result);
   if ("error" in result && effect.blockEffectId !== null) {
     const block = tx.effect(effect.blockEffectId);
     if (block?.blockId === null && tx.agent(block.agentId)?.launchNumber === block.launchNumber) {
-      settleFailedAssignment(tx, block.agentId, at);
+      settleFailedAssignment(tx, block.agentId, at, options);
     }
   }
   const marker = { modelEffectId: id, at };

@@ -5,6 +5,7 @@ import type { BranchDelivery, CopyCommitResult, Tx } from "../../record/index.ts
 import type { Git } from "../ports.ts";
 import { createGoal } from "./task.ts";
 import type { KernelOptions } from "./launch.ts";
+import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "specialist" = "specialist") {
@@ -70,9 +71,12 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   }
   const at = options.clock.now();
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
+  requestChiefNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
+    : `Attempt reported ${result}: ${report.summary}`, options);
   if (result === "done" && !commit && tx.goalForTask(task.id)) {
     tx.readyGoal(task.id, null);
     tx.appendEvent({ kind: "goal-ready", taskId: task.id, at });
+    requestChiefNotice(tx, task.id, "Goal ready; no branch delivered. See the Task report.", options);
   }
   return ok(undefined);
 }
@@ -102,6 +106,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   }
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
+  if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
   return ok(undefined);
 }
 
@@ -118,5 +123,6 @@ export function branchDelivered(tx: Tx, id: string, result: BranchDelivery, opti
   tx.finishGit(id, result);
   tx.readyGoal(taskId, gitDir);
   tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
+  requestChiefNotice(tx, taskId, `Goal ready; branch ${branch} in ${gitDir}.`, options);
   return ok(undefined);
 }

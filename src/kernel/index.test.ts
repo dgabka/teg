@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { testRootPrefix } from "../paths.ts";
+import { encode, maxFrameBytes } from "../protocol/index.ts";
 import { openRecord } from "../record/index.ts";
 import { fakeClock, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
@@ -199,7 +200,8 @@ test("renewal backoff doubles to five minutes, survives restart, and resets afte
 
 for (const recovering of [false, true]) {
   test(`a launch failure settles the Task and records its cause once ${recovering ? "on recovery" : "on completion"}`, t => {
-    const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1"]);
+    const { kernel, record, roles } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1", "notice-1"]);
+    roles.set("lead", { kind: "chief", env: {} });
     assert.ok(kernel.createGoal({ title: "Prepare a plan", role: "engineer", instructions: "Prepare a plan" }).ok);
     assert.ok(kernel.dispatch("task-1", []).ok);
     const failure = { error: "login unavailable" };
@@ -220,7 +222,10 @@ for (const recovering of [false, true]) {
     assert.equal(record.attempt("attempt-1")?.outcome, "failed");
     assert.equal(record.message("message-1")?.cancelledAt, 42);
     assert.equal(record.message("message-1")?.acknowledgedAt, null);
-    assert.deepEqual(record.pendingEffects(), []);
+    const pending = record.pendingEffects();
+    assert.deepEqual(pending, [{ kind: "send-message", id: "notice-1", agentId: null,
+      message: { version: 1, kind: "notice", id: "notice-1", goalId: "goal-1", taskId: "task-1",
+        text: "Task launch failed: model-login-failed." } }]);
     const events = record.events();
     assert.equal(events.filter(event => event.kind === "model-token-failed").length, 1);
     assert.deepEqual(events.filter(event => event.kind === "task-launch-failed"), [{
@@ -232,6 +237,7 @@ for (const recovering of [false, true]) {
     assert.ok(kernel.modelTokenFinished("effect-1", failure).ok);
     assert.ok(kernel.recoverFailedLaunches().ok);
     assert.deepEqual(record.events(), events);
+    assert.deepEqual(record.pendingEffects(), pending);
   });
 }
 
@@ -240,6 +246,36 @@ const start = { source: "/source", repository: "/source", branch: "fix/change", 
 const goalInput = { role: "engineer", title: "Make a change", instructions: "Make a change", repository: start };
 const plan = { role: "engineer", title: "Make a plan", instructions: "Make a plan" };
 const preparedCheckout = { repository: "/source", gitDir: "/checkouts/source.git", baseBranch: "main", startCommit: commit };
+
+test("checkout failure requests one Chief notice even before Chief is launched", t => {
+  const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "notice-1", ...launchIds]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.createGoal(goalInput).ok);
+  const result = { error: "missing-start-commit" } as const;
+  assert.ok(kernel.checkoutFinished("fetch-1", result).ok);
+  const [send] = record.pendingEffects();
+  assert.deepEqual(send, { kind: "send-message", id: "notice-1", agentId: null,
+    message: { version: 1, kind: "notice", id: "notice-1", goalId: "goal-1", taskId: "task-1",
+      text: "Task failed before starting: missing-start-commit." } });
+  assert.ok(kernel.checkoutFinished("fetch-1", result).ok);
+  assert.deepEqual(record.pendingEffects(), [send]);
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = { agentId: "agent-1", launchNumber: 1 };
+  const addressed = [{ ...send, agentId: chief.agentId }];
+  const deliveries = () => record.pendingEffects().filter(effect => effect.kind === "send-message");
+  assert.deepEqual(deliveries(), addressed);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.hello(chief).ok);
+  assert.ok(kernel.messageSent(chief, "notice-1").ok);
+  assert.deepEqual(deliveries(), []);
+  assert.ok(kernel.hello(chief).ok);
+  assert.deepEqual(deliveries(), addressed);
+  assert.ok(kernel.acknowledgeMessage(chief, "notice-1").ok);
+  assert.ok(kernel.acknowledgeMessage(chief, "notice-1").ok);
+  assert.ok(kernel.hello(chief).ok);
+  assert.deepEqual(deliveries(), []);
+  assert.equal(record.events().filter(event => event.kind === "message-acknowledged").length, 1);
+});
 
 test("checkout completion records the resolved start and base once before dispatch", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1"]);
@@ -259,6 +295,75 @@ test("checkout completion records the resolved start and base once before dispat
   assert.equal(kernel.checkoutFinished("fetch-1", { ...result, baseBranch: "main" }).ok, false);
   assert.deepEqual(record.events(), events);
 });
+
+const chiefIds = ["chief", "b11a1b37-7cea-4f4a-9a05-de7df8010303", "chief-launch"];
+
+for (const result of ["failed", "blocked", "done"] as const) {
+  test(`Chief gets notices for a ${result} report exactly once on journal replay`, t => {
+    const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds,
+      "attempt-1", "message-1", "notice-1", "notice-2"]);
+    roles.set("lead", { kind: "chief", env: {} });
+    assert.ok(kernel.ensureChief([]).ok);
+    assert.ok(kernel.createGoal(plan).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId: "attempt-1",
+      result, summary: "Summary from the Specialist" } as const;
+    const agent = { agentId: "agent-1", launchNumber: 1 };
+    assert.ok(kernel.applyReport(agent, report).ok);
+    const pending = record.pendingEffects();
+    const notices = pending.flatMap(effect => effect.kind === "send-message" && effect.agentId === "chief" ? [effect.message] : []);
+    assert.deepEqual(notices, [
+      { version: 1, kind: "notice", id: "notice-1", goalId: "goal-1", taskId: "task-1",
+        text: result === "done" ? "Attempt reported done." : `Attempt reported ${result}: ${report.summary}` },
+      ...(result === "done" ? [{ version: 1, kind: "notice", id: "notice-2", goalId: "goal-1", taskId: "task-1",
+        text: "Goal ready; no branch delivered. See the Task report." }] : []),
+    ]);
+    assert.ok(kernel.applyReport(agent, report).ok);
+    assert.deepEqual(record.pendingEffects(), pending);
+  });
+}
+
+for (const status of ["accepted", "not-descendant", "missing-commit"] as const) {
+  test(`Chief hears about a reported commit and its ${status === "accepted" ? "branch delivery" : status} result once`, t => {
+    const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
+      "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", ...(status === "accepted" ? ["delivery-1"] : []), "notice-2"]);
+    roles.set("lead", { kind: "chief", env: {} });
+    assert.ok(kernel.ensureChief([]).ok);
+    assert.ok(kernel.createGoal(goalInput).ok);
+    // Checkout paths can exceed the notice budget and require JSON escaping.
+    const gitDir = status === "accepted" ? "/checkouts/" + ("\u0001".repeat(200) + "/").repeat(15) + "source.git"
+      : preparedCheckout.gitDir;
+    assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, gitDir }).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const proposed = "2".repeat(40);
+    const agent = { agentId: "agent-1", launchNumber: 1 };
+    const report = { attemptId: "attempt-1", result: "done", summary: "Done", commit: proposed } as const;
+    const notices = () => record.pendingEffects().flatMap(effect => {
+      if (effect.kind !== "send-message" || effect.agentId !== "chief" || effect.message.kind !== "notice") return [];
+      assert.ok(Buffer.byteLength(encode(effect.message)) - 1 <= maxFrameBytes);
+      return [effect.message.text];
+    });
+    assert.ok(kernel.reportOutcome(agent, report).ok);
+    assert.ok(kernel.reportOutcome(agent, report).ok);
+    const reported = `Attempt reported done with commit ${proposed}.`;
+    assert.deepEqual(notices(), [reported]);
+    assert.ok(kernel.copyCommitFinished("copy-1", { status }).ok);
+    assert.ok(kernel.copyCommitFinished("copy-1", { status }).ok);
+    if (status === "accepted") {
+      assert.deepEqual(notices(), [reported]);
+      const delivery = { branch: start.branch, gitDir, commit: proposed };
+      assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
+      assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
+      const [done, ready, ...extra] = notices();
+      assert.deepEqual(extra, []);
+      assert.equal(done, reported);
+      assert.ok(ready.startsWith(`Goal ready; branch ${start.branch} in /checkouts/`));
+      assert.ok(ready.endsWith("… (see Goal details)"));
+    } else {
+      assert.deepEqual(notices(), [reported, `Commit ${proposed} rejected: ${status}.`]);
+    }
+  });
+}
 
 test("a repository Goal becomes ready only when its accepted branch delivery is recorded", t => {
   const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation,

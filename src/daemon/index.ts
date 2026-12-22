@@ -250,7 +250,7 @@ export async function startDaemon(options: DaemonOptions) {
           effect.kind === "deliver-branch" || effect.kind === "remove-workspace" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
-              (!record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
+              (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
         if (!pending.length) return;
         for (const effect of pending) {
           let result;
@@ -329,14 +329,15 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "send-message": {
-              if (record.retirement(effect.agentId)) continue;
-              const connection = listener.deliveryChannel(effect.agentId);
+              const { agentId } = effect;
+              if (agentId === null || record.retirement(agentId)) continue;
+              const connection = listener.deliveryChannel(agentId);
               if (!connection) continue;
               const { socket, identity } = connection;
               connection.delivery = (async () => {
                 const sent = await new Promise<boolean>(resolve => socket.write(encode(effect.message), error => resolve(!error)));
                 if (!sent) { socket.destroy(); return; }
-                if (listener.deliveryChannel(effect.agentId) !== connection) return;
+                if (listener.deliveryChannel(agentId) !== connection) return;
                 const result = kernel.messageSent(identity, effect.id);
                 if (!result.ok) throw new Error(`send-message result rejected: ${result.reason}`);
               })();

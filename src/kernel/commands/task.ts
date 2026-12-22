@@ -1,8 +1,9 @@
 import { maxFrameBytes } from "../../protocol/index.ts";
-import type { CreateGoalRequest } from "../../protocol/index.ts";
+import type { CheckoutError, CreateGoalRequest } from "../../protocol/index.ts";
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
+import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
@@ -48,11 +49,16 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
   tx.appendEvent({ kind: "goal-created", taskId, at });
   tx.appendEvent({ kind: "task-created", taskId, at });
-  if (failure) tx.appendEvent({ kind: "checkout-failed", taskId, error: failure, at });
+  if (failure) recordCheckoutFailure(tx, taskId, failure, options);
   if (source !== null && identity !== null) {
     tx.requestGit({ kind: "fetch-checkout", id: options.newId(), taskId, source, repository: identity });
   }
   return ok({ goalId, taskId });
+}
+
+function recordCheckoutFailure(tx: Tx, taskId: string, error: CheckoutError, options: KernelOptions) {
+  tx.appendEvent({ kind: "checkout-failed", taskId, error, at: options.clock.now() });
+  requestChiefNotice(tx, taskId, `Task failed before starting: ${error}.`, options);
 }
 
 export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, options: KernelOptions) {
@@ -62,12 +68,11 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
   const previous = effect.result;
   const task = tx.task(taskId);
   if (!task || (!previous && task.state !== "pending")) return reject("invalid-message");
-  const at = options.clock.now();
   if ("error" in result) {
     if (previous) return "error" in previous && previous.error === result.error ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
     tx.finishTask(taskId, "failed");
-    tx.appendEvent({ kind: "checkout-failed", taskId, error: result.error, at });
+    recordCheckoutFailure(tx, taskId, result.error, options);
   } else {
     if (!result.repository || (effect.request.repository !== undefined && result.repository !== effect.request.repository) ||
       !result.gitDir.startsWith("/") || !result.baseBranch || !exactCommit.test(result.startCommit) ||
@@ -78,7 +83,7 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
       previous.baseBranch === result.baseBranch && previous.startCommit === result.startCommit ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
     tx.setCheckout(taskId, result);
-    tx.appendEvent({ kind: "checkout-fetched", taskId, at });
+    tx.appendEvent({ kind: "checkout-fetched", taskId, at: options.clock.now() });
   }
   return ok(undefined);
 }

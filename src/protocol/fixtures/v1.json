@@ -32,6 +32,8 @@
   { "schema": "taskMessage", "line": "{\"version\":1,\"kind\":\"task-message\",\"id\":\"message-1\",\"taskId\":\"task-1\",\"attemptId\":\"attempt-1\",\"workspace\":\"/workspace\",\"instructions\":\"Make a change\"}", "valid": true },
   { "schema": "taskMessage", "line": "{\"version\":1,\"kind\":\"task-message\",\"id\":\"message-1\",\"taskId\":\"task-1\",\"attemptId\":\"attempt-1\",\"workspace\":null,\"instructions\":\"Plan a change\"}", "valid": true },
   { "schema": "taskMessage", "line": "{\"version\":1,\"kind\":\"task-message\",\"taskId\":\"task-1\",\"attemptId\":\"attempt-1\",\"workspace\":null,\"instructions\":\"Make a change\"}", "valid": false },
+  { "schema": "notice", "line": "{\"version\":1,\"kind\":\"notice\",\"id\":\"notice-1\",\"goalId\":\"goal-1\",\"taskId\":\"task-1\",\"text\":\"Goal ready; branch fix/file in /checkouts/source.git.\"}", "valid": true },
+  { "schema": "notice", "line": "{\"version\":1,\"kind\":\"notice\",\"id\":\"notice-1\",\"taskId\":\"task-1\",\"text\":\"Goal ready.\"}", "valid": false },
   { "schema": "messageAck", "line": "{\"version\":1,\"kind\":\"message-ack\",\"id\":\"message-1\"}", "valid": true },
   { "schema": "messageAck", "line": "{\"version\":1,\"kind\":\"message-ack\",\"id\":\"\"}", "valid": false },
   { "schema": "reportOutcome", "line": "{\"version\":1,\"kind\":\"report-outcome\",\"sequence\":1,\"attemptId\":\"attempt-1\",\"result\":\"done\",\"summary\":\"Changed file\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\"}", "valid": true },

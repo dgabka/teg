@@ -93,6 +93,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
     tx.insertAgent({ ...identity, role: roleName, roleKind: role.kind ?? "specialist", provider,
       modelExpires: null, spec, state: "starting", blockId: null });
+    if (role.kind === "chief") tx.addressChiefNotices(identity.agentId);
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });
   if (initial) {

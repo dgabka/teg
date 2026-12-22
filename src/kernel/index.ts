@@ -92,8 +92,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       ? launch(tx, input, options, launcherConnected) : reject("sandbox-probe-failed")),
     prepareAuthenticatedBlock: (id: string) => record.transaction(tx => prepareAuthenticatedBlock(tx, id, options.clock)),
     modelTokenFinished: (id: string, result: ModelTokenResult) =>
-      record.transaction(tx => modelTokenFinished(tx, id, result, options.clock)),
-    recoverFailedLaunches: () => record.transaction(tx => recoverFailedLaunches(tx, options.clock)),
+      record.transaction(tx => modelTokenFinished(tx, id, result, options)),
+    recoverFailedLaunches: () => record.transaction(tx => recoverFailedLaunches(tx, options)),
     renewModelTokens: (running: readonly string[]) =>
       record.transaction(tx => renewModelTokens(tx, running, options.clock, options.newId)),
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {

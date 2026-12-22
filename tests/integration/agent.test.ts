@@ -171,6 +171,65 @@ function scriptedLogin(baseUrl: string) {
   }).modelLogin;
 }
 
+test("Chief receives a queued notice after connecting and acknowledges it only after persistence", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const endpoint = await startScriptedModel(["I saw the failure."]);
+  t.after(() => endpoint.close());
+  const gate = join(paths.root, "start-chief");
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, modelLogin: scriptedLogin(endpoint.url),
+    host: { ...rex.host, createBlock: request => rex.host.createBlock({ ...request, command: ["sh", "-c",
+      'gate=$1; shift; until test -f "$gate"; do sleep 0.05; done; exec "$@"', "sh", gate, ...request.command] }) },
+  });
+  const record = openRecord(paths.record);
+  try {
+    const [chief] = record.agentStatuses();
+    assert.equal(chief.roleKind, "chief");
+    const created = await daemon.createGoal({ title: "Update file", role: "engineer", instructions: "Edit file.txt",
+      repository: { address: join(paths.home, "missing-checkout"), branch: "fix/file" } });
+    assert.ok(created.ok);
+    const { goalId, taskId } = created.value;
+    assert.equal(daemon.agent(chief.agentId)?.state, "starting");
+    assert.equal(daemon.task(taskId)?.state, "failed");
+    const [queued, ...extra] = record.pendingEffects();
+    assert.deepEqual(extra, []);
+    assert.ok(queued?.kind === "send-message" && queued.message.kind === "notice");
+    assert.equal(queued.agentId, chief.agentId);
+    assert.equal(record.message(queued.id)?.sentAt, null);
+    assert.equal(record.message(queued.id)?.acknowledgedAt, null);
+    await writeFile(gate, "");
+
+    const deadline = Date.now() + 8000;
+    while (record.message(queued.id)?.acknowledgedAt === null) {
+      assert.ok(Date.now() < deadline, "Chief did not acknowledge the notice");
+      await delay(20);
+    }
+    // Read the complete Conversation entries at the first observation of the acknowledgement.
+    const sessions = join(daemon.agent(chief.agentId)!.spec.agentDir, "sessions");
+    const [file] = readdirSync(sessions, { recursive: true, encoding: "utf8" }).filter(path => path.endsWith(".jsonl"));
+    assert.ok(file);
+    const entries = readFileSync(join(sessions, file), "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
+    const stored = entries.filter(entry => entry.type === "custom_message" && entry.details?.id === queued.id);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].customType, "teg-notice");
+    assert.equal(stored[0].content, `Goal: ${goalId}\nTask: ${taskId}\n\nTask failed before starting: repository-unavailable.`);
+    assert.equal(record.events().filter(event => event.kind === "message-acknowledged" && event.messageId === queued.id).length, 1);
+    while (!endpoint.requests[0]?.body && Date.now() < deadline) await delay(20);
+    assert.ok(endpoint.requests[0]?.body.includes(goalId));
+    assert.ok(endpoint.requests[0].body.includes(taskId));
+    assert.match(endpoint.requests[0].body, /Task failed before starting: repository-unavailable/);
+  } finally {
+    record.close();
+    await daemon.close();
+  }
+});
+
 test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at the default branch head", {
   timeout: 20_000, skip: linux,
 }, async t => {

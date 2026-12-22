@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
   CheckoutError, CopyRejection, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
-  TaskMessage, TaskState,
+  Notice, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
@@ -19,6 +19,7 @@ import { goals } from "./migrations/013-goals.ts";
 import { taskBase } from "./migrations/014-task-base.ts";
 import { goalAcceptance } from "./migrations/015-goal-acceptance.ts";
 import { reportGoal } from "./migrations/016-report-goal.ts";
+import { notices } from "./migrations/017-notices.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -51,7 +52,8 @@ type OutcomeReport = Omit<ReportOutcome, "attemptId">;
 export type CopyCommitResult = { status: "accepted" | CopyRejection };
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
-export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string; message: TaskMessage };
+type AgentMessage = TaskMessage | Notice;
+export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage };
 // Effects from Records predating Goals lack the resolved repository.
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string; repository?: string };
 export type CreateWorkspaceEffect = Workspace & {
@@ -124,8 +126,8 @@ export function openRecord(path: string) {
     if (row) return { ...row, checkout: row.checkout === null ? null : JSON.parse(row.checkout) as Checkout };
   }
   function goalForTask(taskId: string) {
-    return db.prepare("SELECT branch, state FROM goals WHERE task_id = ?")
-      .get(taskId) as { branch: string | null; state: Status["goals"][number]["state"] } | undefined;
+    return db.prepare("SELECT id, branch, state FROM goals WHERE task_id = ?")
+      .get(taskId) as { id: string; branch: string | null; state: Status["goals"][number]["state"] } | undefined;
   }
   function attempt(id: string): Attempt | undefined {
     const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome FROM attempts WHERE id = ?`)
@@ -135,9 +137,9 @@ export function openRecord(path: string) {
   function message(id: string) {
     const row = db.prepare(`SELECT agent_id AS agentId, message, requested, sent_at AS sentAt,
       acknowledged_at AS acknowledgedAt, cancelled_at AS cancelledAt FROM messages WHERE id = ?`).get(id) as
-      { agentId: string; message: string; requested: number; sentAt: number | null;
+      { agentId: string | null; message: string; requested: number; sentAt: number | null;
         acknowledgedAt: number | null; cancelledAt: number | null } | undefined;
-    if (row) return { ...row, message: JSON.parse(row.message) as TaskMessage };
+    if (row) return { ...row, message: JSON.parse(row.message) as AgentMessage };
   }
   function workspaceIntent(agentId: string, repository: string) {
     const row = db.prepare(`SELECT created.result FROM git_effects created WHERE created.agent_id = ? AND created.repository = ?
@@ -224,8 +226,11 @@ export function openRecord(path: string) {
       db.prepare("UPDATE tasks SET result_commit = COALESCE(?, result_commit), state = ? WHERE id = ?")
         .run(commit ?? null, state, taskId);
     },
-    requestMessage(agentId: string, message: TaskMessage) {
+    requestMessage(agentId: string | null, message: AgentMessage) {
       db.prepare("INSERT INTO messages (id, agent_id, message) VALUES (?, ?, ?)").run(message.id, agentId, JSON.stringify(message));
+    },
+    addressChiefNotices(agentId: string) {
+      db.prepare("UPDATE messages SET agent_id = ? WHERE agent_id IS NULL").run(agentId);
     },
     cancelTaskDelivery(agentId: string, attemptId: string, at: number) {
       db.prepare(`UPDATE messages SET requested = 0, cancelled_at = ? WHERE agent_id = ? AND acknowledged_at IS NULL
@@ -394,10 +399,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 14) {
         db.exec(goalAcceptance);
       }
-      if (typeof version === "number" && version >= 0 && version <= 15) {
-        db.exec(reportGoal);
+      if (typeof version === "number" && version >= 0 && version <= 15) db.exec(reportGoal);
+      if (typeof version === "number" && version >= 0 && version <= 16) {
+        db.exec(notices);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 16) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 17) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
