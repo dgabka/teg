@@ -1,6 +1,6 @@
 # TASK-038: A send-back without a new commit keeps the delivered result
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

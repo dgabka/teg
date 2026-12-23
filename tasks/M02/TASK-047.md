@@ -1,6 +1,6 @@
 # TASK-047: Stopping the kernel records no failure for a command it interrupts
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

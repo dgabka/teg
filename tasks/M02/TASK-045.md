@@ -1,6 +1,6 @@
 # TASK-045: Stopping the kernel ends its remote Git commands
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

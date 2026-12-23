@@ -1,6 +1,6 @@
 # TASK-046: The architecture text and the dev shell match the code
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

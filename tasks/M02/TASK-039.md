@@ -1,6 +1,6 @@
 # TASK-039: A failed CI read is shown and never fails the forge Gate
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

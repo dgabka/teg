@@ -1,6 +1,6 @@
 # TASK-043: CI evidence names only current, failing jobs
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

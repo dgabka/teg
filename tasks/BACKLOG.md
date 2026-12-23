@@ -78,7 +78,7 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 
 ## M2: Chief to a pull request
 
-Planned on 2026-12-21. Scope: [ROADMAP.md](../docs/ROADMAP.md) M2.
+Accepted on 2026-12-23 at `e3c8f11`. The full Linux suite and both manual checks passed. BR-26 in the [batch review](../reviews/M02-batch-review.md) remains optional.
 
 ### Manual acceptance ([TASK-035](M02/TASK-035.md))
 
@@ -131,34 +131,34 @@ TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-ba
 
 | ID | Title | Status | Dependencies | Commit | Review |
 | --- | --- | --- | --- | --- | --- |
-| [TASK-020](M02/TASK-020.md) | A Goal holds its Task, and its result is delivered as a local branch | implemented | none | `07ce41a` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-021](M02/TASK-021.md) | Chief runs in a visible tab of the `teg` session | implemented | none | `8611d02` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-022](M02/TASK-022.md) | A Task without a start commit starts at its repository's default branch | implemented | TASK-020 | `90f8bd1` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-036](M02/TASK-036.md) | Agents commit as the user, and the kernel accepts no commit that mentions Teg | implemented | TASK-020 | `a5c553b` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-023](M02/TASK-023.md) | `teg accept` accepts a Goal, retires its Agents and removes their Workspaces | implemented | TASK-020 | `57edd76` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-024](M02/TASK-024.md) | Chief creates a Goal from its tab | implemented | TASK-021, TASK-022 | `77da2b8` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-025](M02/TASK-025.md) | Chief is told about the Tasks it supervises | implemented | TASK-020, TASK-021 | `89ea85d` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-026](M02/TASK-026.md) | Chief sends a Task back to its Agent | implemented | TASK-024 | `bfc8c53` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-027](M02/TASK-027.md) | Delivery pushes the result to the repository's forge | implemented | TASK-026, TASK-036 | `61a8cb6` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-028](M02/TASK-028.md) | Delivery opens one draft pull request | implemented | TASK-027 | `f637695` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-029](M02/TASK-029.md) | A delivered commit without CI is marked ready at once | implemented | TASK-028 | `75ff6d6` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-030](M02/TASK-030.md) | CI results decide the forge Gate | implemented | TASK-029 | `90f3fac` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-031](M02/TASK-031.md) | The GitHub adapter reports CI results for a commit | implemented | TASK-028 | `2895799` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-032](M02/TASK-032.md) | A failed forge Gate reaches Chief with the failing logs | implemented | TASK-025, TASK-030, TASK-031 | `de74269` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-033](M02/TASK-033.md) | Chief reruns failed CI jobs | implemented | TASK-030, TASK-031 | `88cb7df` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-034](M02/TASK-034.md) | The user waives a failed forge Gate | implemented | TASK-030 | `b1f023d` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-035](M02/TASK-035.md) | Run M2 end to end | implemented | TASK-023, TASK-032, TASK-033, TASK-034 | `760b8b2` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-037](M02/TASK-037.md) | A Git failure in delivery or cleanup is reported and leaves the kernel running | implemented | none | `665577f` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-038](M02/TASK-038.md) | A send-back without a new commit keeps the delivered result | implemented | none | `dbefdc0` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-039](M02/TASK-039.md) | A failed CI read is shown and never fails the forge Gate | implemented | none | `b318624` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-040](M02/TASK-040.md) | A closed pull request from earlier work does not block a new one | implemented | none | `7d9c12d` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-041](M02/TASK-041.md) | Remote Git commands never prompt and always end | implemented | none | `3b24275` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-042](M02/TASK-042.md) | Deleted remote branches do not break later fetches | implemented | none | `0934f0a` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-043](M02/TASK-043.md) | CI evidence names only current, failing jobs | implemented | none | `f48d431` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-044](M02/TASK-044.md) | Chief sees forge delivery, and cannot publish Teg's identifiers | implemented | none | `cf0042d` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-045](M02/TASK-045.md) | Stopping the kernel ends its remote Git commands | implemented | none | `c45e6e0` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-046](M02/TASK-046.md) | The architecture text and the dev shell match the code | implemented | none | `c71a5f9` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-047](M02/TASK-047.md) | Stopping the kernel records no failure for a command it interrupts | implemented | none | `1a322f0` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-020](M02/TASK-020.md) | A Goal holds its Task, and its result is delivered as a local branch | accepted | none | `07ce41a` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-021](M02/TASK-021.md) | Chief runs in a visible tab of the `teg` session | accepted | none | `8611d02` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-022](M02/TASK-022.md) | A Task without a start commit starts at its repository's default branch | accepted | TASK-020 | `90f8bd1` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-036](M02/TASK-036.md) | Agents commit as the user, and the kernel accepts no commit that mentions Teg | accepted | TASK-020 | `a5c553b` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-023](M02/TASK-023.md) | `teg accept` accepts a Goal, retires its Agents and removes their Workspaces | accepted | TASK-020 | `57edd76` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-024](M02/TASK-024.md) | Chief creates a Goal from its tab | accepted | TASK-021, TASK-022 | `77da2b8` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-025](M02/TASK-025.md) | Chief is told about the Tasks it supervises | accepted | TASK-020, TASK-021 | `89ea85d` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-026](M02/TASK-026.md) | Chief sends a Task back to its Agent | accepted | TASK-024 | `bfc8c53` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-027](M02/TASK-027.md) | Delivery pushes the result to the repository's forge | accepted | TASK-026, TASK-036 | `61a8cb6` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-028](M02/TASK-028.md) | Delivery opens one draft pull request | accepted | TASK-027 | `f637695` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-029](M02/TASK-029.md) | A delivered commit without CI is marked ready at once | accepted | TASK-028 | `75ff6d6` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-030](M02/TASK-030.md) | CI results decide the forge Gate | accepted | TASK-029 | `90f3fac` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-031](M02/TASK-031.md) | The GitHub adapter reports CI results for a commit | accepted | TASK-028 | `2895799` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-032](M02/TASK-032.md) | A failed forge Gate reaches Chief with the failing logs | accepted | TASK-025, TASK-030, TASK-031 | `de74269` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-033](M02/TASK-033.md) | Chief reruns failed CI jobs | accepted | TASK-030, TASK-031 | `88cb7df` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-034](M02/TASK-034.md) | The user waives a failed forge Gate | accepted | TASK-030 | `b1f023d` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-035](M02/TASK-035.md) | Run M2 end to end | accepted | TASK-023, TASK-032, TASK-033, TASK-034 | `760b8b2` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-037](M02/TASK-037.md) | A Git failure in delivery or cleanup is reported and leaves the kernel running | accepted | none | `665577f` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-038](M02/TASK-038.md) | A send-back without a new commit keeps the delivered result | accepted | none | `dbefdc0` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-039](M02/TASK-039.md) | A failed CI read is shown and never fails the forge Gate | accepted | none | `b318624` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-040](M02/TASK-040.md) | A closed pull request from earlier work does not block a new one | accepted | none | `7d9c12d` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-041](M02/TASK-041.md) | Remote Git commands never prompt and always end | accepted | none | `3b24275` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-042](M02/TASK-042.md) | Deleted remote branches do not break later fetches | accepted | none | `0934f0a` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-043](M02/TASK-043.md) | CI evidence names only current, failing jobs | accepted | none | `f48d431` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-044](M02/TASK-044.md) | Chief sees forge delivery, and cannot publish Teg's identifiers | accepted | none | `cf0042d` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-045](M02/TASK-045.md) | Stopping the kernel ends its remote Git commands | accepted | none | `c45e6e0` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-046](M02/TASK-046.md) | The architecture text and the dev shell match the code | accepted | none | `c71a5f9` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-047](M02/TASK-047.md) | Stopping the kernel records no failure for a command it interrupts | accepted | none | `1a322f0` | [batch review](../reviews/M02-batch-review.md) |
 
 ### Coverage
 

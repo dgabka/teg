@@ -1,6 +1,6 @@
 # TASK-029: A delivered commit without CI is marked ready at once
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-028
 
 ## Objective

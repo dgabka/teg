@@ -1,6 +1,6 @@
 # TASK-040: A closed pull request from earlier work does not block a new one
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

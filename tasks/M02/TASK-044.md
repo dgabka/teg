@@ -1,6 +1,6 @@
 # TASK-044: Chief sees forge delivery, and cannot publish Teg's identifiers
 
-Status: implemented
+Status: accepted
 Dependencies: none
 
 ## Objective

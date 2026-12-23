@@ -1,6 +1,6 @@
 # TASK-022: A Task without a start commit starts at its repository's default branch
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-020
 
 ## Objective

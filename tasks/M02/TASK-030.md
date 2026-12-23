@@ -1,6 +1,6 @@
 # TASK-030: CI results decide the forge Gate
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-029
 
 ## Objective

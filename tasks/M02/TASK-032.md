@@ -1,6 +1,6 @@
 # TASK-032: A failed forge Gate reaches Chief with the failing logs
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-025, TASK-030, TASK-031
 
 ## Objective

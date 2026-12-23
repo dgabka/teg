@@ -1,6 +1,6 @@
 # TASK-025: Chief is told about the Tasks it supervises
 
-Status: implemented
+Status: accepted
 Dependencies: TASK-020, TASK-021
 
 ## Objective
