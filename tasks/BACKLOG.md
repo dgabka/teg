@@ -121,6 +121,8 @@ Decided while preparing M2, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [AD
 
 Work in the order listed. TASK-021, TASK-024 and TASK-035 carry the riskiest integration: Chief's visible tab, its journaled commands and the whole flow. They are assigned to the escalation engineer.
 
+TASK-037 to TASK-044 correct findings of [M02-batch-review.md](../reviews/M02-batch-review.md). TASK-037 to TASK-042 come before TASK-035's manual runs.
+
 | ID | Title | Status | Dependencies | Commit | Review |
 | --- | --- | --- | --- | --- | --- |
 | [TASK-020](M02/TASK-020.md) | A Goal holds its Task, and its result is delivered as a local branch | ready | none | | |
@@ -140,6 +142,14 @@ Work in the order listed. TASK-021, TASK-024 and TASK-035 carry the riskiest int
 | [TASK-033](M02/TASK-033.md) | Chief reruns failed CI jobs | ready | TASK-030, TASK-031 | | |
 | [TASK-034](M02/TASK-034.md) | The user waives a failed forge Gate | ready | TASK-030 | | |
 | [TASK-035](M02/TASK-035.md) | Run M2 end to end | ready | TASK-023, TASK-032, TASK-033, TASK-034 | | |
+| [TASK-037](M02/TASK-037.md) | A Git failure in delivery or cleanup is reported and leaves the kernel running | ready | none | | |
+| [TASK-038](M02/TASK-038.md) | A send-back without a new commit keeps the delivered result | ready | none | | |
+| [TASK-039](M02/TASK-039.md) | A failed CI read is shown and never fails the forge Gate | ready | none | | |
+| [TASK-040](M02/TASK-040.md) | A closed pull request from earlier work does not block a new one | ready | none | | |
+| [TASK-041](M02/TASK-041.md) | Remote Git commands never prompt and always end | ready | none | | |
+| [TASK-042](M02/TASK-042.md) | Deleted remote branches do not break later fetches | ready | none | | |
+| [TASK-043](M02/TASK-043.md) | CI evidence names only current, failing jobs | ready | none | | |
+| [TASK-044](M02/TASK-044.md) | Chief sees forge delivery, and cannot publish Teg's identifiers | ready | none | | |
 
 ### Coverage
 
