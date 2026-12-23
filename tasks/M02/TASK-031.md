@@ -1,6 +1,6 @@
 # TASK-031: The GitHub adapter reports CI results for a commit
 
-Status: ready
+Status: implemented
 Dependencies: TASK-028
 
 ## Objective

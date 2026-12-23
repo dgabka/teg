@@ -1,6 +1,6 @@
 # TASK-028: Delivery opens one draft pull request
 
-Status: ready
+Status: implemented
 Dependencies: TASK-027
 
 ## Objective

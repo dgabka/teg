@@ -1,6 +1,6 @@
 # TASK-023: `teg accept` accepts a Goal, retires its Agents and removes their Workspaces
 
-Status: ready
+Status: implemented
 Dependencies: TASK-020
 
 ## Objective

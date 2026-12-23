@@ -1,6 +1,6 @@
 # TASK-024: Chief creates a Goal from its tab
 
-Status: ready
+Status: implemented
 Dependencies: TASK-021, TASK-022
 
 ## Objective

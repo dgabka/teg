@@ -1,6 +1,6 @@
 # TASK-033: Chief reruns failed CI jobs
 
-Status: ready
+Status: implemented
 Dependencies: TASK-030, TASK-031
 
 ## Objective

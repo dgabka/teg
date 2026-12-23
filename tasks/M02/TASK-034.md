@@ -1,6 +1,6 @@
 # TASK-034: The user waives a failed forge Gate
 
-Status: ready
+Status: implemented
 Dependencies: TASK-030
 
 ## Objective

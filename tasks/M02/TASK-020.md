@@ -1,6 +1,6 @@
 # TASK-020: A Goal holds its Task, and its result is delivered as a local branch
 
-Status: ready
+Status: implemented
 Dependencies: none
 
 ## Objective

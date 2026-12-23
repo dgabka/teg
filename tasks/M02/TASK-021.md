@@ -1,6 +1,6 @@
 # TASK-021: Chief runs in a visible tab of the `teg` session
 
-Status: ready
+Status: implemented
 Dependencies: none
 
 ## Objective

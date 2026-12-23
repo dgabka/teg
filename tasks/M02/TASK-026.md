@@ -1,6 +1,6 @@
 # TASK-026: Chief sends a Task back to its Agent
 
-Status: ready
+Status: implemented
 Dependencies: TASK-024
 
 ## Objective

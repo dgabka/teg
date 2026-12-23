@@ -1,6 +1,6 @@
 # TASK-042: Deleted remote branches do not break later fetches
 
-Status: ready
+Status: implemented
 Dependencies: none
 
 ## Objective

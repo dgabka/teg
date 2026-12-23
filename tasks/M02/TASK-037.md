@@ -1,6 +1,6 @@
 # TASK-037: A Git failure in delivery or cleanup is reported and leaves the kernel running
 
-Status: ready
+Status: implemented
 Dependencies: none
 
 ## Objective

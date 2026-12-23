@@ -1,6 +1,6 @@
 # TASK-036: Agents commit as the user, and the kernel accepts no commit that mentions Teg
 
-Status: ready
+Status: implemented
 Dependencies: TASK-020
 
 ## Objective

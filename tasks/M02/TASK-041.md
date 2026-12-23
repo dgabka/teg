@@ -1,6 +1,6 @@
 # TASK-041: Remote Git commands never prompt and always end
 
-Status: ready
+Status: implemented
 Dependencies: none
 
 ## Objective
