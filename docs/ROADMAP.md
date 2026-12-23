@@ -42,9 +42,9 @@ Exit: "fix X in <scratch repository>", typed in Chief's visible tab, ends in a d
 
 ## M3: Plans, Milestones and Gates
 
-Chief starts an Operation. A Director accepts a Planner's Plan, one Engineer works through its Tasks, and command and verdict Gates verify each Milestone before the next segment starts.
+Chief starts an Operation in one or more repositories. A Director accepts a Planner's Plan, one Engineer works through its Tasks, and command and verdict Gates verify each Milestone before the next segment starts.
 
-Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer. Requirements: GOV-1–2, GOV-5 except grants in Standing policies, GOV-6 for other waivers and loosened Limits, EXE-1, EXE-4, EXE-7–9, GATE-1–6, GATE-8–9, GATE-10 for verification, DLV-5 for issues and review comments, and LIM-1 and LIM-3 for review cycles.
+Exit: [WALKTHROUGH.md](WALKTHROUGH.md) steps 2, 5 and 7 with one Engineer, in an Operation that changes two repositories. Requirements: GOV-1–2, GOV-5 except grants in Standing policies, GOV-6 for other waivers and loosened Limits, EXE-1, EXE-4, EXE-5 for several repositories, EXE-7–9, GATE-1–6, GATE-8–9, GATE-10 for verification, DLV-1 and DLV-4 for several repositories, DLV-5 for issues and review comments, and LIM-1 and LIM-3 for review cycles.
 
 ## M4: Parallel work under Standing policies
 

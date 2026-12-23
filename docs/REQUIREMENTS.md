@@ -70,8 +70,8 @@ Rationale: [ADR 0009](adr/0009-agents-reused-and-rotated.md), [ADR 0010](adr/001
 | EXE-2 | An Operation's staffing caps the Agents of each Role working at once, not the number of Tasks. |
 | EXE-3 | The kernel assigns no further Task to an Agent whose context has passed the rotation threshold. No Conversation is ever compacted: an Agent that nears its context limit during a Task hands the Task to a fresh Agent with a note. |
 | EXE-4 | An Agent with nothing to do is stopped. Its Conversation can be resumed until its Goal is accepted. |
-| EXE-5 | A Task names at most one repository. An Agent has one Workspace per repository it works in, created as a worktree of a checkout that Teg owns. |
-| EXE-6 | The kernel accepts a Task's commits only if they build directly on the Operation's current result commit. Acceptance is all or nothing, also across a crash. |
+| EXE-5 | A Task changes at most one repository. An Agent has one Workspace per repository it works in, created as a worktree of a checkout that Teg owns. |
+| EXE-6 | The kernel accepts a Task's commits only if they build directly on the Operation's current result commit in that repository. Acceptance is all or nothing, also across a crash. |
 | EXE-7 | A Plan names the Role for every Task. The kernel rejects a Plan that names a Role outside the Operation's staffing or contains a dependency cycle. |
 | EXE-8 | Once the Director accepts a Plan, the kernel assigns each Task whose dependencies are done to a free Agent of its Role. |
 | EXE-9 | The Director can add, split, reorder, reassign or cancel Tasks in an accepted Plan. |
@@ -86,15 +86,15 @@ Rationale: [ADR 0013](adr/0013-gates-run-at-milestones.md), [ADR 0014](adr/0014-
 
 | ID | Requirement |
 | --- | --- |
-| GATE-1 | Gates verify the Operation's result commit, not individual Tasks. |
+| GATE-1 | Gates verify the Operation's result commit in each of its repositories, not individual Tasks. |
 | GATE-2 | Milestones cut a Plan into ordered segments, and the end of a Plan is always a Milestone. Gates run at every Milestone. |
 | GATE-3 | No Task of a later segment starts until the Milestone before it has passed. During verification only verdict Tasks and fix Tasks run. |
 | GATE-4 | A Gate passes only on evidence the kernel recorded against an exact commit. |
-| GATE-5 | A verdict covers the range from the Milestone's base to its head, and counts only from an Agent that wrote no commit in that range. |
+| GATE-5 | A verdict covers the range from the Milestone's base to its head in every repository of the Operation, and counts only from an Agent that wrote no commit in any of these ranges. |
 | GATE-6 | The kernel runs command Gates itself, on a clean copy of the commit, in a sandbox without credentials. |
 | GATE-7 | A forge Gate passes only when every CI result for the delivered commit, or for a merge result built from it, passes. A workflow run or pipeline is one result, judged by its own conclusion or status, and other checks and commit statuses count one by one. Success and neutral pass. Pending, skipped and older results do not, and a job waiting for a deployment approval is left out. No check names are configured. |
 | GATE-11 | A repository has a forge Gate only when its delivered commit contains its forge's CI definition and that definition runs on pushes or merge requests. The Gate fails when no result arrives within one time limit, or when not every result has finished within a second. |
-| GATE-8 | After any new commit, every Gate of the Milestone must pass again at the new head. |
+| GATE-8 | After any new commit in any repository, every Gate of the Milestone must pass again at the new heads. |
 | GATE-9 | The review-cycle Limit counts per Milestone and is not reset by amending the Plan. |
 | GATE-10 | The kernel verifies and delivers exact commits from a repository that no Agent can write. |
 
@@ -107,7 +107,7 @@ Rationale: [ADR 0015](adr/0015-kernel-delivers.md), [ADR 0023](adr/0023-draft-un
 | DLV-1 | When the final Milestone's command and verdict Gates pass, the kernel pushes the result commit and opens or updates one draft merge request per repository. |
 | DLV-2 | No Agent holds forge credentials or credentials that allow pushing. |
 | DLV-3 | Repeating delivery, for example after a restart, creates no second merge request. |
-| DLV-4 | The kernel reads CI for the delivered commit until it marks the merge request ready. It reports a failed forge Gate to the Supervisor, which can send the work back, rerun the failed jobs or ask the user to waive the Gate. When every result passes or the Gate is waived, the kernel marks the merge request ready. |
+| DLV-4 | The kernel reads CI for the delivered commit until it marks the merge request ready. It reports a failed forge Gate to the Supervisor, which can send the work back, rerun the failed jobs or ask the user to waive the Gate. When every result passes or the Gate is waived, the kernel marks the merge request ready. An Operation's merge requests are marked ready together, once this holds for each. |
 | DLV-5 | Agents read issues, review comments and CI logs through the kernel. |
 | DLV-6 | Every merge request for a repository with a CI definition waits for CI, including one from a Task that Chief manages itself. |
 | DLV-7 | For a repository on a mirror-only or unknown host, and for work the user asked to keep local, the result stays as a branch in Teg's checkout and no merge request is opened. |
