@@ -126,6 +126,51 @@ test("Workspace removal deletes only clean or ignored-only Workspaces and their 
   }
 });
 
+test("a clean Workspace that Git refuses to remove is kept with the reason", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, author, first } = await bareRepository(root);
+  const module = join(root, "module.git");
+  fixtureGit(root, "clone", "--bare", source, module);
+  fixtureGit(author, "-c", "protocol.file.allow=always", "submodule", "add", module, "module");
+  fixtureGit(author, "commit", "-m", "Add module");
+  fixtureGit(author, "push", source, "main");
+  const commit = fixtureGit(author, "rev-parse", "HEAD");
+  assert.notEqual(commit, first);
+  const gitDir = join(root, "checkout.git");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  const create = (name: string) => git.createWorkspace({ gitDir, path: join(root, name), branch: `teg/task/${name}`, commit });
+
+  const withModule = await create("submodule");
+  fixtureGit(withModule.path, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+  const locked = await create("locked");
+  fixtureGit(gitDir, "worktree", "lock", "--reason", "still needed", locked.path);
+  const damaged = await create("damaged");
+  await writeFile(join(damaged.path, ".git"), "gitdir: /missing\n");
+  for (const [workspace, reason] of [[withModule, /submodules/], [locked, /still needed/], [damaged, /^Git rev-parse failed/]] as const) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await git.removeWorkspace(workspace);
+      assert.ok(!result.removed);
+      assert.equal(result.changes.length, 1);
+      assert.match(result.changes[0], reason);
+      assert.ok((await stat(workspace.path)).isDirectory());
+      assert.equal(fixtureGit(gitDir, "rev-parse", workspace.branch), commit);
+    }
+  }
+
+  const shared = await create("shared");
+  const elsewhere = join(root, "elsewhere");
+  fixtureGit(shared.path, "worktree", "add", "--force", elsewhere, shared.branch);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await git.removeWorkspace(shared);
+    assert.ok(!result.removed);
+    assert.match(result.changes[0], /^Workspace removed, but its branch remains: .*elsewhere/);
+  }
+  assert.equal(fixtureGit(elsewhere, "rev-parse", "HEAD"), commit);
+  fixtureGit(gitDir, "worktree", "remove", elsewhere);
+  assert.deepEqual(await git.removeWorkspace(shared), { removed: true });
+});
+
 test("checkout preparation fetches the address's default branch instead of using the user's HEAD", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -147,6 +192,18 @@ test("checkout preparation fetches the address's default branch instead of using
 
   fixtureGit(repository, "branch", branch, head);
   assert.deepEqual(await git.fetchCheckout({ source, repository, branch, gitDir }), { error: "remote-branch-in-use" });
+  fixtureGit(repository, "branch", "docs/guide/typo", head);
+  for (const conflicting of ["docs", "docs/guide", "docs/guide/typo/more"]) {
+    assert.deepEqual(await git.fetchCheckout({ source, repository, branch: conflicting, gitDir }), { error: "remote-branch-in-use" }, conflicting);
+  }
+  for (const separate of ["doc", "docs/guides", "docs/guide/typos"]) {
+    assert.deepEqual(await git.fetchCheckout({ source, repository, branch: separate, gitDir }),
+      { baseBranch: "stable/release", head, identity }, separate);
+  }
+  // More conflicting names than Git output is buffered for.
+  await writeFile(join(repository, "packed-refs"), Array.from({ length: 6000 }, (_, i) =>
+    `${head} refs/heads/many/${"long".repeat(45)}-${String(i).padStart(4, "0")}\n`).join(""));
+  assert.deepEqual(await git.fetchCheckout({ source, repository, branch: "many", gitDir }), { error: "remote-branch-in-use" });
 });
 
 test("an unreachable address returns a repository failure without damaging the private checkout", async t => {
@@ -198,6 +255,17 @@ test("the kernel repository retains an unreferenced commit for repeatable branch
     assert.equal(fixtureGit(gitDir, "rev-parse", `refs/heads/${branch}`), commit);
   }
   assert.equal(fixtureGit(source, "branch", "--list", branch), "");
+
+  for (const [blocked, conflicting] of [[`${branch}/typo`, branch], ["docs", "docs/agent"]]) {
+    if (conflicting !== branch) fixtureGit(gitDir, "branch", conflicting, first);
+    const delivery = { kernelDir, gitDir, branch: blocked, commit };
+    const refused = await git.deliverBranch(delivery);
+    assert.ok("error" in refused);
+    assert.ok(refused.error.includes(`refs/heads/${conflicting}`), refused.error);
+    fixtureGit(gitDir, "update-ref", "-d", `refs/heads/${conflicting}`);
+    assert.deepEqual(await git.deliverBranch(delivery), { gitDir, branch: blocked, commit });
+  }
+  await assert.rejects(git.deliverBranch({ kernelDir, gitDir, branch, commit: "a".repeat(40) }), /exact commit from the kernel repository/);
 });
 
 test("forge delivery pushes only the accepted commit, replays without updating, and leases the branch", async t => {

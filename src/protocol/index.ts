@@ -103,6 +103,7 @@ const baseMessages = {
       id, title: Type.String(), taskId: id, state: Type.Union([Type.Literal("open"), Type.Literal("ready"), Type.Literal("accepted")]),
       resultCommit: Type.Union([commitId, Type.Null()]),
       delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
+      deliveryError: Type.Optional(Type.String()),
     }, exact)),
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState,

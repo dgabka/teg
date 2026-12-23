@@ -32,6 +32,17 @@ function run(args: string[], input?: string, baseEnv = process.env, raw = false)
   });
 }
 
+// Returns why Git refused. Only for commands inside Teg's own repositories: their diagnostics name no source URL.
+function refusal(args: string[]) {
+  return new Promise<string | undefined>((resolve, reject) => {
+    execFile("git", [...gitFlags, ...args], { env: gitEnv({ ...process.env, LC_ALL: "C", GIT_NO_REPLACE_OBJECTS: "1" }) }, (error, _stdout, stderr) => {
+      if (!error) resolve(undefined);
+      else if (typeof error.code !== "number") reject(gitFailure(args, error.code));
+      else resolve(stderr.trim().slice(0, 1000) || gitFailure(args, error.code).message);
+    });
+  });
+}
+
 function startGit(args: string[], stdio: StdioOptions) {
   const child = spawn("git", [...gitFlags, ...args], { env: gitEnv(), stdio });
   const done = once(child, "close").then(([code, signal]) => {
@@ -190,6 +201,45 @@ async function writeIdentity(config: string[], { name, email }: { name: string; 
   await run([...config, "--replace-all", "--", "user.email", email], undefined, env);
 }
 
+async function removeCleanWorkspace({ gitDir, path, branch }: Parameters<Git["removeWorkspace"]>[0]): ReturnType<Git["removeWorkspace"]> {
+  const checkout = `--git-dir=${gitDir}`;
+  const parent = await realpath(dirname(path)).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return dirname(path);
+  });
+  const location = join(parent, basename(path));
+  const listed = (await run([checkout, "worktree", "list", "--porcelain", "-z"])).split("\0");
+  const registered = listed.includes(`worktree ${location}`);
+  if (await exists(location)) {
+    const workspace = ["-C", location];
+    if (!registered || !(await lstat(location)).isDirectory() ||
+      await run([...workspace, "rev-parse", "--show-toplevel"]) !== location ||
+      await realpath(await run([...workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"])) !== await realpath(gitDir)) {
+      return { removed: false, changes: ["Workspace does not match the recorded worktree"] };
+    }
+    const changes = (await run([...workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+      "--ignore-submodules=none", "--no-renames"])).split("\0").filter(Boolean);
+    // Git status and unforced removal can both skip these index entries.
+    const unchecked = (await run([...workspace, "ls-files", "-v", "-z"])).split("\0").filter(entry => /^[a-zS] /.test(entry));
+    changes.push(...unchecked.map(entry => `Index hides changes: ${entry.slice(2)}`));
+    if (changes.length) return { removed: false, changes };
+  }
+  if (registered) {
+    const refused = await refusal([checkout, "worktree", "remove", "--", location]);
+    if (refused) return { removed: false, changes: [refused] };
+  }
+  // The worktree may already be gone while its branch still awaits removal.
+  const branchExists = await run([checkout, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, error => {
+    if (error.code === 1) return false;
+    throw error;
+  });
+  if (branchExists) {
+    const refused = await refusal([checkout, "branch", "-D", "--", branch]);
+    if (refused) return { removed: false, changes: [`Workspace removed, but its branch remains: ${refused}`] };
+  }
+  return { removed: true };
+}
+
 export const git: Git = {
   async identify(address) {
     const source = await sourcePath(address, process.cwd());
@@ -208,13 +258,20 @@ export const git: Git = {
   },
   async fetchCheckout({ gitDir, source, repository, branch, fetchFromAddress }) {
     const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
-    const refs = await run(["ls-remote", "--symref", "--", repository, "HEAD", ...(goalRef ? [goalRef] : [])]).catch(error => {
+    // Git cannot store both a branch and a directory of branches under that name.
+    const conflicts = (name: string) => goalRef !== undefined &&
+      (name === goalRef || name.startsWith(`${goalRef}/`) || goalRef.startsWith(`${name}/`));
+    const parents = branch?.split("/").slice(0, -1).map((_, index, parts) => `refs/heads/${parts.slice(0, index + 1).join("/")}`) ?? [];
+    const refs = await run(["ls-remote", "--symref", "--", repository, "HEAD",
+      ...(goalRef ? [goalRef, `${goalRef}/*`, ...parents] : [])]).catch(error => {
+      // Only branches below the Goal's branch can fill the output buffer.
+      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { error: "remote-branch-in-use" } as const;
       if (typeof error.code === "number") return unavailable;
       throw error;
     });
     if (typeof refs !== "string") return refs;
     const advertised = refs.split("\n").map(line => line.split("\t"));
-    if (goalRef && advertised.some(([value, name]) => name === goalRef && !value.startsWith("ref: "))) {
+    if (advertised.some(([value, name]) => name && conflicts(name) && !value.startsWith("ref: "))) {
       return { error: "remote-branch-in-use" };
     }
     const baseBranch = advertised.find(([value, name]) => name === "HEAD" && value.startsWith("ref: refs/heads/"))
@@ -280,39 +337,15 @@ export const git: Git = {
     }
     return { path, gitDir, branch };
   },
-  async removeWorkspace({ gitDir, path, branch }) {
-    const checkout = `--git-dir=${gitDir}`;
-    const parent = await realpath(dirname(path)).catch(error => {
-      if (error.code !== "ENOENT") throw error;
-      return dirname(path);
-    });
-    const location = join(parent, basename(path));
-    const listed = (await run([checkout, "worktree", "list", "--porcelain", "-z"])).split("\0");
-    const registered = listed.includes(`worktree ${location}`);
-    if (await exists(location)) {
-      const workspace = ["-C", location];
-      if (!registered || !(await lstat(location)).isDirectory() ||
-        await run([...workspace, "rev-parse", "--show-toplevel"]) !== location ||
-        await realpath(await run([...workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"])) !== await realpath(gitDir)) {
-        return { removed: false, changes: ["Workspace does not match the recorded worktree"] };
-      }
-      const changes = (await run([...workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-        "--ignore-submodules=none", "--no-renames"])).split("\0").filter(Boolean);
-      // Git status and unforced removal can both skip these index entries.
-      const unchecked = (await run([...workspace, "ls-files", "-v", "-z"])).split("\0").filter(entry => /^[a-zS] /.test(entry));
-      changes.push(...unchecked.map(entry => `Index hides changes: ${entry.slice(2)}`));
-      if (changes.length) return { removed: false, changes };
+  async removeWorkspace(workspace) {
+    try {
+      return await removeCleanWorkspace(workspace);
+    } catch (error) {
+      const { code, message } = error as NodeJS.ErrnoException;
+      // Agents can write the worktree's files, so a failed inspection is no reason to stop the kernel.
+      if (typeof code !== "number" && code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+      return { removed: false, changes: [message] };
     }
-    if (registered) await run([checkout, "worktree", "remove", "--", location]);
-    // The worktree may already be gone while its branch still awaits removal.
-    const branchExists = await run([checkout, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, error => {
-      if (error.code === 1) return false;
-      throw error;
-    });
-    if (branchExists) {
-      await run([checkout, "branch", "-D", "--", branch]);
-    }
-    return { removed: true };
   },
   async copyCommit({ gitDir, kernelDir, id, commit, base }) {
     if (![commit, base].every(oid => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid))) {
@@ -407,9 +440,9 @@ export const git: Git = {
       throw new Error("Branch delivery requires an exact commit from the kernel repository");
     }
     const checkout = `--git-dir=${gitDir}`;
-    await copyGit([checkout, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-maintenance",
-      "--no-write-fetch-head", "--", pathToFileURL(kernelDir).href, commit]);
-    await copyGit([checkout, "update-ref", "--no-deref", `refs/heads/${branch}`, commit]);
-    return { branch, gitDir, commit };
+    const refused = await refusal([checkout, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-maintenance",
+      "--no-write-fetch-head", "--", pathToFileURL(kernelDir).href, commit]) ??
+      await refusal([checkout, "update-ref", "--no-deref", `refs/heads/${branch}`, commit]);
+    return refused ? { error: refused } : { branch, gitDir, commit };
   },
 };

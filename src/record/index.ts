@@ -29,6 +29,7 @@ import { ciReads } from "./migrations/023-ci-reads.ts";
 import { forgeLogs } from "./migrations/024-forge-logs.ts";
 import { ciReruns } from "./migrations/025-ci-reruns.ts";
 import { forgeGateWaivers } from "./migrations/026-forge-gate-waivers.ts";
+import { branchDeliveryFailures } from "./migrations/027-branch-delivery-failures.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -89,7 +90,7 @@ export type PushBranch = { repository: string; branch: string; commit: string; l
 export type PushResult = { status: "pushed" | "remote-branch-changed" | "push-failed" };
 type PushEffect = PushBranch & { kind: "push-branch"; id: string; taskId: string; after: string | null };
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
-type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | WorkspaceRemoval | PushResult;
+type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | { superseded: true } | WorkspaceRemoval | PushResult;
 export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; taskId: string; repository: string;
   branch: string; baseBranch: string; commit: string; title: string; body: string };
 export type PullRequestRef = { number: number; nodeId: string; url: string };
@@ -116,7 +117,7 @@ type Event = { at: number } & (
   | { kind: "branch-pushed" | "pull-request-delivered" | "forge-gate-waiting" |
     "forge-gate-pending" | "forge-gate-passed" | "forge-gate-failed" | "forge-gate-waived" | "pull-request-ready" | "pull-request-drafted"; taskId: string }
   | { kind: "branch-push-failed"; taskId: string; error: "remote-branch-changed" | "push-failed" }
-  | { kind: "pull-request-failed"; taskId: string; error: string }
+  | { kind: "pull-request-failed" | "branch-delivery-failed"; taskId: string; error: string }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" | "task-sent-back" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected" | "agent-block-closed" | "agent-retired" |
@@ -392,8 +393,11 @@ export function openRecord(path: string) {
     },
     branchReserved(repository: string, branch: string) {
       // Git cannot store both a ref and a directory of refs under that name.
-      return !!db.prepare(`SELECT 1 FROM goals WHERE repository = ? AND state <> 'accepted' AND (branch = ? OR
-        substr(branch, 1, length(?) + 1) = ? || '/' OR substr(?, 1, length(branch) + 1) = branch || '/')`)
+      // A delivered branch stays in Teg's checkout after its Goal is accepted; only the exact name can be reused.
+      return !!db.prepare(`SELECT 1 FROM goals WHERE repository = ? AND ((branch = ? AND state <> 'accepted') OR
+        ((substr(branch, 1, length(?) + 1) = ? || '/' OR substr(?, 1, length(branch) + 1) = branch || '/') AND
+          (state <> 'accepted' OR EXISTS (SELECT 1 FROM git_effects e WHERE e.task_id = goals.task_id
+            AND json_extract(e.request, '$.kind') = 'deliver-branch' AND json_extract(e.result, '$.commit') IS NOT NULL))))`)
         .get(repository, branch, branch, branch, branch);
     },
     readyGoal(taskId: string, checkout: string | null) {
@@ -489,6 +493,13 @@ export function openRecord(path: string) {
     deferPush(id: string, retryAt: number) {
       db.prepare("UPDATE git_effects SET retry_at = ? WHERE id = ?").run(retryAt, id);
     },
+    deferBranchDelivery(id: string, error: string, retryAt: number) {
+      db.prepare("UPDATE git_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
+    },
+    supersedeBranchDelivery(taskId: string) {
+      db.prepare(`UPDATE git_effects SET result = '{"superseded":true}' WHERE task_id = ? AND result IS NULL
+        AND json_extract(request, '$.kind') = 'deliver-branch'`).run(taskId);
+    },
     stopPushes(taskId: string, result: PushResult) {
       db.prepare(`UPDATE git_effects SET result = ? WHERE task_id = ? AND result IS NULL
         AND json_extract(request, '$.kind') = 'push-branch'`).run(JSON.stringify(result), taskId);
@@ -563,8 +574,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 24) db.exec(ciReruns);
       if (typeof version === "number" && version >= 0 && version <= 25) {
         db.exec(forgeGateWaivers);
+      }
+      if (typeof version === "number" && version >= 0 && version <= 26) {
+        db.exec(branchDeliveryFailures);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 26) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 27) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -585,10 +599,13 @@ export function openRecord(path: string) {
     }),
     goalStatuses: (): Status["goals"] => (db.prepare(`SELECT g.id, g.title, g.state, g.task_id AS taskId,
       g.branch, g.delivered_checkout AS checkout,
+      (SELECT e.error FROM git_effects e WHERE e.task_id = t.id AND e.result IS NULL
+        AND json_extract(e.request, '$.kind') = 'deliver-branch') AS deliveryError,
       CASE WHEN a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS resultCommit
       FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY g.rowid`).all() as
-      (Omit<Status["goals"][number], "delivery"> & { branch: string | null; checkout: string | null })[])
-      .map(({ branch, checkout, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null })),
+      (Omit<Status["goals"][number], "delivery" | "deliveryError"> & { branch: string | null; checkout: string | null; deliveryError: string | null })[])
+      .map(({ branch, checkout, deliveryError, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null,
+        ...(deliveryError !== null && { deliveryError }) })),
     pushStatus(taskId: string): Status["tasks"][number]["push"] {
       const push = taskPush(taskId, "active");
       if (!push) return;

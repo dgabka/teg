@@ -81,8 +81,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => applyReport(tx, identity, input, options, identified)),
     copyCommitFinished: (id: string, result: CopyCommitResult) =>
       record.transaction(tx => copyCommitFinished(tx, id, result, options)),
-    branchDelivered: (id: string, delivery: BranchDelivery) =>
-      record.transaction(tx => branchDelivered(tx, id, delivery, options)),
+    branchDelivered: (id: string, result: BranchDelivery | { error: string }) =>
+      record.transaction(tx => branchDelivered(tx, id, result, options)),
     pushBranchFinished: (id: string, result: PushResult) =>
       record.transaction(tx => pushBranchFinished(tx, id, result, options)),
     pullRequestFinished: (id: string, result: PullRequestResult) =>

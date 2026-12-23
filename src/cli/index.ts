@@ -22,6 +22,7 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
   console.log("Goals:");
   for (const goal of goals) {
     console.log(`  ${goal.id}: ${goal.state} | Title: ${goal.title} | Task: ${goal.taskId} | Result commit: ${goal.resultCommit ?? "—"} | Branch: ${goal.delivery?.branch ?? "—"} | Teg checkout: ${goal.delivery?.checkout ?? "—"}`);
+    if (goal.deliveryError !== undefined) console.log(`    Branch delivery failed: ${JSON.stringify(goal.deliveryError)} | retry scheduled`);
   }
   console.log("Tasks:");
   for (const task of tasks) {

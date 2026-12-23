@@ -22,7 +22,7 @@ export interface Git {
     Promise<{ path: string; gitDir: string; branch: string }>;
   removeWorkspace(workspace: Workspace): Promise<WorkspaceRemoval>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
-  deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery>;
+  deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery | { error: string }>;
   pushBranch(request: PushBranch & { kernelDir: string }): Promise<PushResult>;
   readWorkflows(request: { kernelDir: string; commit: string }): Promise<(string | null)[]>;
 }

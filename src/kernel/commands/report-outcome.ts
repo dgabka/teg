@@ -148,6 +148,8 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
         tx.requestReturnToDraft(taskId);
       } else if (!previous) readyWithoutDelivery(tx, taskId, options);
     } else {
+      // A late retry of the previous commit would move the branch back.
+      tx.supersedeBranchDelivery(taskId);
       tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
         repository, gitDir, branch: goal.branch, commit });
     }
@@ -261,10 +263,17 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
   return ok(undefined);
 }
 
-export function branchDelivered(tx: Tx, id: string, result: BranchDelivery, options: KernelOptions) {
+export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { error: string }, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "deliver-branch") return reject("invalid-message");
   const { taskId, attemptId, branch, gitDir, commit } = effect.request;
+  if ("error" in result) {
+    if (effect.result) return ok(undefined);
+    const at = options.clock.now();
+    tx.deferBranchDelivery(id, result.error, at + 30_000);
+    tx.appendEvent({ kind: "branch-delivery-failed", taskId, at, error: result.error });
+    return ok(undefined);
+  }
   if (result.branch !== branch || result.gitDir !== gitDir || result.commit !== commit) return reject("invalid-message");
   if (effect.result) return ok(undefined);
   const task = tx.task(taskId)!;

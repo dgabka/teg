@@ -1071,6 +1071,109 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }).ok);
 });
 
+test("a refused branch delivery is shown and retried until a newer commit replaces it", t => {
+  const clock = fakeClock(42);
+  const { kernel, record, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1",
+    "effect-1", "copy-1", "delivery-1", ...chiefIds, "attempt-2", "message-2", "copy-2", "notice-1", "delivery-2", "notice-2"], true, undefined, clock);
+  assert.ok(kernel.createGoal(goalInput).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.workspaceCreated("workspace-1",
+    { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1", gitDir: preparedCheckout.gitDir }).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.hello(specialist).ok);
+  const first = "2".repeat(40);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: first }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+  const deliveries = () => kernel.pendingEffects().filter(effect => effect.kind === "deliver-branch").map(({ id }) => id);
+  assert.deepEqual(deliveries(), ["delivery-1"]);
+
+  assert.ok(kernel.branchDelivered("delivery-1", { error: "cannot lock ref" }).ok);
+  assert.deepEqual(kernel.status().goals, [{ id: "goal-1", taskId: "task-1", title: goalInput.title, state: "open",
+    resultCommit: first, delivery: null, deliveryError: "cannot lock ref" }]);
+  assert.deepEqual(record.events().at(-1), { kind: "branch-delivery-failed", taskId: "task-1", error: "cannot lock ref", at: 42 });
+  clock.advance(29_999);
+  assert.deepEqual(deliveries(), []);
+  clock.advance(1);
+  assert.deepEqual(deliveries(), ["delivery-1"]);
+  assert.ok(kernel.branchDelivered("delivery-1", { error: "still locked" }).ok);
+  assert.equal(kernel.status().goals[0].deliveryError, "still locked");
+
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.applyReport({ agentId: "chief", launchNumber: 1 },
+    { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Revise it" }).ok);
+  assert.ok(kernel.dispatch("task-1", ["agent-1"]).ok);
+  const second = "3".repeat(40);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "Revised it", commit: second }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-2", acceptedCopy).ok);
+  clock.advance(30_000);
+  assert.deepEqual(deliveries(), ["delivery-2"]);
+  assert.equal(kernel.status().goals[0].deliveryError, undefined);
+  assert.ok(kernel.branchDelivered("delivery-2", { error: "cannot lock ref" }).ok);
+  assert.ok(kernel.branchDelivered("delivery-2", { branch: start.branch, gitDir: preparedCheckout.gitDir, commit: second }).ok);
+  assert.deepEqual(kernel.status().goals[0], { id: "goal-1", taskId: "task-1", title: goalInput.title, state: "ready",
+    resultCommit: second, delivery: { branch: start.branch, checkout: preparedCheckout.gitDir } });
+  clock.advance(30_000);
+  assert.deepEqual(deliveries(), []);
+});
+
+test("accepting a Goal without a commit ends the retries of its earlier delivery", t => {
+  const clock = fakeClock(42);
+  const { kernel, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1",
+    "effect-1", "copy-1", "delivery-1", ...chiefIds, "attempt-2", "message-2", "notice-1", "notice-2"], true, undefined, clock);
+  assert.ok(kernel.createGoal(goalInput).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.workspaceCreated("workspace-1",
+    { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1", gitDir: preparedCheckout.gitDir }).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.hello(specialist).ok);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+  assert.ok(kernel.branchDelivered("delivery-1", { error: "cannot lock ref" }).ok);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.applyReport({ agentId: "chief", launchNumber: 1 },
+    { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Drop it" }).ok);
+  assert.ok(kernel.dispatch("task-1", ["agent-1"]).ok);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "Dropped it" }).ok);
+  assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
+  clock.advance(30_000);
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "deliver-branch"));
+  assert.equal(kernel.status().goals[0].deliveryError, undefined);
+});
+
+for (const delivered of [true, false]) {
+  test(`an accepted Goal ${delivered ? "with" : "without"} a delivered branch ${delivered ? "blocks" : "allows"} branches above and below it`, t => {
+    const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1",
+      ...(delivered ? ["copy-1", "delivery-1"] : []), "task-2", "fetch-2", "task-3", "fetch-3", "task-4", "fetch-4"]);
+    const create = (branch: string, repository = start.repository) =>
+      kernel.createGoal({ ...goalInput, repository: { ...start, repository, branch } });
+    assert.ok(create("docs/guide").ok);
+    assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const accepted = delivered ? { commit: "2".repeat(40) } : {};
+    assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
+      { attemptId: "attempt-1", result: "done", summary: "Changed it", ...accepted }).ok);
+    if (delivered) {
+      assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+      assert.ok(kernel.branchDelivered("delivery-1", { branch: "docs/guide", gitDir: preparedCheckout.gitDir, commit: "2".repeat(40) }).ok);
+    }
+    assert.ok(kernel.acceptGoal({ goalId: "goal-1", ...accepted }).ok);
+    if (delivered) {
+      const before = { status: kernel.status(), events: record.events() };
+      for (const branch of ["docs", "docs/guide/typo"]) assert.deepEqual(create(branch), { ok: false, reason: "branch-in-use" });
+      assert.deepEqual({ status: kernel.status(), events: record.events() }, before);
+      assert.ok(create("docs/guide").ok);
+      assert.ok(create("docs/guides").ok);
+      assert.ok(create("docs", "/other").ok);
+    } else assert.ok(create("docs/guide/typo").ok);
+  });
+}
+
 test("a Specialist remains available until its other Goal has been accepted", t => {
   const { kernel, record } = setup(t, ["task-1", ...launchIds, "attempt-1", "message-1", "task-2", "attempt-2", "message-2"]);
   assert.ok(kernel.createGoal(plan).ok);

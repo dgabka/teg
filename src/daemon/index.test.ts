@@ -811,6 +811,97 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
   });
 }
 
+for (const failure of ["branch delivery", "submodule", "locked Workspace", "shared branch"] as const) {
+  test(`a Git refusal leaves the kernel running and able to restart: ${failure}`, { timeout: 30_000 }, async t => {
+    const root = await realpath(await mkdtemp(testRootPrefix()));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const paths = testPaths(root);
+    await mkdir(paths.runtime);
+    const { source, author, first, push } = await bareRepository(root);
+    let base = first;
+    if (failure === "submodule") {
+      const module = join(root, "module.git");
+      fixtureGit(root, "clone", "--bare", source, module);
+      fixtureGit(author, "-c", "protocol.file.allow=always", "submodule", "add", module, "module");
+      base = await push("with module");
+    }
+    const clock = fakeClock();
+    const wiring = { ...options(paths), clock, host: fakeHost().host };
+    const { gitDir, workspace } = repositoryPaths(paths.state, source);
+    const deliver = async (daemon: Awaited<ReturnType<typeof startDaemon>>, branch: string, prepare?: (path: string) => void) => {
+      const created = await daemon.createGoal(editGoal(source, base, branch));
+      assert.ok(created.ok);
+      const { goalId, taskId } = created.value;
+      const attempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+      const path = workspace(attempt.agentId);
+      prepare?.(path);
+      fixtureGit(path, "commit", "--allow-empty", "-m", "change");
+      const commit = fixtureGit(path, "rev-parse", "HEAD");
+      assert.ok((await daemon.reportOutcome(daemon.agent(attempt.agentId)!,
+        { attemptId: attempt.id, result: "done", summary: "Changed", commit })).ok);
+      return { goalId, commit, path };
+    };
+    const shows = async (pattern: RegExp) => assert.match((await status(paths)).stdout, pattern);
+    const reason = { "branch delivery": /Branch delivery failed: ".*'refs\/heads\/docs\/agent' exists.*" \| retry scheduled/,
+      submodule: /Kept Workspaces:\n.*\n.*submodules/, "locked Workspace": /Kept Workspaces:\n.*\n.*locked/,
+      "shared branch": /Kept Workspaces:\n.*\n.*branch remains: .*elsewhere/ }[failure];
+
+    const daemon = await startDaemon(wiring);
+    let blocked: Awaited<ReturnType<typeof deliver>>;
+    try {
+      blocked = await deliver(daemon, "docs", path => {
+        if (failure === "branch delivery") fixtureGit(path, "branch", "docs/agent");
+        if (failure === "submodule") fixtureGit(path, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+        if (failure === "locked Workspace") fixtureGit(path, "worktree", "lock", path);
+        if (failure === "shared branch") {
+          fixtureGit(path, "worktree", "add", "--force", join(root, "elsewhere"), fixtureGit(path, "branch", "--show-current"));
+        }
+      });
+      if (failure !== "branch delivery") {
+        await cli(paths, "accept", blocked.goalId, blocked.commit);
+        await daemon.renewModelTokens();
+      }
+      await shows(reason);
+      const other = await deliver(daemon, "fix/other");
+      await shows(new RegExp(`${other.goalId}: ready`));
+    } finally { await daemon.close(); }
+
+    const restarted = await startDaemon(wiring);
+    try {
+      await shows(reason);
+      const later = await deliver(restarted, "fix/later");
+      await shows(new RegExp(`${later.goalId}: ready`));
+      if (failure === "branch delivery") {
+        await shows(new RegExp(`${blocked.goalId}: open`));
+        fixtureGit(gitDir, "update-ref", "-d", "refs/heads/docs/agent");
+        clock.advance(30_000);
+        await restarted.renewModelTokens();
+        await shows(new RegExp(`${blocked.goalId}: ready`));
+        assert.doesNotMatch((await status(paths)).stdout, /Branch delivery failed/);
+        assert.equal(fixtureGit(gitDir, "rev-parse", "refs/heads/docs"), blocked.commit);
+      }
+    } finally { await restarted.close(); }
+  });
+}
+
+test("a remote branch above the Goal's branch fails its Task before an Agent launches", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, first } = await bareRepository(root);
+  fixtureGit(source, "branch", "fix", first);
+  const { host, blocks } = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host });
+  try {
+    const created = await daemon.createGoal(editGoal(source, first, "fix/typo"));
+    assert.ok(created.ok);
+    assert.equal(daemon.task(created.value.taskId)?.state, "failed");
+    assert.equal(blocks.size, 0);
+    assert.match((await status(paths)).stdout, /: failed [^\n]*remote-branch-in-use/);
+  } finally { await daemon.close(); }
+});
+
 for (const recovery of ["foreign branch", "before draft creation", "after draft creation"] as const) test(`GitHub delivery recovers: ${recovery}`, async t => {
   const conflict = recovery === "foreign branch";
   const root = await realpath(await mkdtemp(testRootPrefix()));
