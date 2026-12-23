@@ -219,6 +219,106 @@ test("the kernel creates the teg Rex session once and puts every Agent's block t
   } finally { await daemon.close(); }
 });
 
+// Use the real pi and gh adapters with disposable executables, without requiring Rex or a sandbox runtime.
+async function startKernelGroup(t: { after(run: () => unknown): void }, paths: ReturnType<typeof testPaths>) {
+  const bin = join(paths.root, "bin");
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import { startDaemon } from './index.ts';
+    import { testPaths } from '../paths.ts';
+    import { fakeHost, fakeSandbox } from '../testkit/index.ts';
+    const paths = testPaths(process.argv[1]);
+    const stopping = new AbortController();
+    for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM']) process.on(signal, () => stopping.abort());
+    const daemon = await startDaemon({ ...paths, recordPath: paths.record, stopping,
+      roles: new Map([['engineer', { env: {} }]]), piProfile: paths.piProfile,
+      host: fakeHost().host, sandbox: fakeSandbox() });
+    const close = () => { void daemon.close(); };
+    if (stopping.signal.aborted) close();
+    else {
+      stopping.signal.addEventListener('abort', close);
+      console.log('listening');
+    }
+  `, paths.root], {
+    cwd: import.meta.dirname, detached: true, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: paths.home, PATH: `${bin}:${process.env.PATH}` },
+  });
+  const active = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+  t.after(() => { if (active()) process.kill(-child.pid!, "SIGKILL"); });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+  const until = async (condition: () => boolean | Promise<boolean>) => {
+    for (let tries = 0; tries < 200; tries++) {
+      assert.ok(active(), output);
+      if (await condition()) return;
+      await delay(25);
+    }
+    assert.fail(`Timed out waiting for kernel: ${output}`);
+  };
+  return {
+    until, ready: () => until(() => output.includes("listening")),
+    async stop(signal: NodeJS.Signals) {
+      assert.ok(active(), output);
+      const exited = once(child, "exit", { signal: AbortSignal.timeout(5000) });
+      process.kill(-child.pid!, signal);
+      assert.deepEqual(await exited, [0, null], output);
+    },
+  };
+}
+
+function readRecord<T>(paths: ReturnType<typeof testPaths>, read: (record: ReturnType<typeof openRecord>) => T) {
+  const record = openRecord(paths.record);
+  try { return read(record); } finally { record.close(); }
+}
+
+async function waitForCommand(path: string) {
+  return stat(path).then(() => true, error => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+}
+
+for (const signal of ["SIGINT", "SIGHUP"] as const) {
+  test(`${signal} during model login leaves the Task assigned and launches its Agent on restart`, { timeout: 20_000 }, async t => {
+    const root = await realpath(await mkdtemp(testRootPrefix()));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const paths = testPaths(root);
+    const bin = join(root, "bin");
+    await Promise.all([paths.runtime, paths.piProfile, bin].map(path => mkdir(path)));
+    const marker = join(root, "pi-started");
+    const pi = join(bin, "pi");
+    await writeFile(pi, `#!/bin/sh\n: > '${marker}'\nexec sleep 60\n`, { mode: 0o700 });
+    await writeFile(join(paths.piProfile, "auth.json"), JSON.stringify({
+      "openai-codex": { type: "oauth", expires: Date.now() + 3_600_000 },
+    }));
+    const { source, first } = await bareRepository(root);
+    const kernel = await startKernelGroup(t, paths);
+    await kernel.ready();
+    const { stdout } = await cli(paths, "dev-create-task", "engineer", source, first, "fix/file", "Edit file.txt.");
+    const taskId = /^Task (\S+) created$/m.exec(stdout)?.[1];
+    assert.ok(taskId, stdout);
+    await kernel.until(() => waitForCommand(marker));
+    await kernel.stop(signal);
+
+    const agentId = readRecord(paths, record => {
+      const task = record.task(taskId)!;
+      assert.equal(task.state, "assigned");
+      const { agentId } = record.attempt(task.attemptId!)!;
+      assert.ok(record.pendingEffects().some(effect => effect.kind === "model-token" &&
+        effect.targets.some(target => target.agentId === agentId)));
+      return agentId;
+    });
+    await writeFile(pi, "#!/bin/sh\necho fixture-access-token\n");
+    const restarted = await startKernelGroup(t, paths);
+    await restarted.ready();
+    await restarted.stop("SIGTERM");
+    readRecord(paths, record => {
+      assert.equal(record.task(taskId)?.state, "assigned");
+      assert.ok(record.agentBlocks(agentId).some(block => block.blockId !== null));
+      assert.ok(!record.pendingEffects().some(effect => effect.kind === "model-token"));
+    });
+  });
+}
+
 test("a failed model login refuses launch and records the error without creating a block", async t => {
   const root = await mkdtemp(testRootPrefix());
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1295,6 +1395,46 @@ async function githubFixture(t: { after(run: () => unknown): void }, workflow = 
     return { ...created.value, commit, path };
   }
   return { ...fake, paths, source, config, clock, wiring, deliver };
+}
+
+for (const signal of ["SIGINT", "SIGHUP"] as const) {
+  test(`${signal} during a job log read leaves the log pending and fetches it on restart`, { timeout: 20_000 }, async t => {
+    const { paths, wiring, deliver } = await githubFixture(t, true);
+    const daemon = await startDaemon(wiring);
+    const { commit } = await deliver(daemon).finally(() => daemon.close());
+    const effect = readRecord(paths, record => {
+      const kernel = createKernel(record, { ...wiring, newId: randomUUID,
+        agentDirectory: id => join(agentsDirectory(paths.state), id), workspaceDirectory: () => { throw new Error("Unexpected Workspace"); } });
+      const read = record.pendingEffects().find(effect => effect.kind === "read-ci");
+      assert.ok(read);
+      assert.ok(kernel.ciReadFinished(read.id, read.readAt, { commit, results: [
+        { name: "CI", url: "https://example.test/workflow", status: "failed", failingJobs: [{ id: 7, name: "test" }] },
+      ] }).ok);
+      const request = record.pendingEffects().find(effect => effect.kind === "fetch-forge-logs");
+      assert.ok(request);
+      return request;
+    });
+    const bin = join(paths.root, "bin");
+    await mkdir(bin);
+    const marker = join(paths.root, "gh-started");
+    const gh = join(bin, "gh");
+    const logRequest = "#!/bin/sh\n[ \"$4\" = repos/owner/project/actions/jobs/7/logs ] || exit 1\n";
+    await writeFile(gh, `${logRequest}: > '${marker}'\nexec sleep 60\n`, { mode: 0o700 });
+    await writeFile(join(bin, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const kernel = await startKernelGroup(t, paths);
+    await kernel.until(() => waitForCommand(marker));
+    await kernel.stop(signal);
+    assert.deepEqual(readRecord(paths, record => record.pendingEffects().find(pending => pending.id === effect.id)), effect);
+
+    await writeFile(gh, `${logRequest}echo 'fixture log tail'\n`);
+    const restarted = await startKernelGroup(t, paths);
+    await restarted.ready();
+    await restarted.stop("SIGTERM");
+    readRecord(paths, record => {
+      assert.ok(!record.pendingEffects().some(pending => pending.id === effect.id));
+      assert.deepEqual(record.forgeLogTails(effect.id), { 7: "fixture log tail\n" });
+    });
+  });
 }
 
 test("a push that lacks credentials does not hold up another Agent's message", { timeout: 30_000 }, async t => {

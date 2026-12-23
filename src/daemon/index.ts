@@ -335,6 +335,7 @@ export async function startDaemon(options: DaemonOptions) {
             case "model-token": {
               const agentDirs = effect.targets.map(({ agentId }) => record.agent(agentId)!.spec.agentDir);
               const issued = await modelLogin.issue({ provider: effect.provider, minimumValidityMs, agentDirs });
+              if (stop.aborted && "error" in issued) return;
               result = kernel.modelTokenFinished(effect.id, issued);
               break;
             }
@@ -397,9 +398,12 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.pushBranchFinished(effect.id, await git.pushBranch({ ...effect, kernelDir }, remoteOptions));
               break;
             }
-            case "deliver-pull-request":
-              result = kernel.pullRequestFinished(effect.id, await deliverPullRequest(forge, effect));
+            case "deliver-pull-request": {
+              const reply = await deliverPullRequest(forge, effect);
+              if (stop.aborted && "error" in reply) return;
+              result = kernel.pullRequestFinished(effect.id, reply);
               break;
+            }
             case "inspect-workflows": {
               const { kernelDir } = repositoryPaths(options.state, effect.repository);
               result = kernel.workflowsInspected(effect.id, await git.readWorkflows({ ...effect, kernelDir }));
@@ -409,6 +413,7 @@ export async function startDaemon(options: DaemonOptions) {
               const { id, readAt, repository, commit } = effect;
               if (!record.ciReadPending(id, readAt)) continue;
               const reply = await forge.readCI({ repository, commit });
+              if (stop.aborted && "error" in reply) return;
               result = kernel.ciReadFinished(id, readAt, reply);
               break;
             }
@@ -416,8 +421,11 @@ export async function startDaemon(options: DaemonOptions) {
               const { id, rerunId, repository, commit, runs } = effect;
               const replies: RerunResult[] = [];
               for (const run of runs) {
+                if (stop.aborted) return;
                 if (!record.ciRerunPending(id, rerunId)) break;
-                replies.push(await forge.rerunFailedJobs({ repository, commit, run }));
+                const reply = await forge.rerunFailedJobs({ repository, commit, run });
+                if (stop.aborted && "error" in reply) return;
+                replies.push(reply);
               }
               if (!record.ciRerunPending(id, rerunId)) continue;
               result = kernel.ciRerunFinished(id, rerunId, replies);
@@ -426,15 +434,20 @@ export async function startDaemon(options: DaemonOptions) {
             case "fetch-forge-logs": {
               const tails: ForgeLogTails = {};
               for (const jobId of effect.jobIds) {
+                if (stop.aborted) return;
                 const log = await forge.readJobLogTail({ repository: effect.repository, jobId });
+                if (stop.aborted && "error" in log) return;
                 tails[jobId] = "tail" in log ? log.tail : null;
               }
               result = kernel.forgeLogsFetched(effect.id, tails);
               break;
             }
-            case "set-pull-request-draft":
-              result = kernel.pullRequestDraftFinished(effect.id, effect.draft, await setPullRequestDraft(forge, effect));
+            case "set-pull-request-draft": {
+              const reply = await setPullRequestDraft(forge, effect);
+              if (stop.aborted && "error" in reply) return;
+              result = kernel.pullRequestDraftFinished(effect.id, effect.draft, reply);
               break;
+            }
             case "retire-agent": {
               const { agentId } = effect;
               if (!effect.blockClosed) {
