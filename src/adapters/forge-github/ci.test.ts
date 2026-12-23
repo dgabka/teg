@@ -135,8 +135,8 @@ test("a failed workflow reports the failing job IDs and names from all pages of 
   const result = await replayCI({
     [runsPath]: [runs([run(30, { run_attempt: 2, conclusion: "failure" })])],
     [attemptJobs(30, 2)]: [
-      { total_count: 3, jobs: [job(101, "build", "success"), job(102, "unit", "failure")] },
-      { total_count: 3, jobs: [job(103, "integration", "timed_out")] },
+      { total_count: 5, jobs: [job(101, "build", "success"), job(102, "unit", "failure")] },
+      { total_count: 5, jobs: [job(103, "integration", "timed_out"), job(104, "package", "skipped"), job(105, "deploy", "skipped")] },
     ],
   })();
   assert.deepEqual(result, { commit, results: [{
@@ -145,17 +145,18 @@ test("a failed workflow reports the failing job IDs and names from all pages of 
   }] });
 });
 
-for (const [conclusion, status] of [["success", "passed"], ["failure", "failed"], [null, "pending"]] as const) {
-  test(`a run waiting for deployment approval is ${status} based on its other jobs`, async () => {
+for (const [conclusion, status] of [["success", "passed"], ["failure", "failed"], [null, "pending"], ["skipped", "pending"]] as const) {
+  test(`a run waiting for deployment approval is ${status} when its test job is ${conclusion ?? "running"} and another was skipped`, async () => {
     const waitingCheck = status === "failed";
     const result = await replayCI({
       [runsPath]: [runs([run(30, { status: waitingCheck ? "in_progress" : "waiting", conclusion: null })])],
       ...(waitingCheck ? { [checksPath]: [checks([
         check(106, { name: "deploy", check_suite: { id: 130 }, status: "waiting", conclusion: null }),
       ])] } : {}),
-      [attemptJobs(30)]: [{ total_count: 2, jobs: [
+      [attemptJobs(30)]: [{ total_count: 3, jobs: [
         job(105, "test", conclusion, conclusion === null ? "in_progress" : "completed"),
         job(106, "deploy", null, "waiting"),
+        job(107, "docs", "skipped"),
       ] }],
     })();
     assert.deepEqual(result, { commit, results: [{
@@ -176,7 +177,7 @@ test("uses a completed workflow's own conclusion for tolerated failures and all-
   })();
   assert.deepEqual(result, { commit, results: [
     { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "passed", run: { id: 30, attempt: 1 } },
-    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", run: { id: 31, attempt: 1 }, conclusion: "skipped", failingJobs: [{ id: 111, name: "docs only" }] },
+    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", run: { id: 31, attempt: 1 }, conclusion: "skipped", failingJobs: [] },
   ] });
 });
 

@@ -77,9 +77,10 @@ export async function readGitHubCI(repo: { host: string; slug: string }, commit:
       const attempt = await pages(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, jobPages);
       if ("error" in attempt) return attempt;
       const jobs = attempt.pages.flatMap(page => page.jobs);
-      const others = jobs.filter(job => job.status !== "waiting");
+      const needsApproval = mayNeedApproval && jobs.some(job => job.status === "waiting");
+      const others = jobs.filter(job => job.status !== "waiting" && job.conclusion !== "skipped");
       const failingJobs = others.filter(job => outcome(job) === "failed").map(({ id, name }) => ({ id, name }));
-      if (mayNeedApproval && others.length > 0 && others.length < jobs.length && others.every(job => job.status === "completed")) {
+      if (needsApproval && others.length > 0 && others.every(job => job.status === "completed")) {
         result.status = failingJobs.length ? "failed" : "passed";
       }
       if (result.status === "failed") {

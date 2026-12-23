@@ -2,7 +2,7 @@ import { encode, maxFrameBytes, messages, validate, version } from "../../protoc
 import type { LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
-import { withForgeFailure } from "./forge-gate.ts";
+import { standingForgeFailure, withForgeFailure } from "./forge-gate.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
@@ -13,7 +13,7 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (task?.state !== "ready") return reject("invalid-message");
   // A ready Task with an earlier attempt is waiting for its original Agent.
   const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
-  const failure = previous && tx.latestForgeFailure(previous.id);
+  const failure = standingForgeFailure(tx, taskId);
   if (failure?.tails === null) return reject("invalid-message");
   const idle = tx.idleAgents(task.role).find(agent => {
     if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;

@@ -1039,6 +1039,54 @@ for (const repeated of [false, true]) {
   });
 }
 
+for (const gate of ["failed", "failed again", "rerun", "passed after a rerun", "waived before its logs arrived"] as const) {
+  const standing = gate.startsWith("failed");
+  test(`a Task sent back while its Gate is ${gate} gets ${standing ? "the" : "no"} failure evidence`, async t => {
+    const { kernel, clock, forge, read } = await startForgeReads(t);
+    const specialist = { agentId: "agent-1", launchNumber: 1 };
+    const workspace = kernel.pendingEffects().find(effect => effect.kind === "create-workspace")!;
+    assert.ok(kernel.workspaceCreated(workspace.id, workspace).ok);
+    const model = kernel.pendingEffects().find(effect => effect.kind === "model-token" &&
+      effect.targets.some(target => target.agentId === specialist.agentId))!;
+    assert.ok(kernel.modelTokenFinished(model.id, { expires: clock.now() + 600_000 }).ok);
+    assert.ok(kernel.hello(specialist).ok);
+    let sequence = 0;
+    const sendBack = () => {
+      assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: ++sequence, taskId: "task-1", instructions: "Revise it." }).ok);
+      const attempt = kernel.dispatch("task-1", [specialist.agentId]);
+      assert.ok(attempt.ok);
+      const message = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" &&
+        effect.message.kind === "task-message" && effect.message.attemptId === attempt.value.id ? [effect.message] : [])[0];
+      return { attemptId: attempt.value.id, instructions: message.instructions };
+    };
+
+    await read([failingRun]);
+    if (gate.startsWith("waived")) assert.ok(kernel.waiveForgeGate({ goalId: "goal-1", commit: "2".repeat(40) }).ok);
+    else {
+      const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs")!;
+      assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
+    }
+    if (gate.includes("rerun")) {
+      assert.ok(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence: ++sequence }).ok);
+      const rerun = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+      const replies = await Promise.all(rerun.runs.map(run => forge.rerunFailedJobs({ ...rerun, run })));
+      assert.ok(kernel.ciRerunFinished(rerun.id, rerun.rerunId, replies).ok);
+    }
+    if (gate.startsWith("passed")) for (let i = 0; i < 2; i++) {
+      clock.advance(30_000);
+      await read([{ ...failingRun, status: "passed", run: { id: 101, attempt: 3 } }]);
+    }
+    if (gate === "failed again") {
+      // An attempt without a commit leaves the failure standing at the delivered commit.
+      const { attemptId } = sendBack();
+      assert.ok(kernel.reportOutcome(specialist, { attemptId, result: "blocked", summary: "Which API?" }).ok);
+    }
+    const { instructions } = sendBack();
+    assert.equal(instructions.includes("Forge Gate failed"), standing);
+    assert.equal(instructions.includes(failingRun.url), standing);
+  });
+}
+
 test("rejected send-backs leave the Record unchanged", t => {
   const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds, "attempt-1", "message-1",
     "notice-1", "notice-2", "task-2", "other", "c11a1b37-7cea-4f4a-9a05-de7df8010303",

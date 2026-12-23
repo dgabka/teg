@@ -470,9 +470,10 @@ export function openRecord(path: string) {
     finishForgeLogs(id: string, tails: ForgeLogTails) {
       db.prepare("UPDATE forge_failures SET tails = ? WHERE id = ?").run(JSON.stringify(tails), id);
     },
-    latestForgeFailure(attemptId: string) {
-      return forgeFailureRow(db.prepare("SELECT request, tails FROM forge_failures WHERE attempt_id = ? ORDER BY rowid DESC LIMIT 1")
-        .get(attemptId) as { request: string; tails: string | null } | undefined);
+    latestForgeFailure(taskId: string) {
+      return forgeFailureRow(db.prepare(`SELECT request, tails FROM forge_failures
+        WHERE attempt_id IN (SELECT id FROM attempts WHERE task_id = ?) ORDER BY rowid DESC LIMIT 1`)
+        .get(taskId) as { request: string; tails: string | null } | undefined);
     },
     stopForgeGate(taskId: string) {
       // The Gate is kept, so that reading can resume if the attempt adds no commit.

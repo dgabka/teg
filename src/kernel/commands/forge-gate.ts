@@ -45,6 +45,12 @@ export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest
   return ok({ goalId, commit });
 }
 
+/** The evidence of a forge Gate that still fails at the delivered commit. A send-back leaves the Gate as it was. */
+export function standingForgeFailure(tx: Tx, taskId: string) {
+  const push = tx.latestPush(taskId);
+  if (push && tx.pullRequestEffect(push.request.id)?.ci?.state === "failed") return tx.latestForgeFailure(taskId);
+}
+
 /** Reads a Gate again that a send-back stopped. Its limits count from now. */
 export function resumeForgeGate(tx: Tx, id: string, options: KernelOptions) {
   const delivery = tx.pullRequestEffect(id);

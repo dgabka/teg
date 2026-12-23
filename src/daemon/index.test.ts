@@ -1183,11 +1183,12 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     const tail = Array.from({ length: 200 }, (_, i) => `retained line ${i + 51}\n`).join("");
     for (const { id } of jobs.slice(0, -1)) jobLogs.set(id, `${id}: ${tail}`);
     const description = overflow ? `Exact start ${"\u0001".repeat(3_000)} exact end` : "Tests timed out in queue";
-    setCI(repository, commit, [
+    const failCI = (attempt: number) => setCI(repository, commit, [
       { name: "CI", url: "https://example.test/workflow", status: "failed", conclusion: "failure", failingJobs: jobs,
-        run: { id: 101, attempt: 2 } },
+        run: { id: 101, attempt } },
       { name: "External", url: "https://example.test/status", status: "failed", conclusion: "error", description },
     ]);
+    failCI(2);
     clock.advance(30_000);
     await daemon.renewModelTokens();
     const noticeFrame = (await supervisor.reader.next()).value!;
@@ -1198,7 +1199,6 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     assert.equal(Buffer.byteLength(inlineNotice) - 1 > maxFrameBytes, overflow);
     assert.ok(chiefReport.length < maxFrameBytes, "JSON escaping, not character count, forces overflow");
     supervisor.ack(notice.id);
-    jobLogs.clear();
     if (!overflow) {
       supervisor.socket.write(encode({ version, kind: "rerun-failed-ci", sequence: 1, taskId }));
       assert.equal((await receive(messages.reportReceipt, supervisor.reader)).status, "applied");
@@ -1207,7 +1207,15 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
       const output = (await status(paths)).stdout;
       assert.match(output, /draft \| forge Gate pending/);
       assert.match(output, /CI rerun started/);
+      // The rerun fails too, so the failure stands when Chief sends the Task back.
+      failCI(3);
+      clock.advance(30_000);
+      await daemon.renewModelTokens();
+      const repeated = await receive(messages.notice, supervisor.reader);
+      await checkEvidence(repeated.text, supervisor.spec.agentDir);
+      supervisor.ack(repeated.id);
     }
+    jobLogs.clear();
     supervisor.socket.write(encode({ version, kind: "send-back-task", sequence: overflow ? 1 : 2, taskId, instructions: "Fix CI." }));
     const receipt = await receive(messages.reportReceipt, supervisor.reader);
     assert.equal(receipt.status, "applied");
@@ -1222,7 +1230,8 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
       assert.ok(Buffer.byteLength(encode(candidate)) - 1 > maxFrameBytes);
       assert.equal(decode(messages.taskMessage, taskFrame).instructions.includes(description), false);
     }
-    assert.deepEqual(logReads, jobs.map(({ id }) => ({ repository, jobId: id })));
+    const failures = overflow ? [jobs] : [jobs, jobs];
+    assert.deepEqual(logReads, failures.flat().map(({ id }) => ({ repository, jobId: id })));
     assert.notEqual(observed.message(notice.id)?.acknowledgedAt ?? null, null);
     assert.equal(observed.events().filter(event => event.kind === "message-sent" && event.messageId === notice.id).length, 1);
 
