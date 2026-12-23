@@ -41,7 +41,9 @@ export type CIResult = CIResultRef & {
 export type CIReadResult = { commit: string; results: readonly CIResult[] } | ForgeError;
 
 export interface Forge {
+  /** Finds the open pull request for a branch. Closed ones can belong to earlier work. */
   findPullRequest(request: { repository: string; branch: string }): Promise<ForgePullRequest | null | ForgeError>;
+  readPullRequest(request: { repository: string; number: number }): Promise<ForgePullRequest | ForgeError>;
   openDraft(request: { repository: string; branch: string; baseBranch: string; title: string; body: string }):
     Promise<ForgePullRequest | ForgeError>;
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;

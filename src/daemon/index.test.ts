@@ -1248,6 +1248,112 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     }
   });
 
+async function githubFixture(t: { after(run: () => unknown): void }, workflow = false) {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, first } = await bareRepository(root);
+  const repository = "https://github.com/owner/project.git";
+  const config = join(root, "global.gitconfig");
+  process.env.GIT_CONFIG_GLOBAL = config;
+  t.after(() => { process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig; });
+  await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n`);
+  const fake = fakeForge();
+  const clock = fakeClock();
+  const wiring = { ...options(paths), clock, forge: fake.forge, host: fakeHost().host,
+    roles: new Map([["engineer", { env: {} }], ["lead", { kind: "chief" as const, env: {} }]]) };
+  const { workspace } = repositoryPaths(paths.state, repository);
+  async function deliver(daemon: Awaited<ReturnType<typeof startDaemon>>) {
+    const created = await daemon.createGoal(editGoal(repository, first, "fix/typo"));
+    assert.ok(created.ok);
+    const attempt = daemon.attempt(daemon.task(created.value.taskId)!.attemptId!)!;
+    const path = workspace(attempt.agentId);
+    if (workflow) {
+      await mkdir(join(path, ".github/workflows"), { recursive: true });
+      await writeFile(join(path, ".github/workflows/ci.yml"), "on: push\n");
+      fixtureGit(path, "add", ".github");
+    }
+    fixtureGit(path, "commit", "--allow-empty", "-m", "change");
+    const commit = fixtureGit(path, "rev-parse", "HEAD");
+    assert.ok((await daemon.reportOutcome(daemon.agent(attempt.agentId)!,
+      { attemptId: attempt.id, result: "done", summary: "Changed", commit })).ok);
+    return { ...created.value, commit, path };
+  }
+  return { ...fake, paths, source, clock, wiring, deliver };
+}
+
+test("a branch whose pull request was merged gets one new pull request, also after a lost reply and restart", async t => {
+  const { forge, pullRequests, paths, source, clock, wiring, deliver } = await githubFixture(t);
+  const daemon = await startDaemon(wiring);
+  let second: Awaited<ReturnType<typeof deliver>>;
+  try {
+    const merged = await deliver(daemon);
+    await cli(paths, "accept", merged.goalId, merged.commit);
+    pullRequests[0].open = false;
+    fixtureGit(source, "update-ref", "-d", "refs/heads/fix/typo");
+    const { openDraft } = forge;
+    forge.openDraft = async request => {
+      await openDraft(request);
+      forge.openDraft = openDraft;
+      return { error: "GitHub API reply lost" };
+    };
+    second = await deliver(daemon);
+    assert.match((await status(paths)).stdout, /Pull request: GitHub API reply lost \| retry scheduled/);
+  } finally { await daemon.close(); }
+  clock.advance(30_000);
+  const restarted = await startDaemon(wiring);
+  try {
+    assert.deepEqual(pullRequests.map(({ number, open, draft }) => ({ number, open, draft })),
+      [{ number: 1, open: false, draft: false }, { number: 2, open: true, draft: false }]);
+    const { stdout } = await status(paths);
+    assert.ok(stdout.includes(`${second.goalId}: ready`));
+    assert.ok(stdout.includes(`Pull request: ${pullRequests[1].url} | ready`));
+  } finally { await restarted.close(); }
+});
+
+for (const change of ["marking ready", "a revision"] as const) {
+  test(`a recorded pull request that the user closed is reported and not replaced by ${change}`, async t => {
+    const revision = change === "a revision";
+    const { forge, pullRequests, paths, clock, wiring, deliver } = await githubFixture(t, revision);
+    if (!revision) forge.setDraft = async () => ({ error: "GitHub API call failed" });
+    const daemon = await startDaemon(wiring);
+    let delivered: Awaited<ReturnType<typeof deliver>>;
+    try { delivered = await deliver(daemon); }
+    finally { await daemon.close(); }
+    pullRequests[0].open = false;
+    if (revision) {
+      const { taskId, path } = delivered;
+      const record = openRecord(paths.record);
+      try {
+        const kernel = createKernel(record, { ...wiring, newId: randomUUID,
+          agentDirectory: () => paths.piProfile, workspaceDirectory: () => path });
+        passStartupProbe(kernel);
+        const chief = kernel.status().agents.find(agent => agent.roleKind === "chief")!;
+        const specialist = record.agent(record.attempt(record.task(taskId)!.attemptId!)!.agentId)!;
+        assert.ok(kernel.hello(specialist).ok);
+        assert.ok(kernel.applyReport(chief, { version, kind: "send-back-task", sequence: 1, taskId, instructions: "Revise it." }).ok);
+        const dispatched = kernel.dispatch(taskId, [specialist.agentId]);
+        assert.ok(dispatched.ok);
+        fixtureGit(path, "commit", "--allow-empty", "-m", "revision");
+        assert.ok(kernel.reportOutcome(specialist, { attemptId: dispatched.value.id, result: "done", summary: "Revised",
+          commit: fixtureGit(path, "rev-parse", "HEAD") }).ok);
+      } finally { record.close(); }
+    }
+    clock.advance(30_000);
+    const restarted = await startDaemon(wiring);
+    try {
+      for (let retry = 0; retry < 2; retry++) {
+        assert.ok((await status(paths)).stdout.includes(`Pull request: ${pullRequests[0].url} was closed or merged | retry scheduled`));
+        assert.equal(pullRequests.length, 1);
+        assert.equal(pullRequests[0].body, "Changed");
+        clock.advance(30_000);
+        await restarted.renewModelTokens();
+      }
+    } finally { await restarted.close(); }
+  });
+}
+
 test("teg waive acts on a failed Gate in the prepared Record and reports rejection reasons", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));

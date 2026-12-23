@@ -51,10 +51,13 @@ export function fakeForge() {
       return { started: true };
     },
     async findPullRequest({ repository, branch }) {
-      return pullRequests.find(pr => pr.repository === repository && pr.branch === branch) ?? null;
+      return pullRequests.find(pr => pr.repository === repository && pr.branch === branch && pr.open) ?? null;
+    },
+    async readPullRequest({ repository, number }) {
+      return pullRequests.find(pr => pr.repository === repository && pr.number === number) ?? { error: "Pull request not found" };
     },
     async openDraft(request) {
-      if (pullRequests.some(pr => pr.repository === request.repository && pr.branch === request.branch)) {
+      if (pullRequests.some(pr => pr.repository === request.repository && pr.branch === request.branch && pr.open)) {
         return { error: "Pull request already exists" };
       }
       const number = pullRequests.length + 1;

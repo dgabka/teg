@@ -14,7 +14,7 @@ const pr = { number: 1347, nodeId: response.node_id, url: response.html_url,
   open: true, draft: true, body, baseBranch: "master" };
 const endpoint = "repos/octocat/Hello-World/pulls";
 const request = { repository: "https://github.com/octocat/Hello-World.git", branch: "new-topic" };
-const findArgs = ["--method", "GET", endpoint, "-f", "head=octocat:new-topic", "-f", "state=all", "-F", "per_page=2"];
+const findArgs = ["--method", "GET", endpoint, "-f", "head=octocat:new-topic", "-f", "state=open", "-F", "per_page=2"];
 
 function replay(expected: string[], result: unknown) {
   return githubForge(async args => {
@@ -36,6 +36,29 @@ test("finds an existing pull request by head on the selected GitHub host", async
   assert.deepEqual(await forge.findPullRequest({ ...request, repository: "git@forge.example:octocat/Hello-World.git" }),
     { ...pr, url });
   assert.equal(await replay(findArgs, []).findPullRequest(request), null);
+});
+
+test("only an open pull request is found among closed ones for the branch", async () => {
+  const closed = [1, 2].map(number => ({ ...response, number, node_id: `closed-${number}`, state: "closed", draft: false,
+    html_url: `https://github.com/octocat/Hello-World/pull/${number}` }));
+  // GitHub filters the list by the state parameter and returns every state for "all".
+  const listing = (...recorded: { state: string }[]) => githubForge(async args => {
+    const state = args.find(arg => arg.startsWith("state="))?.slice("state=".length);
+    return JSON.stringify(recorded.filter(entry => state === "all" || entry.state === state));
+  });
+  assert.equal(await listing(closed[0]).findPullRequest(request), null);
+  assert.equal(await listing(...closed).findPullRequest(request), null);
+  assert.deepEqual(await listing(closed[0], response, closed[1]).findPullRequest(request), pr);
+});
+
+test("reads a recorded pull request by number, also when it is closed", async () => {
+  const read = { repository: request.repository, number: 1347 };
+  const args = ["--method", "GET", `${endpoint}/1347`];
+  assert.deepEqual(await replay(args, response).readPullRequest(read), pr);
+  assert.deepEqual(await replay(args, { ...response, state: "closed", draft: false, merged: true }).readPullRequest(read),
+    { ...pr, open: false, draft: false });
+  assert.deepEqual(await replay(args, { ...response, number: 1 }).readPullRequest(read), { error: "Unexpected GitHub pull request response" });
+  assert.deepEqual(await githubForge(async () => { throw new Error("gh: HTTP 404"); }).readPullRequest(read), { error: "GitHub API call failed" });
 });
 
 test("patches only the description of the same pull request", async () => {
@@ -62,5 +85,5 @@ test("a gh failure or invalid reply is an error, not a missing pull request", as
   assert.deepEqual(await forge.findPullRequest(request), { error: "GitHub API call failed" });
   assert.deepEqual(await replay(findArgs, {}).findPullRequest(request), { error: "Unexpected GitHub pull request response" });
   assert.deepEqual(await replay(findArgs, [response, response]).findPullRequest(request),
-    { error: "Multiple GitHub pull requests match the head branch" });
+    { error: "Multiple open GitHub pull requests match the head branch" });
 });

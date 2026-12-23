@@ -118,11 +118,17 @@ export function githubForge(run = runGh): Forge {
     async findPullRequest({ repository, branch }) {
       const repo = target(repository);
       if (!repo) return invalidRepository;
-      const result = await api(repo, "GET", ["-f", `head=${repo.owner}:${branch}`, "-f", "state=all", "-F", "per_page=2"]);
+      const result = await api(repo, "GET", ["-f", `head=${repo.owner}:${branch}`, "-f", "state=open", "-F", "per_page=2"]);
       if (!result.ok) return { error: result.error };
       if (!Array.isArray(result.value)) return invalidResponse;
-      if (result.value.length > 1) return { error: "Multiple GitHub pull requests match the head branch" };
+      if (result.value.length > 1) return { error: "Multiple open GitHub pull requests match the head branch" };
       return result.value.length === 0 ? null : pullRequest(result.value[0], repo, branch);
+    },
+    async readPullRequest({ repository, number }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      const result = await api({ ...repo, endpoint: `${repo.endpoint}/${number}` }, "GET", []);
+      return result.ok ? pullRequest(result.value, repo, undefined, number) : { error: result.error };
     },
     async openDraft({ repository, branch, baseBranch, title, body }) {
       const repo = target(repository);

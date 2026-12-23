@@ -91,7 +91,9 @@ type PushEffect = PushBranch & { kind: "push-branch"; id: string; taskId: string
 type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
 type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | { superseded: true } | WorkspaceRemoval | PushResult;
 export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; taskId: string; repository: string;
-  branch: string; baseBranch: string; commit: string; title: string; body: string };
+  branch: string; baseBranch: string; commit: string; title: string; body: string;
+  /** The number of the Task's pull request, once an earlier delivery has recorded it. */
+  recorded?: number };
 export type PullRequestRef = { number: number; nodeId: string; url: string };
 export type PullRequestResult = PullRequestRef | { error: string };
 export type DraftResult = { draft: boolean } | { error: string };
@@ -690,15 +692,17 @@ export function openRecord(path: string) {
         AND (json_extract(request, '$.after') IS NULL OR (NOT EXISTS (${changingDraft}) AND EXISTS (SELECT 1 FROM git_effects previous
           WHERE previous.id = json_extract(git_effects.request, '$.after') AND json_extract(previous.result, '$.status') = 'pushed')))
         ORDER BY rowid`).all(now).map(row => JSON.parse(row.request as string) as GitEffect),
-      ...db.prepare(`SELECT request, result, stage, retry_at FROM pull_request_effects pr WHERE (retry_at IS NULL OR retry_at <= ?)
+      ...db.prepare(`SELECT request, result, stage, retry_at, (SELECT json_extract(previous.result, '$.number') FROM pull_request_effects previous
+          WHERE previous.task_id = pr.task_id AND json_extract(previous.result, '$.nodeId') IS NOT NULL
+          ORDER BY previous.rowid DESC LIMIT 1) AS recorded FROM pull_request_effects pr WHERE (retry_at IS NULL OR retry_at <= ?)
         AND ((result IS NULL AND ${firstPullRequest}) OR (json_extract(result, '$.nodeId') IS NOT NULL
           AND (stage IS NULL OR stage IN ('waiting', 'mark-ready', 'return-to-draft')))) ORDER BY rowid`).all(now).map(row => {
         const request = JSON.parse(row.request as string) as PullRequestDelivery;
-        if (row.result === null) return request;
+        if (row.result === null) return { ...request, ...(row.recorded !== null && { recorded: row.recorded as number }) };
         if (row.stage === null) return { ...request, kind: "inspect-workflows" as const };
         if (row.stage === "waiting") return { ...request, kind: "read-ci" as const, readAt: row.retry_at as number };
-        const { nodeId } = JSON.parse(row.result as string) as PullRequestRef;
-        return { ...request, kind: "set-pull-request-draft" as const, nodeId, draft: row.stage === "return-to-draft" };
+        const { number, nodeId } = JSON.parse(row.result as string) as PullRequestRef;
+        return { ...request, kind: "set-pull-request-draft" as const, number, nodeId, draft: row.stage === "return-to-draft" };
       }),
       ...db.prepare(`SELECT request, rerun FROM pull_request_effects WHERE json_extract(rerun, '$.state') = 'requested' ORDER BY rowid`)
         .all().map(row => {

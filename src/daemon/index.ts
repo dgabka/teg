@@ -225,14 +225,18 @@ function listenForUser(path: string, kernel: Kernel,
   });
 }
 
+const closed = (url: string) => ({ error: `${url} was closed or merged` });
+
 async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Promise<PullRequestResult> {
-  const { repository, branch, baseBranch, title, body } = effect;
+  const { repository, branch, baseBranch, title, body, recorded } = effect;
   const expectedDraft = (pr: { open: boolean; draft: boolean; baseBranch: string }) =>
     pr.open && pr.draft && pr.baseBranch === baseBranch;
   const conflict = { error: "Pull request is not an open draft targeting the recorded base branch" };
-  // Always look up the head again: the previous call may have created the draft before failing.
-  const existing = await forge.findPullRequest({ repository, branch });
+  // Until a pull request is recorded, look up the head again: the previous call may have created the draft before failing.
+  const existing = recorded === undefined ? await forge.findPullRequest({ repository, branch })
+    : await forge.readPullRequest({ repository, number: recorded });
   if (existing && "error" in existing) return existing;
+  if (existing && !existing.open) return closed(existing.url);
   if (existing && !expectedDraft(existing)) return conflict;
   const pr = existing === null ? await forge.openDraft({ repository, branch, baseBranch, title, body })
     : existing.body !== body ? await forge.updateDescription({ repository, number: existing.number, body }) : existing;
@@ -243,13 +247,14 @@ async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Pr
 }
 
 async function setPullRequestDraft(forge: Forge, request: {
-  repository: string; branch: string; baseBranch: string; nodeId: string; draft: boolean;
+  repository: string; number: number; baseBranch: string; nodeId: string; draft: boolean;
 }): Promise<DraftResult> {
-  const { repository, branch, baseBranch, nodeId, draft } = request;
-  const pr = await forge.findPullRequest({ repository, branch });
-  if (pr && "error" in pr) return pr;
-  if (!pr?.open || pr.nodeId !== nodeId || pr.baseBranch !== baseBranch) {
-    return { error: "Pull request no longer matches the recorded open pull request" };
+  const { repository, number, baseBranch, nodeId, draft } = request;
+  const pr = await forge.readPullRequest({ repository, number });
+  if ("error" in pr) return pr;
+  if (!pr.open) return closed(pr.url);
+  if (pr.nodeId !== nodeId || pr.baseBranch !== baseBranch) {
+    return { error: "Pull request no longer matches the recorded pull request" };
   }
   // The mutation may have succeeded before its result reached the Record.
   return pr.draft === draft ? { draft } : forge.setDraft({ repository, nodeId, draft });
