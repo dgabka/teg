@@ -30,7 +30,7 @@ Modules: `kernel` configuration, `daemon`, `protocol`, `extension`.
 
 ## Acceptance criteria
 
-- The kernel refuses to start, naming the path in the file, on: a duplicate definition or Gate name, an unknown Role, a Role of the wrong kind, a verdict or planning Role outside the staffing, a staffing maximum or review-cycle Limit below 1, an empty command, an unreadable or empty instructions file, and an unknown field.
+- The kernel refuses to start, naming the path in the file, on: a duplicate definition or Gate name, an unknown Role, a Role of the wrong kind, a verdict or planning Role outside the staffing, a staffing maximum or review-cycle Limit below 1, an empty command, an instructions file that is unreadable, empty or larger than 64 KiB, and an unknown field.
 - A definition with verdict Gates only is valid, and so is the README's M2 configuration.
 - Chief's tool returns the definitions, and says so when they do not fit.
 - Protocol fixtures pass on Node and on Bun.

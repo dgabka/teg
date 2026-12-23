@@ -12,5 +12,5 @@ Delivery must not create duplicate merge requests after a restart, and Agents sh
 
 - The kernel contains forge-specific code for GitHub, Gitea and GitLab.
 - Delivery has one shape: one merge request per Operation and repository.
-- Until a merge request is recorded, delivery adopts the open one for its branch name, so repeating delivery opens no second one. A closed one belongs to earlier work and is ignored. Once recorded, a merge request is found by its number, and one the user closed is reported, not replaced.
+- Until a merge request is recorded, delivery adopts the open one for its branch name, so repeating delivery opens no second one. A closed one belongs to earlier work and is ignored. Once recorded, a merge request is found by its number, and one the user closed is reported, not replaced. An Operation's Director can then deliver again on a new branch, which opens a new one.
 - A push states the remote commit the kernel last pushed. If the remote holds something else, delivery stops.

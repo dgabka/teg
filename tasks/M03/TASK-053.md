@@ -16,7 +16,7 @@ Modules: `protocol`, `record`, `kernel`, `extension`, `cli`.
 ## Scope
 
 - A Director tool accepts the Plan, naming the version it read. The Tasks and Milestones are recorded, and the Operation is running.
-- A Director tool returns the Plan with instructions, naming the version. The same Planner gets a new attempt in its Conversation, launched again if it was stopped.
+- A Director tool returns the Plan with instructions, naming the version. The same Planner gets a new attempt in its Conversation. If it has no Workspace in one of the Operation's repositories, a new Planner gets the Task, with the Plan and the instructions.
 - The Director can also return a planning Task whose attempt failed or was blocked.
 - `teg status` shows the Operation's Tasks by Milestone, with their keys, Roles, repositories and states. Chief's read-only tool shows the counts.
 - Excluded: starting the Tasks (TASK-054) and changing an accepted Plan (TASK-055).

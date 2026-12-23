@@ -95,7 +95,7 @@ Rationale: [ADR 0013](adr/0013-gates-run-at-milestones.md), [ADR 0014](adr/0014-
 | GATE-7 | A forge Gate passes only when every CI result for the delivered commit, or for a merge result built from it, passes. A workflow run or pipeline is one result, judged by its own conclusion or status, and other checks and commit statuses count one by one. Success and neutral pass. Pending, skipped and older results do not, and a job waiting for a deployment approval is left out. No check names are configured. |
 | GATE-11 | A repository has a forge Gate only when its delivered commit contains its forge's CI definition and that definition runs on pushes or merge requests. The Gate fails when no result arrives within one time limit, or when not every result has finished within a second. |
 | GATE-8 | After any new commit in any repository, every Gate of the Milestone must pass again at the new heads. |
-| GATE-9 | The review-cycle Limit counts per Milestone and is not reset by amending the Plan. |
+| GATE-9 | The review-cycle Limit counts the rounds of Gates at each Milestone, including rounds after failed CI, and is not reset by amending the Plan. |
 | GATE-10 | The kernel verifies and delivers exact commits from a repository that no Agent can write. |
 
 ## Delivery

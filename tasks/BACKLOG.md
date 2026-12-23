@@ -190,7 +190,7 @@ TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-ba
 
 ## M3: Plans, Milestones and Gates
 
-Planned on 2026-12-23. Scope: [ROADMAP.md](../docs/ROADMAP.md) M3.
+Planned on 2026-12-23. Revised after [M03-plan-review.md](../reviews/M03-plan-review.md). Scope: [ROADMAP.md](../docs/ROADMAP.md) M3.
 
 ### Decisions
 
@@ -201,6 +201,7 @@ Decided while planning M3, beyond what REQUIREMENTS.md and ARCHITECTURE.md recor
 - Each command Gate has a time limit in its definition, 30 minutes by default. Reaching it fails the Gate.
 - An Operation can change several repositories in M3. ROADMAP.md, REQUIREMENTS.md and ARCHITECTURE.md say how.
 - Chief can send instructions to a Director, and add a repository to a running Operation.
+- An Operation continues after a kernel restart. Its Agents count as stopped and are launched again when needed, and a Task that was running fails and can be repeated.
 - A verdict Gate carries its own instructions, so a definition can describe a review or a QA pass in general terms. Command Gates are optional.
 
 ### Planning choices
@@ -211,8 +212,14 @@ Choices within the approved design that the tickets rely on. Approving the plan 
 - Chief names an Operation's repositories at the start. Every Specialist has a Workspace in each, so a reviewer sees a change across repositories as a whole, and an Engineer keeps one Conversation. The Director has no Workspace. It reads the Plan, Gate output and findings as messages and files.
 - The Director is told about completion once per segment, and about failures and blockers at once. A notice for each Task would cost the turns that [ADR 0012](../docs/adr/0012-plan-names-roles-kernel-dispatches.md) avoids.
 - Every Agent except Chief is stopped when it has nothing to do, the Director included.
-- Moving a Workspace to a new commit never discards files. If Git refuses, a new Agent takes the Task.
-- A new commit in one repository repeats every Gate in all of them. Without a new commit, only failed Gates run again.
+- An Agent is stopped after each Task, and its Workspaces are moved only while it is stopped. No process of the Agent can then interfere, at the cost of a launch for each Task.
+- A Workspace with uncommitted or untracked files is not moved. Another Agent takes the Task, so no Task or verdict starts on leftovers.
+- While a Task waits for the Director's decision, no other Task of the Operation starts.
+- A verdict Task that ends without a verdict fails its Gate for that round. The Director can repeat failed Gates without a fix, and each repeat counts as a review cycle.
+- The Director can add Tasks to the final segment until the Operation is ready.
+- A failed model login delays an Operation's Agents and does not fail their Tasks, because only the user can repair it.
+- When a repository cannot be delivered, the Director can deliver there again, also on a new branch.
+- A new commit in one repository repeats every Gate in all of them. Without a new commit, only the Gates that have not passed run again.
 - An Operation's pull requests are marked ready together, so that none looks finished while another fails.
 - The user's commands name one commit for each repository: `teg accept GOAL COMMIT...`, `teg waive GOAL COMMIT... --gate NAME` and the new `teg raise-limit GOAL CYCLES COMMIT...`. `teg status` prints them ready to copy.
 - Outside Chief, an Agent reads issues and comments only of the repositories it works on.
@@ -226,7 +233,7 @@ Choices within the approved design that the tickets rely on. Approving the plan 
 - A Specialist escalates by reporting its Task blocked, as in M2.
 - The user learns of a stopped Milestone through `teg status` and Chief. The Teg pane and recorded requests for user-only actions are M5.
 - An Operation that cannot finish stays open until it can be cancelled in M5. A ready Operation is reopened for follow-up in M5, with WALKTHROUGH step 8.
-- A kernel restart still ends the work of running Agents, the Director included, until M6.
+- A kernel restart still ends every running Agent. Reconnecting and resuming within an attempt are M6.
 - Out of scope: Standing policies, rotation and handoff, protection of an earlier Agent's worktree entry (M4), attach, pause and cancel (M5), retries (M6), browser QA, Role grants, time and token Limits (M7).
 
 ### Test seams
@@ -236,24 +243,29 @@ M2's, with these additions. Agent integration and scenario tests use two reposit
 | Layer | Seam |
 | --- | --- |
 | Kernel logic | The fake Sandbox also gives scripted results for command Gates. |
-| Sandbox conformance | An Agent with Workspaces in two repositories ([TASK-069](M03/TASK-069.md)), and a command that attempts each forbidden access from a clean copy of a commit ([TASK-056](M03/TASK-056.md)) |
+| Sandbox conformance | An Agent with Workspaces in two repositories ([TASK-075](M03/TASK-075.md)), and a command that attempts each forbidden access from a clean copy of a commit ([TASK-056](M03/TASK-056.md)) |
 | Forge adapter | Recorded `gh` responses for issues, reviews and review comments. The manual check in TASK-068 confirms them. |
 | Agent integration and scenarios | One scripted model answers for Chief, the Director and every Specialist Role. |
 
 ### Tickets
 
-Work in the order listed. TASK-048, TASK-049, TASK-050 and TASK-056 can start now. TASK-048 changes most delivery code, TASK-049, TASK-057 and TASK-069 carry the riskiest process handling, and TASK-068 covers the whole flow. They are assigned to the escalation engineer.
+Work in the order listed. TASK-048, TASK-049, TASK-050, TASK-056 and TASK-073 can start now. TASK-048 and TASK-072 change most delivery code, TASK-049, TASK-057, TASK-073 and TASK-075 carry the riskiest process and sandbox handling, and TASK-068 covers the whole flow. They are assigned to the escalation engineer.
 
 | ID | Title | Status | Dependencies | Commit | Review |
 | --- | --- | --- | --- | --- | --- |
-| [TASK-048](M03/TASK-048.md) | Result and delivery belong to a Goal's work, not to its Task | ready | none | | |
+| [TASK-048](M03/TASK-048.md) | Repositories and results belong to a Goal's work, not to its Task | ready | none | | |
+| [TASK-072](M03/TASK-072.md) | Branches and delivery belong to a Goal's work, not to its Task | ready | TASK-048 | | |
 | [TASK-049](M03/TASK-049.md) | An Agent with nothing to do is stopped, and new work resumes its Conversation | ready | none | | |
+| [TASK-078](M03/TASK-078.md) | An attempt whose Agent settles without a report has failed | ready | TASK-049 | | |
 | [TASK-050](M03/TASK-050.md) | Configuration declares Director Roles and Operation definitions | ready | none | | |
 | [TASK-051](M03/TASK-051.md) | Chief starts an Operation, and its Director receives it | ready | TASK-048, TASK-049, TASK-050 | | |
-| [TASK-069](M03/TASK-069.md) | The Planner starts with a Workspace in every repository of the Operation | ready | TASK-051 | | |
-| [TASK-052](M03/TASK-052.md) | A Planner submits a Plan that the kernel validates | ready | TASK-069 | | |
+| [TASK-077](M03/TASK-077.md) | A failed launch is retried while its Operation waits, and Chief is told | ready | TASK-051 | | |
+| [TASK-069](M03/TASK-069.md) | The Planner starts on an Operation's planning Task | ready | TASK-051, TASK-078 | | |
+| [TASK-075](M03/TASK-075.md) | A Specialist has a Workspace in every repository of its Operation | ready | TASK-069 | | |
+| [TASK-052](M03/TASK-052.md) | A Planner submits a Plan that the kernel validates | ready | TASK-075 | | |
 | [TASK-053](M03/TASK-053.md) | The Director accepts a Plan or sends it back to the Planner | ready | TASK-052 | | |
-| [TASK-054](M03/TASK-054.md) | One Engineer works through the Plan's Tasks | ready | TASK-053 | | |
+| [TASK-073](M03/TASK-073.md) | The kernel moves a Workspace to a commit without losing work | ready | none | | |
+| [TASK-054](M03/TASK-054.md) | One Engineer works through the Plan's Tasks | ready | TASK-053, TASK-073 | | |
 | [TASK-055](M03/TASK-055.md) | The Director amends an accepted Plan | ready | TASK-054 | | |
 | [TASK-056](M03/TASK-056.md) | The kernel runs a command on a clean copy of a commit, without credentials | ready | none | | |
 | [TASK-057](M03/TASK-057.md) | Command Gates decide whether a Milestone passes | ready | TASK-054, TASK-056 | | |
@@ -261,21 +273,23 @@ Work in the order listed. TASK-048, TASK-049, TASK-050 and TASK-056 can start no
 | [TASK-059](M03/TASK-059.md) | Verdict Gates are decided by an Agent that wrote none of the work | ready | TASK-058 | | |
 | [TASK-060](M03/TASK-060.md) | The review-cycle Limit stops a Milestone until the user raises it | ready | TASK-058 | | |
 | [TASK-061](M03/TASK-061.md) | The user waives a failed command or verdict Gate | ready | TASK-059, TASK-060 | | |
-| [TASK-062](M03/TASK-062.md) | An Operation's verified results are delivered together | ready | TASK-057 | | |
-| [TASK-070](M03/TASK-070.md) | The user accepts an Operation | ready | TASK-062 | | |
-| [TASK-063](M03/TASK-063.md) | After failed CI, a fix passes every Gate again before it is pushed | ready | TASK-058, TASK-062 | | |
+| [TASK-062](M03/TASK-062.md) | An Operation delivers its verified result in each repository | ready | TASK-057, TASK-072 | | |
+| [TASK-074](M03/TASK-074.md) | An Operation's pull requests become ready together, and one that is stuck has a way on | ready | TASK-062 | | |
+| [TASK-063](M03/TASK-063.md) | After failed CI, a fix passes every Gate again before it is pushed | ready | TASK-060, TASK-074 | | |
+| [TASK-070](M03/TASK-070.md) | The user accepts an Operation | ready | TASK-059, TASK-063 | | |
 | [TASK-064](M03/TASK-064.md) | A Director waives the forge Gate where the user's definition allows it | ready | TASK-063 | | |
-| [TASK-065](M03/TASK-065.md) | Chief composes an Operation definition when none fits | ready | TASK-051 | | |
+| [TASK-065](M03/TASK-065.md) | Chief composes an Operation definition when none fits | ready | TASK-057, TASK-064 | | |
 | [TASK-066](M03/TASK-066.md) | Chief answers the Director of an Operation | ready | TASK-051 | | |
-| [TASK-071](M03/TASK-071.md) | Chief adds a repository to a running Operation | ready | TASK-059, TASK-066 | | |
+| [TASK-071](M03/TASK-071.md) | Chief adds a repository to a running Operation | ready | TASK-059, TASK-063, TASK-066 | | |
 | [TASK-067](M03/TASK-067.md) | Agents read issues and review comments through the kernel | ready | TASK-051 | | |
-| [TASK-068](M03/TASK-068.md) | Run M3 end to end | ready | TASK-060, TASK-061, TASK-064, TASK-065, TASK-066, TASK-067, TASK-070, TASK-071 | | |
+| [TASK-076](M03/TASK-076.md) | An Operation continues after a kernel restart | ready | TASK-059, TASK-077, TASK-078 | | |
+| [TASK-068](M03/TASK-068.md) | Run M3 end to end | ready | TASK-061, TASK-065, TASK-067, TASK-070, TASK-071, TASK-076 | | |
 
 ### Coverage
 
 | Requirement or contract | Tickets |
 | --- | --- |
-| GOV-1 | TASK-051 to TASK-053, TASK-055, TASK-057 to TASK-064, TASK-070 |
+| GOV-1 | TASK-051 to TASK-053, TASK-055, TASK-057 to TASK-064, TASK-070, TASK-074 |
 | GOV-2 | TASK-050, TASK-051, TASK-065 |
 | GOV-5 except grants in Standing policies | TASK-060, TASK-061, TASK-064 |
 | GOV-6 for other waivers and loosened Limits | TASK-060, TASK-061 |
@@ -283,25 +297,29 @@ Work in the order listed. TASK-048, TASK-049, TASK-050 and TASK-056 can start no
 | GOV-6, GOV-7 for accepting an Operation | TASK-070 |
 | EXE-1 | TASK-054 |
 | EXE-4 | TASK-049 |
-| EXE-5, ISO-1 and ISO-6 for several repositories | TASK-069, TASK-071 |
+| EXE-5, ISO-1 and ISO-6 for several repositories | TASK-075, TASK-071 |
 | EXE-6 for an Operation | TASK-054 |
 | EXE-7 | TASK-052 |
 | EXE-8 | TASK-054 |
 | EXE-9 for Tasks without a running attempt | TASK-055 |
-| EXE-10 for the Director | TASK-054 |
+| EXE-10 for the Director | TASK-054, TASK-069, TASK-077, TASK-078 |
 | GATE-1 | TASK-057 |
 | GATE-2 | TASK-052, TASK-057 |
 | GATE-3 | TASK-054, TASK-057 to TASK-059 |
-| GATE-4 | TASK-057, TASK-059 |
+| GATE-4 | TASK-057, TASK-059, TASK-073 |
 | GATE-5 | TASK-059 |
 | GATE-6 | TASK-056 |
 | GATE-8 | TASK-058, TASK-063 |
 | GATE-9 | TASK-060 |
 | GATE-10 for verification | TASK-056, TASK-057, TASK-062 |
-| DLV-1, DLV-4 for Operations and several repositories | TASK-048, TASK-062, TASK-063 |
+| DLV-1, DLV-4 for Operations and several repositories | TASK-062, TASK-063, TASK-074 |
+| DLV-3, DLV-7, DLV-9 for Operations | TASK-062 |
+| DLV-8 for Operations | TASK-074 |
+| DLV-10 for Operations | TASK-054, TASK-062 |
 | DLV-5 for issues and review comments | TASK-067 |
-| LIM-1, LIM-3 for review cycles | TASK-060 |
+| LIM-1, LIM-3 for review cycles | TASK-060, TASK-063 |
+| An Operation continues after a kernel restart | TASK-076, TASK-068 |
 | WALKTHROUGH step 2 | TASK-052, TASK-053, TASK-068 |
 | WALKTHROUGH step 5 | TASK-057 to TASK-059, TASK-068 |
-| WALKTHROUGH step 7 | TASK-062, TASK-063, TASK-068 |
+| WALKTHROUGH step 7 | TASK-062, TASK-063, TASK-068, TASK-074 |
 | Exit: scenario, manual GitHub check and manual run with a real model | TASK-068 |

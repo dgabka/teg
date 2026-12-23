@@ -16,9 +16,9 @@ Modules: `protocol`, `record`, `kernel`, `daemon`, `cli`.
 ## Scope
 
 - `teg waive GOAL COMMIT... --gate NAME`, with the Gate's name from the definition and the Milestone's head in each repository, in any order. Without `--gate` it waives the forge Gate of one delivered commit, as before.
-- Accepted only when the commits are the heads of the current Milestone, its round has ended and the Gate failed there.
+- Accepted only when the commits are the heads of the current Milestone, its round has ended and the Gate failed there, with or without a verdict.
 - The waiver is recorded with the user as its author, and its time. It holds for that Gate at those commits only.
-- When every Gate at the heads has passed or been waived, the Milestone passes. The Director is told.
+- When every Gate at the heads has passed or been waived and no Task of the segment is open, the Milestone passes. The Director is told.
 - A waiver also applies at a Milestone that the review-cycle Limit has stopped.
 - `teg status` prints the command for each failed Gate, and shows a waiver in place of the failure.
 

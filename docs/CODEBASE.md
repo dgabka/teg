@@ -47,7 +47,7 @@ Two consequences matter most. The kernel can be tested with no Rex, sandbox, Git
 
 ## Commands and effects
 
-Every change to the Record is a **command**. Every action outside the kernel is an **effect**, except the read-only repository identification preflight for Goal creation. Git mutations remain effects.
+Every change to the Record is a **command**. Every action outside the kernel is an **effect**, except a read that an Agent's command needs before it can be answered. There are three: identifying a repository that Chief names, checking whether a branch exists at the remote before an Operation is delivered, and reading an issue or pull request. The daemon performs the read outside the effect queue and passes the result to the command. Anything that changes the outside world remains an effect.
 
 The daemon calls `Git.identify()` before the command and passes the resolved repository and source to the kernel. The command checks branch uniqueness and creates the Goal and Task in one transaction. Checkout preparation uses the recorded identity.
 

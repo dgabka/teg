@@ -9,25 +9,26 @@ The kernel stops a Specialist that has finished and closes its block. A send-bac
 
 ## Context
 
-Implements: EXE-4. ARCHITECTURE "Agents": a stopped Agent's Conversation stays on disk, and a relaunch reuses the stored launch specification. HOST-4: one live process per Conversation. Pi emits `agent_settled` when it will not continue by itself. The kernel can already launch an existing Agent with a higher launch number, as it does for Chief.
+Implements: EXE-4. ARCHITECTURE "Agents": a relaunch reuses the stored launch specification. HOST-4: one live process per Conversation. Pi emits `agent_settled` when it will not continue by itself. An acknowledged message is on disk, but the model may not have answered it yet.
 
 Modules: `protocol`, `extension`, `kernel`, `record`, `daemon`.
 
 ## Scope
 
-- The extension tells the kernel when Pi has settled.
-- The kernel stops an Agent other than Chief once Pi has settled and the Agent has no running attempt, no ready Task and no unacknowledged message. An attempt runs until its commit is accepted or rejected.
-- Stopping closes the block. The Agent counts as stopped once its launcher has disconnected, as in retirement.
-- A message for a stopped Agent, or a Task that must go to it, launches it again. One that arrives during the stop waits for it to finish.
-- Excluded: relaunching a lost process and reconnecting after a kernel restart (M6), and stopping a running attempt (M5).
+- The extension reports that Pi has settled only after it has acknowledged every message it received and Pi has settled after the last of them. The report says whether the run ended in an error.
+- When the kernel sends a message, an earlier report no longer counts.
+- The kernel stops an Agent other than Chief once it has settled, has no running attempt and has no message to deliver or acknowledge. An attempt runs until its commit is accepted or rejected.
+- Stopping closes the block. The Agent is stopped once its launcher has disconnected.
+- A message or a Task for a stopped Agent launches it again. One that arrives during the stop waits for it to finish.
+- Excluded: a failed launch (TASK-077), an attempt without a report (TASK-078), a lost process (M6), and stopping a running attempt (M5).
 
 ## Acceptance criteria
 
-- Agent integration: after its report the Specialist's block closes and status shows it stopped. After a send-back, the model request holds the earlier Conversation and the new instructions, and a second commit is accepted.
-- Kernel logic: an Agent is not stopped while its commit is being copied. A message stored during a stop is delivered once, by the next launch.
-- Chief is never stopped. The M2 scenario now finds the Specialist's block closed before acceptance.
-- `teg accept` retires a stopped Agent and removes its Workspace.
+- Agent integration: after its report the Specialist's block closes. After a send-back, the model request holds the earlier Conversation and the new instructions, and a second commit is accepted.
+- An Agent without an attempt gets a message. It is not stopped before a slow answer ends, and is stopped after an immediate one.
+- Kernel logic: an Agent is not stopped while its commit is copied. A message stored during a stop is delivered once.
+- The M2 scenario finds the Specialist's block closed before acceptance. Chief is never stopped. `teg accept` retires a stopped Agent.
 
 ## Validation
 
-Kernel-logic and protocol tests; Agent integration test on Linux.
+Kernel-logic, protocol and extension tests; Agent integration test on Linux.

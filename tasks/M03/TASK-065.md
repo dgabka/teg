@@ -1,7 +1,7 @@
 # TASK-065: Chief composes an Operation definition when none fits
 
 Status: ready
-Dependencies: TASK-051
+Dependencies: TASK-057, TASK-064
 
 ## Objective
 
@@ -15,7 +15,7 @@ Modules: `protocol`, `kernel`, `extension`, `cli`.
 
 ## Scope
 
-- Chief's tool from TASK-051 takes either the name of a configured definition or a composed one, with the fields of TASK-050 except the name. Chief writes a verdict Gate's instructions as text.
+- Chief's tool from TASK-051 takes either the name of a configured definition or a composed one, with the fields of a configured one except the name, a command Gate's time limit included. Chief writes a verdict Gate's instructions as text.
 - The checks of TASK-050 apply. A rejection names the field at fault, so that Chief can correct it.
 - The Operation stores the composed definition as its copy, marked as composed. It is not added to the configuration.
 - A composed definition cannot carry the grant to waive the forge Gate.

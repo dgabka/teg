@@ -1,35 +1,36 @@
-# TASK-069: The Planner starts with a Workspace in every repository of the Operation
+# TASK-069: The Planner starts on an Operation's planning Task
 
 Status: ready
-Dependencies: TASK-051
+Dependencies: TASK-051, TASK-078
 
 ## Objective
 
-When the Operation's checkouts are ready, the kernel gives the planning Role a Task. Its Agent runs in one sandbox with a Workspace in each repository.
+When the Operation's checkout is ready, the kernel gives the planning Role a Task and launches its Agent in a Workspace. A failed or blocked outcome reaches the Director.
 
 ## Context
 
-Implements: EXE-5 for several repositories, and ISO-1 and ISO-6 for them. ARCHITECTURE "Agents": the launch specification holds the Agent's Workspaces and is fixed at first launch. Today it holds one Workspace, which is also Pi's working directory, where Pi finds the repository's `AGENTS.md`.
+Implements: EXE-1 and EXE-10 for the planning Task. ARCHITECTURE step 2, and "Repositories": the Workspace branch is `teg/<operation>/<agent>`. GLOSSARY "Supervisor". Until now every Task belongs to Chief, and its Workspace branch is named after the Task.
 
-Modules: `protocol`, `record`, `kernel`, `adapters/sandbox`, `launcher`, `daemon`, `extension`.
+Modules: `record`, `kernel`, `daemon`, `cli`.
 
 ## Scope
 
-- The kernel creates the planning Task with Chief's instructions and the staffing. The Director supervises it and gets its failed or blocked outcome.
-- Every Specialist of an Operation is launched with a Workspace in each of its repositories, on the branch `teg/<operation>/<agent>`. The block is created once all of them exist.
-- The sandbox lets the Agent write to these Workspaces and their Git directories. The hooks, configuration and identities of each stay read-only.
-- The Task message lists each repository with its Workspace.
-- With one repository Pi starts in its Workspace, as now. With several it starts in the private directory, and the message tells the Agent to read each Workspace's `AGENTS.md`.
-- Excluded: submitting a Plan (TASK-052).
+- The kernel creates the planning Task with Chief's instructions and the staffing. The Director supervises it.
+- Its Agent belongs to the Operation and never gets a Task outside it. Its Workspace is at the start commit, on the Operation's branch for that Agent.
+- The Task message asks the Agent to leave nothing uncommitted or untracked behind.
+- A failed or blocked outcome, with its summary, reaches the Director and not Chief.
+- `done` is refused for a planning Task. TASK-052 adds the Plan that completes it.
+- `teg status` shows the Task under its Operation.
+- An Operation with several repositories waits for TASK-075.
 
 ## Acceptance criteria
 
-- Agent integration: with two repositories, the Planner reads both Workspaces at their start commits, and its blocked report reaches the Director.
-- Sandbox conformance: the Agent commits in both Workspaces. Writing hooks or configuration fails in both, and so does writing to the Workspace of another Agent.
-- Commits in each Workspace carry that repository's identity.
-- Stopping the kernel after the first Workspace is created leads to one block with both.
-- A Task that Chief manages launches as before.
+- Agent integration: the Planner reads the repository at its start commit and reports the Task blocked. The report appears in the Director's Conversation, and both Agents are then stopped.
+- Kernel logic: Chief cannot send the planning Task back, and gets no notice about it.
+- An idle Agent of the same Role from another Goal is not used.
+- A failed checkout starts no planning Task.
+- Stopping the kernel after the Workspace is created leads to one Agent and one block.
 
 ## Validation
 
-Kernel-logic and protocol tests; sandbox conformance and Agent integration tests on Linux.
+Kernel-logic and command tests; Agent integration test on Linux.

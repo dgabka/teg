@@ -99,7 +99,7 @@ Agents act only through tools that the extension provides. Each tool is one type
 | Role kind | Commands |
 | --- | --- |
 | Chief | Create a Goal, start an Operation, compose an Operation definition, send instructions to a Director, add a repository to an Operation, create a Task outside an Operation, send such a Task back to its Agent, rerun failed CI jobs, waive the forge Gate where a Standing policy allows it, request a user-only action, write and search Memory, query the Record. |
-| Director | Accept or amend a Plan, rerun failed CI jobs, waive the forge Gate where its Operation definition or a Standing policy allows it, report the Operation's outcome, escalate. |
+| Director | Accept or amend a Plan, repeat failed Gates, deliver again in one repository, rerun failed CI jobs, waive the forge Gate where its Operation definition or a Standing policy allows it, report the Operation's outcome, escalate. |
 | Specialist | Report a Task outcome, submit a Plan, report a verdict, escalate. |
 
 An outcome names the attempt, the result (done, failed or blocked), a short summary and, for code, the commit. The kernel rejects an outcome from a stopped attempt, and one from a Workspace with uncommitted changes. It puts a concise notice in the Supervisor's inbox. Details stay in the Record and are read on demand.
@@ -114,11 +114,11 @@ Pausing, cancelling or reassigning a Task takes effect only once its Agent has s
 
 ## An Operation from start to finish
 
-1. Chief starts an Operation from an Operation definition and names the repositories it can change. Chief can add one later, until the final Milestone has passed. The kernel checks it against the Standing policies and appoints a Director.
+1. Chief starts an Operation from an Operation definition and names the repositories it can change. Chief can add another until the Operation is ready. The kernel checks it against the Standing policies and appoints a Director.
 2. A Planner submits a Plan. Each Task names its Role, at most one repository and its dependencies. Milestones cut the Plan into ordered segments. The kernel validates the Plan, and the Director accepts it or asks for changes.
 3. Within the current segment, the kernel dispatches each Task whose dependencies are done, starting the Agent's Workspaces at the Operation's current result commits.
 4. The Agent reports the Task done at a commit. If that commit builds directly on the current result commit in its repository, the kernel accepts it. Otherwise it sends the Agent back to update and resolve.
-5. When a segment's Tasks are done, its Milestone is reached. The kernel runs the command Gates and creates verdict Tasks. If a Gate fails, the Director adds fix Tasks to the same segment, and then every Gate must pass again at the new commits. The next segment starts only when all Gates pass.
+5. When a segment's Tasks are done, its Milestone is reached. The kernel runs the command Gates and creates verdict Tasks. If a Gate fails, the Director adds fix Tasks to the same segment, and then every Gate must pass again at the new commits. It can also repeat the failed Gates without a fix. The next segment starts only when all Gates pass and no Task of the segment is open.
 6. After the final Milestone the kernel pushes the accepted commit in each repository that changed and opens a draft merge request there. It reads CI for those commits. On a failure the Director adds fix Tasks, which go back to step 5, reruns the failed jobs or asks for a waiver.
 7. When every Gate has passed or been waived for the delivered commits, the kernel marks the merge requests ready, the Goal becomes ready and the Teg pane offers acceptance.
 
@@ -130,7 +130,7 @@ For each repository Teg keeps two things:
 
 | | Written by | Purpose |
 | --- | --- | --- |
-| Checkout with worktrees | Agents and the kernel | Each Workspace is a worktree on the branch `teg/<operation>/<agent>`, which never leaves Teg's checkout. Every Specialist of an Operation has a Workspace in each of its repositories. |
+| Checkout with worktrees | Agents and the kernel | Each Workspace is a worktree on the branch `teg/<operation>/<agent>`, which never leaves Teg's checkout. A Specialist of an Operation has a Workspace in each repository that the Operation had when the Agent was launched. |
 | Kernel repository | The kernel only | Holds every accepted commit. The result of an Operation is one commit for each of its repositories, recorded here. |
 
 Accepting a Task's commits is one step that can be repeated safely. The kernel records its intent, copies the commits into the kernel repository, checks that they build directly on the current result commit, and records the new result commit together with the Task's completion. A crash at any point leaves either the old result or the new one. Dependent Tasks are released only after that record.
@@ -148,7 +148,7 @@ In each repository of the Operation, a Milestone has a base, the result commit w
 | Kind | How it is evaluated |
 | --- | --- |
 | Command | The kernel exports the head from the kernel repository into an empty directory and runs the command there in a sandbox with no credentials. Exit code 0 passes. The Gate runs in the repository it names, or in every one if it names none. |
-| Verdict | An Agent examines the range from base to head in every repository, following the Gate's own instructions, and accepts or rejects it. It must have written no commit in these ranges. After a fix the same Agent can be resumed, and its new verdict covers the whole ranges. |
+| Verdict | An Agent examines the range from base to head in every repository, following the Gate's own instructions, and accepts or rejects it. It must have written no commit in these ranges, and starts in Workspaces without uncommitted or untracked files. If it ends without a verdict, the Gate fails. After a fix the same Agent can be resumed, and its new verdict covers the whole ranges. |
 | Forge | Applies when the delivered commit contains its forge's CI definition and that definition runs on pushes or merge requests: a workflow under `.github/workflows/` on GitHub, `.gitlab-ci.yml` on GitLab. Once the draft merge request is open, the kernel reads the results for the delivered commit, or for a merge result built from it, until it marks the merge request ready. A workflow run or pipeline counts as one result, judged by its own conclusion or status, so jobs the forge lets fail and optional manual jobs do not count against it. Other checks and commit statuses count one by one. Success and neutral pass. Pending, skipped and older results do not, and a job waiting for a deployment approval is left out. No check names are configured. |
 
 Every Gate must hold at the same heads. The only alternative is a waiver: from the user, or for the forge Gate from a Supervisor that the user's Operation definition or Standing policy allows to waive it.

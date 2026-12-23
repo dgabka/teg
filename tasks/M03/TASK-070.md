@@ -1,7 +1,7 @@
 # TASK-070: The user accepts an Operation
 
 Status: ready
-Dependencies: TASK-062
+Dependencies: TASK-059, TASK-063
 
 ## Objective
 
