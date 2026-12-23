@@ -1,36 +1,85 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { encode, maxFrameBytes, version } from "../../protocol/index.ts";
-import type { ForgeGateFailure, Notice, TaskMessage } from "../../protocol/index.ts";
-import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, Tx } from "../../record/index.ts";
+import type { ForgeGateFailure, Notice, RerunFailedCI, TaskMessage } from "../../protocol/index.ts";
+import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx } from "../../record/index.ts";
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
+
+export function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
+  const task = tx.task(taskId);
+  const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
+  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done" &&
+    attempt.reported?.commit === commit && tx.goalForTask(taskId)?.state === "open" && tx.latestPush(taskId)?.request.id === id;
+}
+
+export function rerunFailedCI(tx: Tx, { taskId }: RerunFailedCI, options: KernelOptions) {
+  const push = tx.latestPush(taskId);
+  const delivery = push && tx.pullRequestEffect(push.request.id);
+  if (!delivery || delivery.stage !== "draft" || delivery.ci?.state !== "failed" || !delivery.ci.failedRuns?.length ||
+    delivery.rerun?.state === "requested" || !currentDelivery(tx, delivery.request)) return reject("ci-not-rerunnable");
+  tx.setForgeRerun(delivery.request.id, { state: "requested", rerunId: options.newId(), runs: delivery.ci.failedRuns });
+  return ok(undefined);
+}
+
+export function ciRerunFinished(tx: Tx, id: string, rerunId: string, results: readonly RerunResult[], options: KernelOptions) {
+  const delivery = tx.pullRequestEffect(id);
+  if (!delivery) return reject("invalid-message");
+  const { ci, rerun } = delivery;
+  if (rerun?.state !== "requested" || rerun.rerunId !== rerunId) return ok(undefined);
+  if (ci?.state !== "failed" || results.length !== rerun.runs.length) return reject("invalid-message");
+  const errors = results.flatMap((result, index) => "error" in result ? [`Run ${rerun.runs[index].id}: ${result.error}`] : []);
+  const runs = rerun.runs.filter((_, index) => !("error" in results[index]));
+  if (runs.length === 0) {
+    tx.setForgeRerun(id, { state: "refused", error: errors.join("; ") });
+  } else {
+    const at = options.clock.now();
+    const replacedRuns = [...new Map([...(ci.replacedRuns ?? []), ...runs].map(run => [run.id, run])).values()];
+    tx.setForgeRerun(id, { state: "started", at, ...(errors.length && { error: errors.join("; ") }) });
+    tx.setForgeGate(id, { state: "pending", replacedRuns }, "waiting", at);
+    tx.appendEvent({ kind: "forge-gate-pending", taskId: delivery.request.taskId, at });
+  }
+  return ok(undefined);
+}
 
 export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIReadResult, options: KernelOptions) {
   const delivery = tx.pullRequestEffect(id);
   if (!delivery) return reject("invalid-message");
   // A replay, or a read overtaken by a send-back, has no new evidence.
   if (delivery.stage !== "waiting" || readAt !== delivery.retryAt) return ok(undefined);
-  const { ci, deliveredAt, request: { taskId, commit } } = delivery;
-  if (deliveredAt === null || (ci?.state !== "waiting" && ci?.state !== "pending")) {
+  const { ci, rerun, request: { taskId, commit } } = delivery;
+  const startedAt = rerun?.state === "started" ? rerun.at : delivery.deliveredAt;
+  if (startedAt === null || (ci?.state !== "waiting" && ci?.state !== "pending")) {
     throw new Error("Waiting forge Gate has no recorded delivery");
   }
   const at = Math.max(readAt, options.clock.now());
   const { firstResultTimeoutMs, completionTimeoutMs } = { ...forgeGateDefaults, ...options.forgeGate };
-  const results = "error" in reply || reply.commit !== commit ? [] : reply.results;
+  const replacedRuns = ci.state === "pending" ? ci.replacedRuns : undefined;
+  const previousAttempts = new Map(replacedRuns?.map(run => [run.id, run.attempt]));
+  const observed = new Set<number>();
+  const results = "error" in reply || reply.commit !== commit ? [] : reply.results.filter(({ run }) => {
+    if (!run) return true;
+    const previous = previousAttempts.get(run.id);
+    if (previous === undefined) return true;
+    if (run.attempt <= previous) return false;
+    observed.add(run.id);
+    return true;
+  });
   const seenResults = ci.state === "pending" || results.length > 0;
   const failed = results.filter(result => result.status === "failed");
-  const incomplete = results.length === 0 || results.some(result => result.status === "pending");
+  const incomplete = observed.size < previousAttempts.size || results.length === 0 || results.some(result => result.status === "pending");
   let reason: ForgeGateFailure["reason"] | undefined;
   if (!incomplete && failed.length) reason = "ci-failed";
-  else if (!seenResults && at - deliveredAt >= firstResultTimeoutMs) reason = "first-result-timeout";
-  else if (incomplete && at - deliveredAt >= completionTimeoutMs) reason = "completion-timeout";
+  else if (!seenResults && at - startedAt >= firstResultTimeoutMs) reason = "first-result-timeout";
+  else if (incomplete && at - startedAt >= completionTimeoutMs) reason = "completion-timeout";
   if (reason) {
     const attemptId = tx.task(taskId)?.attemptId;
     if (!attemptId || !delivery.result || "error" in delivery.result) throw new Error("Failed forge Gate has no delivered attempt");
-    tx.setForgeGate(id, { state: "failed", failure: { reason, results: failed.map(({ name, url }) => ({ name, url })) } }, "draft", null);
+    const failedRuns = [...new Map(failed.flatMap(({ run }) => run ? [[run.id, run] as const] : [])).values()];
+    tx.setForgeGate(id, { state: "failed", failure: { reason, results: failed.map(({ name, url }) => ({ name, url })) },
+      failedRuns, replacedRuns }, "draft", null);
     tx.appendEvent({ kind: "forge-gate-failed", taskId, at });
     tx.requestForgeLogs({ kind: "fetch-forge-logs", id: options.newId(), taskId, attemptId, repository: delivery.request.repository,
       pullRequest: delivery.result, reason, jobIds: [...new Set(failed.flatMap(result => result.failingJobs?.map(job => job.id) ?? []))],
@@ -47,9 +96,9 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
     tx.setForgeGate(id, { state: "passed", results: passing }, "mark-ready", null);
     tx.appendEvent({ kind: "forge-gate-passed", taskId, at });
   } else {
-    const nextReadAt = Math.min(at + 30_000, !seenResults ? deliveredAt + firstResultTimeoutMs :
-      incomplete ? deliveredAt + completionTimeoutMs : Infinity);
-    tx.setForgeGate(id, seenResults ? { state: "pending", previousPass: passing } : { state: "waiting" }, "waiting", nextReadAt);
+    const nextReadAt = Math.min(at + 30_000, !seenResults ? startedAt + firstResultTimeoutMs :
+      incomplete ? startedAt + completionTimeoutMs : Infinity);
+    tx.setForgeGate(id, seenResults ? { state: "pending", previousPass: passing, replacedRuns } : { state: "waiting" }, "waiting", nextReadAt);
     if (seenResults && ci.state === "waiting") tx.appendEvent({ kind: "forge-gate-pending", taskId, at });
   }
   return ok(undefined);

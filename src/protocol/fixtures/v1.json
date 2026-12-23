@@ -49,6 +49,8 @@
   { "schema": "chiefSendBackTask", "line": "{\"version\":1,\"kind\":\"send-back-task\",\"sequence\":2,\"taskId\":\"task-1\",\"instructions\":\"Update the tests\"}", "valid": true },
   { "schema": "chiefSendBackTask", "line": "{\"version\":1,\"kind\":\"send-back-task\",\"taskId\":\"task-1\",\"instructions\":\"Update the tests\"}", "valid": false },
   { "schema": "chiefSendBackTask", "line": "{\"version\":1,\"kind\":\"send-back-task\",\"sequence\":2,\"taskId\":\"task-1\",\"instructions\":\"Update the tests\",\"agentId\":\"other\"}", "valid": false },
+  { "schema": "chiefRerunFailedCI", "line": "{\"version\":1,\"kind\":\"rerun-failed-ci\",\"sequence\":3,\"taskId\":\"task-1\"}", "valid": true },
+  { "schema": "chiefRerunFailedCI", "line": "{\"version\":1,\"kind\":\"rerun-failed-ci\",\"sequence\":3,\"taskId\":\"task-1\",\"runId\":101}", "valid": false },
   { "schema": "listGoals", "line": "{\"version\":1,\"kind\":\"list-goals\"}", "valid": true },
   { "schema": "goalsReply", "line": "{\"version\":1,\"kind\":\"goals-reply\",\"roles\":[\"engineer\"],\"goals\":[],\"truncated\":false}", "valid": true },
   { "schema": "reportReceipt", "line": "{\"version\":1,\"kind\":\"report-receipt\",\"sequence\":1,\"status\":\"applied\",\"result\":{\"goalId\":\"g1\",\"taskId\":\"t1\"}}", "valid": true },

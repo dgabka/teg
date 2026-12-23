@@ -30,6 +30,7 @@ const response = Type.Object({
   head: Type.Object({ ref: Type.String(), repo: Type.Object({ full_name: Type.String() }) }),
 });
 const invalidResponse = { error: "Unexpected GitHub pull request response" };
+const apiVersion = ["-H", "X-GitHub-Api-Version: 2022-11-28"];
 
 export function githubForge(run = runGh): Forge {
   async function api({ host, endpoint }: NonNullable<ReturnType<typeof target>>, method: string, fields: string[],
@@ -61,10 +62,38 @@ export function githubForge(run = runGh): Forge {
       try {
         const log = await run(["api", ...(repo.host === "github.com" ? [] : ["--hostname", repo.host]),
           "--method", "GET", `repos/${repo.slug}/actions/jobs/${jobId}/logs`,
-          "--allow-escape-sequences", "-H", "X-GitHub-Api-Version: 2022-11-28"]);
+          "--allow-escape-sequences", ...apiVersion]);
         return { tail: log.split("\n").slice(log.endsWith("\n") ? -201 : -200).join("\n") };
       } catch {
         return { error: "GitHub job log unavailable" };
+      }
+    },
+    async rerunFailedJobs({ repository, commit, run: { id, attempt } }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(attempt) || attempt < 1) {
+        return { error: "Invalid GitHub run or attempt ID" };
+      }
+      const endpoint = `repos/${repo.slug}/actions/runs/${id}`;
+      const schema = Type.Object({ id: Type.Literal(id), head_sha: Type.Literal(commit),
+        run_attempt: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) });
+      const latestAttempt = async () => {
+        const reply = await api({ ...repo, endpoint }, "GET", apiVersion, invalidCI);
+        if (!reply.ok) return { error: reply.error };
+        return Value.Check(schema, reply.value) ? { attempt: reply.value.run_attempt } : invalidCI;
+      };
+      const latest = await latestAttempt();
+      if ("error" in latest) return latest;
+      if (latest.attempt > attempt) return { started: true };
+      if (latest.attempt < attempt) return { error: "GitHub run attempt does not match the recorded failure" };
+      try {
+        await run(["api", ...(repo.host === "github.com" ? [] : ["--hostname", repo.host]),
+          "--method", "POST", `${endpoint}/rerun-failed-jobs`, ...apiVersion]);
+        return { started: true };
+      } catch {
+        // A concurrent rerun or a lost response may have advanced the attempt.
+        const after = await latestAttempt();
+        return "attempt" in after && after.attempt > attempt ? { started: true } : { error: "GitHub refused to rerun failed jobs" };
       }
     },
     async readCI({ repository, commit }) {
@@ -72,7 +101,7 @@ export function githubForge(run = runGh): Forge {
       if (!repo) return invalidRepository;
       if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) return { error: "Invalid GitHub commit ID" };
       return readGitHubCI(repo, commit, path => api({ ...repo, endpoint: `repos/${repo.slug}/${path}` }, "GET",
-        ["--paginate", "--slurp", "-H", "X-GitHub-Api-Version: 2022-11-28"], invalidCI));
+        ["--paginate", "--slurp", ...apiVersion], invalidCI));
     },
     async setDraft({ repository, nodeId, draft }) {
       const repo = target(repository);

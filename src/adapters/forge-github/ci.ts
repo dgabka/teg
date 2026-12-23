@@ -70,7 +70,8 @@ export async function readGitHubCI(repo: { host: string; slug: string }, commit:
   const latestRuns = latestBy(allRuns, run => `${run.workflow_id}:${run.event}`,
     (a, b) => a.run_number - b.run_number || a.run_attempt - b.run_attempt);
   for (const run of latestRuns) {
-    const result = { name: run.name ?? run.path, url: link(run.html_url, commitUrl), status: outcome(run) };
+    const result = { name: run.name ?? run.path, url: link(run.html_url, commitUrl), status: outcome(run),
+      run: { id: run.id, attempt: run.run_attempt } };
     const mayNeedApproval = result.status === "pending" && (run.status === "waiting" || waitingSuites.has(run.check_suite_id));
     if (result.status === "failed" || mayNeedApproval) {
       const attempt = await pages(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, jobPages);

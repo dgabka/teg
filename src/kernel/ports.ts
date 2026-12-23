@@ -1,5 +1,5 @@
 import type { CheckoutError, CIResultRef, LaunchSpec } from "../protocol/index.ts";
-import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, RerunResult, WorkflowRun, Workspace, WorkspaceRemoval } from "../record/index.ts";
 
 export interface Sandbox {
   runtimeVersion(): string | null;
@@ -33,6 +33,7 @@ export type ForgePullRequest = {
 type ForgeError = { error: string };
 export type CIResult = CIResultRef & {
   status: "passed" | "failed" | "pending";
+  run?: WorkflowRun;
   conclusion?: string;
   description?: string;
   failingJobs?: readonly { id: number; name: string }[];
@@ -46,6 +47,7 @@ export interface Forge {
   updateDescription(request: { repository: string; number: number; body: string }): Promise<ForgePullRequest | ForgeError>;
   setDraft(request: { repository: string; nodeId: string; draft: boolean }): Promise<{ draft: boolean } | ForgeError>;
   readCI(request: { repository: string; commit: string }): Promise<CIReadResult>;
+  rerunFailedJobs(request: { repository: string; commit: string; run: WorkflowRun }): Promise<RerunResult>;
   readJobLogTail(request: { repository: string; jobId: number }): Promise<{ tail: string } | ForgeError>;
 }
 

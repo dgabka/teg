@@ -1,9 +1,9 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
-import { ciReadFinished, forgeLogsFetched } from "./commands/forge-gate.ts";
+import { ciReadFinished, ciRerunFinished, forgeLogsFetched } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -90,6 +90,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => workflowsInspected(tx, id, files, options)),
     ciReadFinished: (id: string, readAt: number, reply: CIReadResult) =>
       record.transaction(tx => ciReadFinished(tx, id, readAt, reply, options)),
+    ciRerunFinished: (id: string, rerunId: string, results: readonly RerunResult[]) =>
+      record.transaction(tx => ciRerunFinished(tx, id, rerunId, results, options)),
     forgeLogsFetched: (id: string, tails: ForgeLogTails) =>
       record.transaction(tx => forgeLogsFetched(tx, id, tails, options)),
     pullRequestDraftFinished: (id: string, draft: boolean, result: DraftResult) =>

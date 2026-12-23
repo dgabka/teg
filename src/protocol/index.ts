@@ -50,7 +50,7 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
-  Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit")]);
+  Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit"), Type.Literal("ci-not-rerunnable")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 const goalIds = Type.Object({ goalId: id, taskId: id }, exact);
 const goalFields = { title: Type.String(), role: id, instructions: Type.String() };
@@ -60,6 +60,7 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
   keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
+export const rerunFailedCI = Type.Object({ taskId: id }, exact);
 export const listGoals = Type.Object({}, exact);
 const ciResultRef = Type.Object({ name: Type.String(), url: Type.String() }, exact);
 const forgeGateFailure = Type.Object({
@@ -68,6 +69,11 @@ const forgeGateFailure = Type.Object({
 }, exact);
 export type CIResultRef = Static<typeof ciResultRef>;
 export type ForgeGateFailure = Static<typeof forgeGateFailure>;
+const rerunStatus = { forgeRerun: Type.Optional(Type.Union([
+  Type.Object({ state: Type.Literal("requested") }, exact),
+  Type.Object({ state: Type.Literal("started"), at: Type.Integer(), error: Type.Optional(Type.String()) }, exact),
+  Type.Object({ state: Type.Literal("refused"), error: Type.String() }, exact),
+])) };
 const baseMessages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
@@ -78,6 +84,8 @@ const baseMessages = {
   }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
     sequence, ...sendBackTask.properties }, exact),
+  chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
+    sequence, ...rerunFailedCI.properties }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), ...goalIds.properties }, exact),
   acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
     commit: Type.Optional(commitId) }, exact),
@@ -102,11 +110,11 @@ const baseMessages = {
       pullRequest: Type.Optional(Type.Union([
         Type.Object({ state: Type.Literal("pending") }, exact),
         Type.Object({ state: Type.Literal("draft"), url: Type.String(),
-          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])),
+          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])), ...rerunStatus,
         }, exact),
-        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure }, exact),
-        Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")) }, exact),
-        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")) }, exact),
+        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure, ...rerunStatus }, exact),
+        Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
+        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
         Type.Object({ state: Type.Literal("stopped"), error: Type.String() }, exact),
       ])),
     }, exact)),
@@ -187,7 +195,8 @@ export const helloResponse = Type.Union([messages.helloReply, messages.rejection
 export const agentDelivery = Type.Union([
   messages.taskMessage, messages.notice, messages.reportReceipt, messages.goalsReply, messages.rejection,
 ]);
-export const journalReport = Type.Union([messages.reportOutcome, messages.chiefCreateGoal, messages.chiefSendBackTask]);
+export const journalReport = Type.Union([messages.reportOutcome, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI]);
+export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
 export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, journalReport]);
 export type ReportOutcome = Static<typeof reportOutcome>;

@@ -25,6 +25,7 @@ export function fakeForge() {
   const reads: { repository: string; commit: string }[] = [];
   const jobLogs = new Map<number, string>();
   const logReads: Parameters<Forge["readJobLogTail"]>[0][] = [];
+  const reruns: Parameters<Forge["rerunFailedJobs"]>[0][] = [];
   const forge = {
     async readJobLogTail(request) {
       logReads.push(request);
@@ -34,6 +35,20 @@ export function fakeForge() {
     async readCI({ repository, commit }): Promise<CIReadResult> {
       reads.push({ repository, commit });
       return { commit, results: ci.get(repository)?.get(commit) ?? [] };
+    },
+    async rerunFailedJobs(request) {
+      const { repository, commit, run } = request;
+      const commits = ci.get(repository);
+      const results = commits?.get(commit);
+      const latest = results?.find(result => result.run?.id === run.id);
+      if (!commits || !results || !latest?.run || latest.run.attempt < run.attempt) return { error: "Run attempt not found" };
+      if (latest.run.attempt === run.attempt) {
+        if (latest.status !== "failed") return { error: "Run is not failed" };
+        reruns.push(request);
+        commits.set(commit, results.map(result => result === latest ? { ...result, status: "pending",
+          run: { id: run.id, attempt: run.attempt + 1 } } : result));
+      }
+      return { started: true };
     },
     async findPullRequest({ repository, branch }) {
       return pullRequests.find(pr => pr.repository === repository && pr.branch === branch) ?? null;
@@ -61,7 +76,7 @@ export function fakeForge() {
       return pr;
     },
   } satisfies Forge;
-  return { forge, pullRequests, reads, jobLogs, logReads, setCI(repository: string, commit: string, results: readonly CIResult[]) {
+  return { forge, pullRequests, reads, jobLogs, logReads, reruns, setCI(repository: string, commit: string, results: readonly CIResult[]) {
     if (!ci.has(repository)) ci.set(repository, new Map());
     ci.get(repository)!.set(commit, results);
   } };

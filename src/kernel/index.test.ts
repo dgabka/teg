@@ -298,7 +298,8 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
 async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commit: string, path?: string) {
   const clock = fakeClock(42);
   const { kernel, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
-    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice"], true, undefined, clock, path);
+    "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice",
+    "rerun-1", "rerun-2", "rerun-failure"], true, undefined, clock, path);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
   const repository = "https://github.com/owner/project.git";
@@ -365,14 +366,14 @@ const laterCheck = { name: "Lint", url: "https://example.test/lint", status: "pa
 const failingCheck = { name: "Build", url: "https://example.test/build", status: "failed" } as const;
 const pendingCheck = { ...passedCheck, status: "pending" } as const;
 
-async function startForgeReads(t: Parameters<typeof setup>[0]) {
+async function startForgeReads(t: Parameters<typeof setup>[0], path?: string) {
   const delivered = "2".repeat(40);
-  const { kernel, clock, repository, forge, pr, setCI } = await deliverDraft(t, commit, delivered);
+  const { kernel, clock, repository, forge, pr, options, reruns, setCI } = await deliverDraft(t, commit, delivered, path);
   clock.advance(15_000); // The limits start at draft delivery, not workflow inspection or the first read.
   const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
   assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
   const poll = () => kernel.pendingEffects().find(effect => effect.kind === "read-ci");
-  return { kernel, clock, forge, pr, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
+  return { kernel, clock, forge, pr, options, reruns, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
     setCI(repository, returnedCommit, results);
     const effect = poll();
     assert.ok(effect);
@@ -398,6 +399,114 @@ test("a newly appearing CI result delays readiness until the result set is stabl
   assert.ok(kernel.pullRequestDraftFinished(ready.id, ready.draft, await forge.setDraft(ready)).ok);
   assert.equal(kernel.status().goals[0].state, "ready");
   clock.advance(30_000);
+  assert.equal(poll(), undefined);
+});
+
+const rerunCommand = { version: 1, kind: "rerun-failed-ci", sequence: 1, taskId: "task-1" } as const;
+const failingRun = { ...failingCheck, run: { id: 101, attempt: 2 } };
+const chiefLaunch = { agentId: "chief", launchNumber: 1 };
+
+for (const outcome of ["passed", "timed out"] as const) test(`a forge Gate rerun ${outcome} on new results only`, async t => {
+  const { kernel, clock, forge, pr, poll, read, reruns } = await startForgeReads(t);
+  const anotherRun = { ...failingRun, name: "Deploy", url: "https://example.test/deploy", run: { id: 102, attempt: 1 } };
+  await read([failingRun, anotherRun]);
+  clock.advance(7_200_000); // A rerun gets its own full completion limit.
+  assert.equal(kernel.applyReport({ agentId: "agent-1", launchNumber: 1 }, rerunCommand).ok, false);
+  assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+  assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+  const effects = kernel.pendingEffects().filter(effect => effect.kind === "rerun-failed-ci");
+  assert.equal(effects.length, 1);
+  const effect = effects[0];
+  const results = await Promise.all(effect.runs.map(run => forge.rerunFailedJobs({ ...effect, run })));
+  assert.deepEqual(reruns.map(({ run }) => run), [failingRun.run, anotherRun.run]);
+  assert.ok(kernel.ciRerunFinished(effect.id, effect.rerunId, results).ok);
+  const pending = { state: "draft", url: pr.url, forgeGate: "pending", forgeRerun: { state: "started", at: clock.now() } };
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, pending);
+  assert.deepEqual(await read([failingRun, passedCheck]), pending); // The listing can still return old attempts.
+  assert.equal(poll(), undefined);
+  if (outcome === "passed") {
+    const passed = [failingRun, anotherRun].map(result => ({ ...result, status: "passed" as const,
+      run: { ...result.run, attempt: result.run.attempt + 1 } }));
+    clock.advance(30_000);
+    assert.deepEqual(await read(passed.slice(0, 1)), pending); // One rerun is still missing.
+    clock.advance(30_000);
+    assert.deepEqual(await read(passed), pending);
+    clock.advance(30_000);
+    assert.deepEqual(await read(passed), { ...pending, forgeGate: "passed" });
+    assert.ok(kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft" && !effect.draft));
+    assert.equal(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence: 2 }).ok, false);
+  } else {
+    clock.advance(7_199_999);
+    assert.deepEqual(await read([]), pending);
+    clock.advance(1);
+    assert.deepEqual(await read([]), { ...pending, forgeGate: "failed",
+      forgeGateFailure: { reason: "completion-timeout", results: [] } });
+  }
+  assert.equal(poll(), undefined);
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "rerun-failed-ci"));
+});
+
+test("a second rerun still waits for the missing result of the first rerun", async t => {
+  const { kernel, clock, forge, read } = await startForgeReads(t);
+  const anotherRun = { ...failingRun, name: "Deploy", url: "https://example.test/deploy", run: { id: 102, attempt: 1 } };
+  const rerun = async (sequence: number) => {
+    assert.ok(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence }).ok);
+    const effect = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+    const replies = await Promise.all(effect.runs.map(run => forge.rerunFailedJobs({ ...effect, run })));
+    assert.ok(kernel.ciRerunFinished(effect.id, effect.rerunId, replies).ok);
+  };
+  await read([failingRun, anotherRun]);
+  await rerun(1);
+  clock.advance(7_200_000);
+  await read([{ ...failingRun, run: { id: 101, attempt: 3 } }]);
+  await rerun(2);
+  const passed = { ...failingRun, status: "passed" as const, run: { id: 101, attempt: 4 } };
+  await read([passed]);
+  clock.advance(30_000);
+  assert.equal((await read([passed]))?.state, "draft");
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"));
+});
+
+test("replaying a CI rerun effect after restart adopts an attempt already running again", async t => {
+  const root = mkdtempSync(testRootPrefix());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "record.sqlite");
+  let close: () => void = () => {};
+  t.after(() => close());
+  const { kernel, forge, options, read, reruns } = await startForgeReads({ after(fn) { close = fn; } }, path);
+  await read([failingRun]);
+  assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+  const effect = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+  const run = effect.runs[0];
+  assert.deepEqual(await forge.rerunFailedJobs({ ...effect, run }), { started: true });
+  close(); // GitHub accepted the rerun before the kernel recorded the result.
+  const record = openRecord(path);
+  close = () => record.close();
+  const restarted = createKernel(record, options);
+  assert.ok(restarted.applyReport(chiefLaunch, rerunCommand).ok);
+  assert.deepEqual(restarted.pendingEffects().filter(effect => effect.kind === "rerun-failed-ci"), [effect]);
+  const reply = await forge.rerunFailedJobs({ ...effect, run });
+  assert.equal(reruns.length, 1);
+  assert.ok(restarted.ciRerunFinished(effect.id, effect.rerunId, [reply]).ok);
+  assert.ok(restarted.pendingEffects().some(effect => effect.kind === "read-ci"));
+});
+
+test("a refused rerun leaves the Gate failed; sending the Task back cancels a queued retry", async t => {
+  const { kernel, read, poll } = await startForgeReads(t);
+  const failed = await read([failingRun]);
+  assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+  const first = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+  assert.ok(kernel.ciRerunFinished(first.id, first.rerunId, [{ error: "Run in progress" }]).ok);
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { ...failed, forgeRerun: { state: "refused", error: "Run 101: Run in progress" } });
+  assert.equal(poll(), undefined);
+  assert.ok(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence: 2 }).ok);
+  const second = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+  assert.notEqual(second.rerunId, first.rerunId);
+  assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 3,
+    taskId: "task-1", instructions: "Fix the build." }).ok);
+  assert.ok(kernel.ciRerunFinished(second.id, second.rerunId, [{ started: true }]).ok);
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "rerun-failed-ci"));
+  assert.deepEqual(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence: 4 }), { ok: false, reason: "ci-not-rerunnable" });
   assert.equal(poll(), undefined);
 });
 
@@ -460,7 +569,9 @@ for (const reason of ["ci-failed", "first-result-timeout", "completion-timeout"]
       clock.advance(reason === "completion-timeout" ? 7_185_000 : 30_000);
     }
     const failed = reason === "first-result-timeout" ? [] : [failingCheck];
-    assert.deepEqual(await read(reason === "completion-timeout" ? [...failed, pendingCheck] : failed), {
+    const results = reason === "completion-timeout" ? [...failed, pendingCheck] :
+      reason === "ci-failed" ? [...failed, { ...passedCheck, run: { id: 101, attempt: 1 } }] : failed;
+    assert.deepEqual(await read(results), {
       state: "draft", url: pr.url, forgeGate: "failed",
       forgeGateFailure: { reason, results: failed.map(({ name, url }) => ({ name, url })) },
     });
@@ -469,6 +580,8 @@ for (const reason of ["ci-failed", "first-result-timeout", "completion-timeout"]
     clock.advance(30_000);
     assert.equal(poll(), undefined);
     assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"));
+    assert.equal(kernel.applyReport(chiefLaunch, rerunCommand).ok, false);
+    assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "rerun-failed-ci"));
     const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs")!;
     assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
     const notice = kernel.pendingEffects().find(effect => effect.id === "failure-notice");

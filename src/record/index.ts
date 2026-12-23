@@ -27,6 +27,7 @@ import { pullRequests } from "./migrations/021-pull-requests.ts";
 import { forgeGate } from "./migrations/022-forge-gate.ts";
 import { ciReads } from "./migrations/023-ci-reads.ts";
 import { forgeLogs } from "./migrations/024-forge-logs.ts";
+import { ciReruns } from "./migrations/025-ci-reruns.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -98,8 +99,13 @@ export type FetchForgeLogs = { kind: "fetch-forge-logs"; id: string; taskId: str
   results: (CIResultRef & { conclusion: string; description?: string; failingJobs?: readonly { id: number; name: string }[] })[] };
 export type ForgeLogTails = Record<number, string | null>;
 type PullRequestStage = "waiting" | "mark-ready" | "ready" | "return-to-draft" | "draft";
-type ForgeGate = { state: "waiting" } | { state: "pending"; previousPass?: CIResultRef[] } |
-  { state: "passed"; results: CIResultRef[] } | { state: "failed"; failure: ForgeGateFailure };
+export type WorkflowRun = { id: number; attempt: number };
+export type RerunResult = { started: true } | { error: string };
+type ForgeGate = { state: "waiting" } | { state: "passed"; results: CIResultRef[] } |
+  ({ replacedRuns?: WorkflowRun[] } & ({ state: "pending"; previousPass?: CIResultRef[] } |
+    { state: "failed"; failure: ForgeGateFailure; failedRuns?: WorkflowRun[] }));
+type ForgeRerun = { state: "requested"; rerunId: string; runs: WorkflowRun[] } |
+  { state: "started"; at: number; error?: string } | { state: "refused"; error: string };
 type Retirement = { agentId: string; taskId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
@@ -423,13 +429,17 @@ export function openRecord(path: string) {
         .run(effect.id, effect.taskId, JSON.stringify(effect), blocked ? JSON.stringify(blocked) : null, effect.taskId, at);
     },
     pullRequestEffect(id: string) {
-      const row = db.prepare(`SELECT request, result, stage, ci, delivered_at AS deliveredAt, retry_at AS retryAt,
+      const row = db.prepare(`SELECT request, result, stage, ci, rerun, delivered_at AS deliveredAt, retry_at AS retryAt,
         ${firstPullRequest} AS first FROM pull_request_effects pr WHERE id = ?`)
         .get(id) as { request: string; result: string | null; stage: PullRequestStage | null; first: number;
-          ci: string | null; deliveredAt: number | null; retryAt: number | null } | undefined;
+          ci: string | null; rerun: string | null; deliveredAt: number | null; retryAt: number | null } | undefined;
       if (row) return { ...row, request: JSON.parse(row.request) as PullRequestDelivery,
         ci: row.ci === null ? null : JSON.parse(row.ci) as ForgeGate,
+        rerun: row.rerun === null ? null : JSON.parse(row.rerun) as ForgeRerun,
         result: row.result === null ? null : JSON.parse(row.result) as PullRequestResult };
+    },
+    setForgeRerun(id: string, rerun: ForgeRerun) {
+      db.prepare("UPDATE pull_request_effects SET rerun = ? WHERE id = ?").run(JSON.stringify(rerun), id);
     },
     finishPullRequest(id: string, result: PullRequestRef, at: number) {
       db.prepare(`UPDATE pull_request_effects SET result = ?, error = NULL, retry_at = NULL,
@@ -451,9 +461,9 @@ export function openRecord(path: string) {
       return forgeFailureRow(db.prepare("SELECT request, tails FROM forge_failures WHERE attempt_id = ? ORDER BY rowid DESC LIMIT 1")
         .get(attemptId) as { request: string; tails: string | null } | undefined);
     },
-    stopForgeReads(taskId: string) {
-      db.prepare("UPDATE pull_request_effects SET stage = 'draft', ci = NULL, retry_at = NULL WHERE task_id = ? AND stage = 'waiting'")
-        .run(taskId);
+    stopForgeGate(taskId: string) {
+      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', ci = NULL, retry_at = NULL, rerun = NULL
+        WHERE task_id = ? AND (stage = 'waiting' OR json_extract(rerun, '$.state') = 'requested')`).run(taskId);
     },
     deferPullRequest(id: string, error: string, retryAt: number) {
       db.prepare("UPDATE pull_request_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
@@ -541,10 +551,11 @@ export function openRecord(path: string) {
       }
       if (typeof version === "number" && version >= 0 && version <= 21) db.exec(forgeGate);
       if (typeof version === "number" && version >= 0 && version <= 22) db.exec(ciReads);
-      if (typeof version === "number" && version >= 0 && version <= 23) {
-        db.exec(forgeLogs);
+      if (typeof version === "number" && version >= 0 && version <= 23) db.exec(forgeLogs);
+      if (typeof version === "number" && version >= 0 && version <= 24) {
+        db.exec(ciReruns);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 24) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 25) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -576,21 +587,24 @@ export function openRecord(path: string) {
       return { branch, commit, state: result?.status === "pushed" ? "pushed" : result ? "stopped" : retryAt !== null ? "retrying" : "pending" };
     },
     pullRequestStatus(taskId: string): Status["tasks"][number]["pullRequest"] {
-      const row = db.prepare(`SELECT result, stage, error, ci FROM pull_request_effects WHERE task_id = ?
+      const row = db.prepare(`SELECT result, stage, error, ci, rerun FROM pull_request_effects WHERE task_id = ?
         ORDER BY CASE WHEN stage IN ('mark-ready', 'return-to-draft') THEN 0 WHEN result IS NULL THEN 1 ELSE 2 END,
           CASE WHEN result IS NULL THEN rowid ELSE -rowid END LIMIT 1`)
-        .get(taskId) as { result: string | null; stage: PullRequestStage | null; error: string | null; ci: string | null } | undefined;
+        .get(taskId) as { result: string | null; stage: PullRequestStage | null; error: string | null;
+          ci: string | null; rerun: string | null } | undefined;
       if (!row) return;
       const gate = row.ci === null ? null : JSON.parse(row.ci) as ForgeGate;
+      const rerun = row.rerun === null ? null : JSON.parse(row.rerun) as ForgeRerun;
+      const status = rerun && { forgeRerun: rerun.state === "requested" ? { state: rerun.state } : rerun };
       const passed = gate?.state === "passed" && { forgeGate: "passed" as const };
-      if (row.error !== null) return { state: "retrying", error: row.error, ...passed };
+      if (row.error !== null) return { state: "retrying", error: row.error, ...passed, ...status };
       if (row.result === null) return { state: "pending" };
       const result = JSON.parse(row.result) as PullRequestResult;
       if ("error" in result) return { state: "stopped", error: result.error };
       const { url } = result;
-      if (row.stage === "ready" || row.stage === "return-to-draft") return { state: "ready", url, ...passed };
-      if (gate?.state === "failed") return { state: "draft", url, forgeGate: "failed", forgeGateFailure: gate.failure };
-      return { state: "draft", url, ...(gate && { forgeGate: gate.state }) };
+      if (row.stage === "ready" || row.stage === "return-to-draft") return { state: "ready", url, ...passed, ...status };
+      if (gate?.state === "failed") return { state: "draft", url, forgeGate: "failed", forgeGateFailure: gate.failure, ...status };
+      return { state: "draft", url, ...(gate && { forgeGate: gate.state }), ...status };
     },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,
@@ -615,6 +629,9 @@ export function openRecord(path: string) {
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     ciReadPending: (id: string, readAt: number) => db.prepare(`SELECT 1 FROM pull_request_effects
       WHERE id = ? AND stage = 'waiting' AND retry_at = ?`).get(id, readAt) !== undefined,
+    ciRerunPending: (id: string, rerunId: string) => db.prepare(`SELECT 1 FROM pull_request_effects
+      WHERE id = ? AND json_extract(rerun, '$.state') = 'requested' AND json_extract(rerun, '$.rerunId') = ?`)
+      .get(id, rerunId) !== undefined,
     pendingEffects: (now = Number.MAX_SAFE_INTEGER) => [
       ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)
         .all().map(row => { const { result: _, ...effect } = modelRow(row); return effect; }),
@@ -639,6 +656,12 @@ export function openRecord(path: string) {
         const { nodeId } = JSON.parse(row.result as string) as PullRequestRef;
         return { ...request, kind: "set-pull-request-draft" as const, nodeId, draft: row.stage === "return-to-draft" };
       }),
+      ...db.prepare(`SELECT request, rerun FROM pull_request_effects WHERE json_extract(rerun, '$.state') = 'requested' ORDER BY rowid`)
+        .all().map(row => {
+          const { id, taskId, repository, commit } = JSON.parse(row.request as string) as PullRequestDelivery;
+          const { rerunId, runs } = JSON.parse(row.rerun as string) as Extract<ForgeRerun, { state: "requested" }>;
+          return { kind: "rerun-failed-ci" as const, id, taskId, repository, commit, rerunId, runs };
+        }),
       ...db.prepare("SELECT request FROM forge_failures WHERE tails IS NULL ORDER BY rowid")
         .all().map(row => JSON.parse(row.request as string) as FetchForgeLogs),
       ...db.prepare(`SELECT id, agent_id AS agentId, message, forge_files FROM messages

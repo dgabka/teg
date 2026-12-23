@@ -12,7 +12,7 @@ import { channelEnv, encode, launchEnv, lines, messages, receive } from "../prot
 const extension = new URL("./index.ts", import.meta.url).href;
 const identity = { agentId: "bun-agent", launchNumber: 3 };
 
-test("Chief replays unconfirmed creation, returns IDs and reads Goals without journaling the query", { timeout: 5000 }, async t => {
+test("Chief replays unconfirmed creation, journals CI reruns and reads Goals without journaling the query", { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "teg-chief-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "conversation.jsonl");
@@ -32,6 +32,7 @@ test("Chief replays unconfirmed creation, returns IDs and reads Goals without jo
     await tools.create_goal.execute("large", { ...input, instructions: "x".repeat(20000) }).then(
       () => { throw new Error("oversized command accepted"); }, () => {});
     console.log((await tools.create_goal.execute("create", input)).content[0].text);
+    console.log((await tools.rerun_failed_ci.execute("rerun", { taskId: "t2" })).content[0].text);
     console.log((await tools.list_goals.execute("list", {})).content[0].text);
   `], {
     env: { ...process.env, [channelEnv]: "3", [launchEnv]: JSON.stringify(identity) },
@@ -50,12 +51,18 @@ test("Chief replays unconfirmed creation, returns IDs and reads Goals without jo
       result: { goalId: `g${sequence}`, taskId: `t${sequence}` } }));
   }
   assert.deepEqual(JSON.parse((await output.next()).value), { goalId: "g2", taskId: "t2" });
+  const rerun = { version: 1, kind: "rerun-failed-ci", sequence: 3, taskId: "t2" };
+  assert.deepEqual(await receive(messages.chiefRerunFailedCI, reader), rerun);
+  const journal = (await readFile(file, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(journal.at(-1), { type: "custom", customType: "teg-report", data: rerun });
+  channel.write(encode({ version: 1, kind: "report-receipt", sequence: 3, status: "applied" }));
+  assert.equal((await output.next()).value, "CI rerun requested.");
   await receive(messages.listGoals, reader);
   const reply = { version: 1, kind: "goals-reply", goals: [], roles: ["engineer"], truncated: false };
   channel.end(encode(reply));
   assert.deepEqual(JSON.parse((await output.next()).value), reply);
   assert.deepEqual(await closed, [0, null]);
-  assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 4);
+  assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 6);
 });
 
 test("the extension delivers fragmented Tasks and notices once and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {

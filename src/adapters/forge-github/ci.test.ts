@@ -61,6 +61,48 @@ const run = (id: number, overrides = {}) => ({
   event: "push", head_sha: commit, name: "CI", path: ".github/workflows/ci.yml",
   html_url: `${repositoryUrl}/actions/runs/${id}`, status: "completed", conclusion: "success", ...overrides,
 });
+test("reruns failed jobs on the recorded run and adopts a newer attempt on replay", async () => {
+  const calls: string[][] = [];
+  let current = run(30, { run_attempt: 2, conclusion: "failure" });
+  const forge = githubForge(async args => {
+    calls.push(args);
+    if (args.includes("POST")) {
+      current = run(30, { run_attempt: 3, status: "queued", conclusion: null });
+      return ""; // GitHub returns 201 with no body.
+    }
+    return JSON.stringify(current);
+  });
+  const rerun = { ...request, run: { id: 30, attempt: 2 } };
+  assert.deepEqual(await forge.rerunFailedJobs(rerun), { started: true });
+  assert.deepEqual(await forge.rerunFailedJobs(rerun), { started: true });
+  const call = (method: string, suffix = "") => ["api", "--method", method, `repos/${slug}/actions/runs/30${suffix}`,
+    "-H", "X-GitHub-Api-Version: 2022-11-28"];
+  assert.deepEqual(calls, [call("GET"), call("POST", "/rerun-failed-jobs"), call("GET")]);
+});
+
+test("does not rerun an Actions run for another commit", async () => {
+  const methods: string[] = [];
+  const forge = githubForge(async args => {
+    methods.push(args[2]);
+    return JSON.stringify(run(30, { head_sha: "7638417db6d59f3c431d3e1f261cc637155684cd" }));
+  });
+  assert.deepEqual(await forge.rerunFailedJobs({ ...request, run: { id: 30, attempt: 1 } }),
+    { error: "Unexpected GitHub CI response" });
+  assert.deepEqual(methods, ["GET"]);
+});
+
+test("surfaces GitHub's refusal to rerun an in-progress attempt", async () => {
+  const methods: string[] = [];
+  const forge = githubForge(async args => {
+    methods.push(args[2]);
+    if (args.includes("POST")) throw new Error("gh: This workflow run is not yet completed (HTTP 403)");
+    return JSON.stringify(run(30, { status: "in_progress", conclusion: null }));
+  });
+  assert.deepEqual(await forge.rerunFailedJobs({ ...request, run: { id: 30, attempt: 1 } }),
+    { error: "GitHub refused to rerun failed jobs" });
+  assert.deepEqual(methods, ["GET", "POST", "GET"]);
+});
+
 const check = (id: number, overrides = {}) => ({
   id, head_sha: commit, name: "Lint", html_url: `${repositoryUrl}/runs/${id}`, app: { id: 21 },
   check_suite: { id: 501 }, status: "completed", conclusion: "failure", ...overrides,
@@ -80,8 +122,8 @@ test("reads pending checks and the newest runs per workflow and event across pag
     ])],
   })();
   assert.deepEqual(result, { commit, results: [
-    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "pending" },
-    { name: "CI", url: `${repositoryUrl}/actions/runs/20`, status: "passed" },
+    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "pending", run: { id: 30, attempt: 1 } },
+    { name: "CI", url: `${repositoryUrl}/actions/runs/20`, status: "passed", run: { id: 20, attempt: 1 } },
     { name: "Lint", url: `${repositoryUrl}/runs/43`, status: "pending" },
   ] });
 });
@@ -98,7 +140,7 @@ test("a failed workflow reports the failing job IDs and names from all pages of 
     ],
   })();
   assert.deepEqual(result, { commit, results: [{
-    name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "failed",
+    name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "failed", run: { id: 30, attempt: 2 },
     conclusion: "failure", failingJobs: [{ id: 102, name: "unit" }, { id: 103, name: "integration" }],
   }] });
 });
@@ -117,7 +159,7 @@ for (const [conclusion, status] of [["success", "passed"], ["failure", "failed"]
       ] }],
     })();
     assert.deepEqual(result, { commit, results: [{
-      name: "CI", url: `${repositoryUrl}/actions/runs/30`, status,
+      name: "CI", url: `${repositoryUrl}/actions/runs/30`, status, run: { id: 30, attempt: 1 },
       ...(status === "failed" ? { conclusion: "failure", failingJobs: [{ id: 105, name: "test" }] } : {}),
     }] });
   });
@@ -133,8 +175,8 @@ test("uses a completed workflow's own conclusion for tolerated failures and all-
     [attemptJobs(31)]: [{ total_count: 1, jobs: [job(111, "docs only", "skipped")] }],
   })();
   assert.deepEqual(result, { commit, results: [
-    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "passed" },
-    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", conclusion: "skipped", failingJobs: [{ id: 111, name: "docs only" }] },
+    { name: "CI", url: `${repositoryUrl}/actions/runs/30`, status: "passed", run: { id: 30, attempt: 1 } },
+    { name: "Docs", url: `${repositoryUrl}/actions/runs/31`, status: "failed", run: { id: 31, attempt: 1 }, conclusion: "skipped", failingJobs: [{ id: 111, name: "docs only" }] },
   ] });
 });
 

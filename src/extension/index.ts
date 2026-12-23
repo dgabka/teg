@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, helloResponse, identitySchema, journalReport,
-  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, sameLaunch, sendBackTask, validate, version,
+  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, rerunFailedCI, sameLaunch, sendBackTask, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -19,7 +19,7 @@ type Pi = {
   on(event: "session_before_compact", handler: () => { cancel: true }): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
-    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask;
+    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask | typeof rerunFailedCI;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -133,6 +133,14 @@ export default async function teg(pi: Pi) {
           return { content: [{ type: "text", text: "Task sent back to its Specialist." }] };
         },
       });
+      pi.registerTool({ name: "rerun_failed_ci", label: "Rerun failed CI jobs", parameters: rerunFailedCI,
+        description: "Request a rerun of failed workflow jobs for the Task's current failed forge Gate.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "rerun-failed-ci", ...validate(rerunFailedCI, input) });
+          return { content: [{ type: "text", text: "CI rerun requested." }] };
+        },
+      });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
         description: "List open and ready Goals, their Tasks, results and delivery, and configured Specialist Roles.",
         async execute(_id, input) {
@@ -183,7 +191,8 @@ export default async function teg(pi: Pi) {
       submit = async command => {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
-        const subject = command.kind === "create-goal" ? "Goal" : command.kind === "send-back-task" ? "Task send-back" : "Task outcome";
+        const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
+          "rerun-failed-ci": "CI rerun" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });

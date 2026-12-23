@@ -40,6 +40,11 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
     if (pr?.state === "draft" || pr?.state === "ready") console.log(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
     else if (pr?.state === "pending") console.log("    Pull request: pending");
     else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
+    if (pr && "forgeRerun" in pr && pr.forgeRerun) {
+      const rerun = pr.forgeRerun;
+      const error = "error" in rerun && rerun.error ? ` | ${rerun.error}` : "";
+      console.log(`      CI rerun ${rerun.state}${error}`);
+    }
     if (pr && "forgeGateFailure" in pr) {
       const { reason, results } = pr.forgeGateFailure;
       if (reason === "first-result-timeout") console.log("      No CI result arrived before the first-result limit");

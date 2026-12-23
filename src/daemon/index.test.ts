@@ -1042,7 +1042,7 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     process.env.GIT_CONFIG_GLOBAL = config;
     t.after(() => { process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig; });
     await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[url "${source}"]\ninsteadOf = ${repository}\n`);
-    const { forge, pullRequests, setCI, jobLogs, logReads } = fakeForge();
+    const { forge, pullRequests, setCI, jobLogs, logReads, reruns } = fakeForge();
     const clock = fakeClock();
     const daemon = await startDaemon({ ...options(paths), clock, forge, host: fakeHost().host,
       roles: new Map([["engineer", { env: {} }], ["lead", { kind: "chief", env: {} }]]) });
@@ -1083,7 +1083,8 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     for (const { id } of jobs.slice(0, -1)) jobLogs.set(id, `${id}: ${tail}`);
     const description = overflow ? `Exact start ${"\u0001".repeat(3_000)} exact end` : "Tests timed out in queue";
     setCI(repository, commit, [
-      { name: "CI", url: "https://example.test/workflow", status: "failed", conclusion: "failure", failingJobs: jobs },
+      { name: "CI", url: "https://example.test/workflow", status: "failed", conclusion: "failure", failingJobs: jobs,
+        run: { id: 101, attempt: 2 } },
       { name: "External", url: "https://example.test/status", status: "failed", conclusion: "error", description },
     ]);
     clock.advance(30_000);
@@ -1097,7 +1098,16 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
     assert.ok(chiefReport.length < maxFrameBytes, "JSON escaping, not character count, forces overflow");
     supervisor.ack(notice.id);
     jobLogs.clear();
-    supervisor.socket.write(encode({ version, kind: "send-back-task", sequence: 1, taskId, instructions: "Fix CI." }));
+    if (!overflow) {
+      supervisor.socket.write(encode({ version, kind: "rerun-failed-ci", sequence: 1, taskId }));
+      assert.equal((await receive(messages.reportReceipt, supervisor.reader)).status, "applied");
+      await daemon.renewModelTokens();
+      assert.deepEqual(reruns, [{ repository, commit, run: { id: 101, attempt: 2 } }]);
+      const output = (await status(paths)).stdout;
+      assert.match(output, /draft \| forge Gate pending/);
+      assert.match(output, /CI rerun started/);
+    }
+    supervisor.socket.write(encode({ version, kind: "send-back-task", sequence: overflow ? 1 : 2, taskId, instructions: "Fix CI." }));
     const receipt = await receive(messages.reportReceipt, supervisor.reader);
     assert.equal(receipt.status, "applied");
     const taskFrame = (await engineer.reader.next()).value!;

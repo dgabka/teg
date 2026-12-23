@@ -5,6 +5,7 @@ import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
+import { currentDelivery, rerunFailedCI } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
@@ -35,8 +36,8 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId);
     return result;
   }
-  if (input.kind === "send-back-task") {
-    const result = sendBackTask(tx, input, options);
+  if (input.kind === "send-back-task" || input.kind === "rerun-failed-ci") {
+    const result = input.kind === "send-back-task" ? sendBackTask(tx, input, options) : rerunFailedCI(tx, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
@@ -203,13 +204,6 @@ export function pullRequestFinished(tx: Tx, id: string, result: PullRequestResul
 function deferPullRequest(tx: Tx, id: string, taskId: string, error: string, at: number) {
   tx.deferPullRequest(id, error, at + 30_000);
   tx.appendEvent({ kind: "pull-request-failed", taskId, at, error });
-}
-
-function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
-  const task = tx.task(taskId);
-  const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
-  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done" &&
-    attempt.reported?.commit === commit && tx.goalForTask(taskId)?.state === "open" && tx.latestPush(taskId)?.request.id === id;
 }
 
 function runsCI(source: string | null) {

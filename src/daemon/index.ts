@@ -13,7 +13,7 @@ import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
-import type { DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult } from "../record/index.ts";
+import type { DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
@@ -306,7 +306,7 @@ export async function startDaemon(options: DaemonOptions) {
         const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
-          effect.kind === "read-ci" || effect.kind === "fetch-forge-logs" ||
+          effect.kind === "read-ci" || effect.kind === "rerun-failed-ci" || effect.kind === "fetch-forge-logs" ||
           (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
@@ -392,6 +392,17 @@ export async function startDaemon(options: DaemonOptions) {
               if (!record.ciReadPending(id, readAt)) continue;
               const reply = await forge.readCI({ repository, commit });
               result = kernel.ciReadFinished(id, readAt, reply);
+              break;
+            }
+            case "rerun-failed-ci": {
+              const { id, rerunId, repository, commit, runs } = effect;
+              const replies: RerunResult[] = [];
+              for (const run of runs) {
+                if (!record.ciRerunPending(id, rerunId)) break;
+                replies.push(await forge.rerunFailedJobs({ repository, commit, run }));
+              }
+              if (!record.ciRerunPending(id, rerunId)) continue;
+              result = kernel.ciRerunFinished(id, rerunId, replies);
               break;
             }
             case "fetch-forge-logs": {
