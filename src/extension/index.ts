@@ -142,7 +142,7 @@ export default async function teg(pi: Pi) {
         },
       });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
-        description: "List open and ready Goals, their Tasks, results and delivery, and configured Specialist Roles.",
+        description: "List open and ready Goals, their Tasks, results and delivery (branch push, pull request and forge Gate), and configured Specialist Roles.",
         async execute(_id, input) {
           validate(listGoals, input);
           if (!query) throw new Error("No Teg Conversation is open");

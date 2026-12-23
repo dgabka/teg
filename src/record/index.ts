@@ -270,6 +270,9 @@ export function openRecord(path: string) {
     attemptAndAgentIds() {
       return db.prepare("SELECT id FROM attempts UNION SELECT id FROM agents").all().map(row => row.id as string);
     },
+    goalAndTaskIds() {
+      return db.prepare("SELECT id FROM goals UNION SELECT id FROM tasks").all().map(row => row.id as string);
+    },
     lastAppliedReport(agentId: string) {
       return db.prepare("SELECT sequence FROM applied_reports WHERE agent_id = ? ORDER BY sequence DESC LIMIT 1")
         .get(agentId)?.sequence as number | undefined;
@@ -652,6 +655,11 @@ export function openRecord(path: string) {
       if (gate?.state === "failed") return { state: "draft", url, forgeGate: "failed", forgeGateFailure: gate.failure, ...status };
       return { state: "draft", url, ...(gate && { forgeGate: gate.state }),
         ...(row.error !== null && { forgeGateError: row.error }), ...status };
+    },
+    /** The link of the Task's pull request, also while a later delivery to it is unfinished. */
+    pullRequestUrl(taskId: string) {
+      return db.prepare(`SELECT json_extract(result, '$.url') AS url FROM pull_request_effects
+        WHERE task_id = ? AND json_extract(result, '$.url') IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(taskId)?.url as string | undefined;
     },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,

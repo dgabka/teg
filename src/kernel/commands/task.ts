@@ -57,8 +57,10 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   const goalId = options.newId();
   const taskId = options.newId();
   const delivery = source === null ? null : deliveryKind(identity, repository?.keepLocal, options);
-  if (delivery === "github" && mentionsInternalReference(title, [goalId, taskId, ...tx.attemptAndAgentIds()])) {
-    return reject("invalid-title");
+  if (repository && delivery === "github") {
+    const ids = [goalId, taskId, ...tx.goalAndTaskIds(), ...tx.attemptAndAgentIds()];
+    if (mentionsInternalReference(title, ids)) return reject("invalid-title");
+    if (mentionsInternalReference(repository.branch, ids)) return reject("invalid-branch");
   }
   const failure = repository && "error" in repository ? repository.error : undefined;
   const at = options.clock.now();

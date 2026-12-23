@@ -182,7 +182,13 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
-const { push: _push, pullRequest: _pullRequest, ...chiefTask } = status.tasks.items.properties;
+// Leaves out errors and failing results, which could fill the frame.
+const chiefPullRequest = Type.Object({
+  state: Type.Union([Type.Literal("pending"), Type.Literal("draft"), Type.Literal("ready"), Type.Literal("retrying"), Type.Literal("stopped")]),
+  url: Type.Optional(Type.String()),
+  forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed"),
+    Type.Literal("failed"), Type.Literal("waived")])),
+}, exact);
 export const messages = {
   ...baseMessages,
   listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals") }, exact),
@@ -190,7 +196,7 @@ export const messages = {
     roles: Type.Array(Type.String()), truncated: Type.Boolean(),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
-      task: Type.Object(chiefTask, exact), summary: Type.Union([Type.String(), Type.Null()]),
+      task: Type.Object({ ...status.tasks.items.properties, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),
     }, exact)),
   }, exact),
 };

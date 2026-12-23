@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -507,6 +508,71 @@ test("only a failed forge Gate at the current delivered commit can be waived onc
   assert.equal(record.events().filter(event => event.kind === "forge-gate-waived").length, 1);
 });
 
+test("Chief reads the forge Gate and the pull request's link and state", async t => {
+  const { kernel, clock, forge, pr, read } = await startForgeReads(t);
+  const { url } = pr;
+  const listed = () => {
+    const reply = kernel.listGoals(chiefLaunch);
+    assert.ok(reply.ok);
+    const { push, pullRequest } = reply.value.goals[0].task;
+    assert.deepEqual(push, { state: "pushed", branch: start.branch, commit: "2".repeat(40) });
+    return pullRequest;
+  };
+  assert.deepEqual(listed(), { state: "draft", url, forgeGate: "waiting" });
+  // The reply leaves out the failing results, whose number has no limit.
+  await read(Array.from({ length: 200 }, (_, i) => ({ ...failingCheck, name: `${failingCheck.name} ${i} ${"x".repeat(100)}` })));
+  assert.deepEqual(listed(), { state: "draft", url, forgeGate: "failed" });
+  assert.ok(kernel.waiveForgeGate({ goalId: "goal-1", commit: "2".repeat(40) }).ok);
+  const effect = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+  assert.ok(kernel.pullRequestDraftFinished(effect.id, false, { error: "GitHub API call failed" }).ok);
+  assert.deepEqual(listed(), { state: "retrying", url, forgeGate: "waived" });
+  clock.advance(30_000);
+  assert.ok(kernel.pullRequestDraftFinished(effect.id, false, await forge.setDraft(effect)).ok);
+  assert.deepEqual(listed(), { state: "ready", url, forgeGate: "waived" });
+});
+
+test("the reply with 20 GitHub Goals fits one frame or is marked as truncated", async t => {
+  const { kernel, options } = await startForgeReads(t);
+  options.newId = randomUUID;
+  const repository = "https://github.com/owner/project.git";
+  for (let i = 2; i <= 20; i++) {
+    const created = kernel.createGoal({ ...goalInput, title: `Change ${i}`, repository: { ...start, repository, branch: `fix/change-${i}` } });
+    assert.ok(created.ok);
+    const { taskId } = created.value;
+    const effect = <Kind extends string>(kind: Kind) => kernel.pendingEffects().find(effect => effect.kind === kind && "taskId" in effect && effect.taskId === taskId)!;
+    assert.ok(kernel.checkoutFinished(effect("fetch-checkout").id, { ...preparedCheckout, repository }).ok);
+    const attempt = kernel.dispatch(taskId, []);
+    assert.ok(attempt.ok);
+    assert.ok(kernel.reportOutcome({ agentId: attempt.value.agentId, launchNumber: 1 },
+      { attemptId: attempt.value.id, result: "done", summary: "Changed it", commit: "3".repeat(40) }).ok);
+    assert.ok(kernel.copyCommitFinished(effect("copy-commit").id, acceptedCopy).ok);
+    assert.ok(kernel.pushBranchFinished(effect("push-branch").id, { status: "pushed" }).ok);
+    assert.ok(kernel.pullRequestFinished(effect("deliver-pull-request").id,
+      { number: i, nodeId: `PR_${i}`, url: `https://github.com/owner/project/pull/${i}` }).ok);
+  }
+  const reply = kernel.listGoals(chiefLaunch);
+  assert.ok(reply.ok);
+  assert.ok(Buffer.byteLength(encode(reply.value)) - 1 <= maxFrameBytes);
+  assert.equal(reply.value.truncated, reply.value.goals.length < 20);
+  assert.ok(reply.value.goals.length >= 10);
+  assert.ok(reply.value.goals.every(({ task }) => task.push && task.pullRequest?.url));
+});
+
+test("a GitHub Goal's title and branch cannot hold an ID that Teg issued", async t => {
+  const { kernel, record, options, repository } = await deliverDraft(t, commit, "2".repeat(40));
+  options.newId = randomUUID;
+  const snapshot = () => ({ status: kernel.status(), events: record.events(), effects: record.pendingEffects() });
+  const before = snapshot();
+  const create = (title: string, branch: string, keepLocal = false) =>
+    kernel.createGoal({ ...goalInput, title, repository: { ...start, repository, branch, keepLocal } });
+  for (const id of ["goal-1", "task-1", "attempt-1", "agent-1", "chief"]) for (const text of [id, id.toUpperCase()]) {
+    assert.deepEqual(create(`Follow up ${text}`, "fix/other"), { ok: false, reason: "invalid-title" });
+    assert.deepEqual(create("Follow up", `fix/${text}-again`), { ok: false, reason: "invalid-branch" });
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.ok(create("Follow up", "fix/task-1-again", true).ok);
+});
+
 const rerunCommand = { version: 1, kind: "rerun-failed-ci", sequence: 1, taskId: "task-1" } as const;
 const failingRun = { ...failingCheck, run: { id: 101, attempt: 2 } };
 const chiefLaunch = { agentId: "chief", launchNumber: 1 };
@@ -884,8 +950,9 @@ for (const scenario of ["local delivered", "local pending", "forge retrying", "f
     } else {
       assert.equal(next, undefined);
       assert.equal(kernel.status().tasks[0].push?.state, "stopped");
-      assert.ok(kernel.listGoals(chief).ok);
-      assert.doesNotMatch(JSON.stringify(kernel.listGoals(chief)), /remote-branch-changed|"push"/);
+      const listed = kernel.listGoals(chief);
+      assert.ok(listed.ok);
+      assert.equal(listed.value.goals[0].task.push?.state, "stopped");
     }
     assert.deepEqual(notices(), before);
     assert.equal(kernel.status().goals[0].state, "open");

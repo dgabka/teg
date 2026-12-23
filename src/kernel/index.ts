@@ -53,7 +53,12 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         if (goal.state === "accepted") continue;
         const task = tasks.get(goal.taskId)!;
         const summary = task.attemptId ? record.attempt(task.attemptId)?.reported?.summary ?? null : null;
-        reply.goals.push({ ...goal, state: goal.state, task, summary });
+        const push = record.pushStatus(task.id);
+        const pullRequest = record.pullRequestStatus(task.id);
+        const url = record.pullRequestUrl(task.id);
+        reply.goals.push({ ...goal, state: goal.state, summary, task: { ...task, ...(push && { push }),
+          ...(pullRequest && { pullRequest: { state: pullRequest.state, ...(url !== undefined && { url }),
+            ...("forgeGate" in pullRequest && { forgeGate: pullRequest.forgeGate }) } }) } });
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
       }
       return ok(reply);
