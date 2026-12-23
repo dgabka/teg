@@ -334,9 +334,10 @@ export const git: Omit<Git, "fetchCheckout" | "pushBranch"> &
     // A real directory lets the sandbox bind it read-only without creating a host-side stub.
     await mkdir(join(gitDir, "hooks"), { recursive: true });
     const inCheckout = `--git-dir=${gitDir}`;
-    const fetch = async (from: string, refspec: string) =>
-      (await remote([inCheckout, "fetch", "--no-tags", "--no-recurse-submodules", "--", from, refspec], limits.transferMs)).ok;
-    if (!await fetch(fetchSource, "+refs/*:refs/teg-source/*")) return unavailable;
+    const fetch = async (from: string, refspec: string, ...flags: string[]) =>
+      (await remote([inCheckout, "fetch", ...flags, "--no-tags", "--no-recurse-submodules", "--", from, refspec], limits.transferMs)).ok;
+    // Pruning drops refs the source no longer has: a stale "feature" would keep Git from storing "feature/a".
+    if (!await fetch(fetchSource, "+refs/*:refs/teg-source/*", "--prune")) return unavailable;
     // The user's Checkout may be behind the address, or the branch may have moved since ls-remote.
     if (!await hasCommit(inCheckout, head) && !await fetch(repository, `+${head}:refs/teg-address/HEAD`)) return unavailable;
     await writeIdentity([inCheckout, "config", "--local"], identity);

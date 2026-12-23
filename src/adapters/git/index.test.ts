@@ -213,6 +213,47 @@ test("checkout preparation fetches the address's default branch instead of using
   assert.deepEqual(await git.fetchCheckout({ source, repository, branch: "many", gitDir }), { error: "remote-branch-in-use" });
 });
 
+test("branches that the source deleted or renamed do not block a later fetch", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source: repository, author: source, first, push } = await bareRepository(root);
+  const gitDir = join(root, "state", "checkout.git");
+  const kernelDir = join(root, "state", "kernel.git");
+  const path = join(root, "workspace");
+  const sourceRefs = () => fixtureGit(gitDir, "for-each-ref", "--format=%(refname)", "refs/teg-source").split("\n");
+  const prepare = async (fetchFromAddress: boolean, head: string) => assert.deepEqual(
+    await git.fetchCheckout({ source, repository, gitDir, fetchFromAddress }), { baseBranch: "main", head, identity });
+
+  fixtureGit(repository, "branch", "feature", first);
+  await prepare(true, first);
+  await git.createWorkspace({ gitDir, path, branch: "teg/task/agent", commit: first, identity });
+  fixtureGit(path, "commit", "--allow-empty", "-m", "Work");
+  const work = fixtureGit(path, "rev-parse", "HEAD");
+  assert.equal((await git.copyCommit({ id: "work", gitDir, kernelDir, commit: work, base: first })).status, "accepted");
+  assert.ok(!("error" in await git.deliverBranch({ kernelDir, gitDir, branch: "fix/file", commit: work })));
+
+  for (const [deleted, created] of [["feature", "feature/a"], ["feature/a", "feature"]]) {
+    const head = await push(created);
+    fixtureGit(repository, "branch", "-D", deleted);
+    fixtureGit(repository, "branch", created, head);
+    await prepare(true, head);
+    assert.deepEqual(sourceRefs(), [`refs/teg-source/heads/${created}`, "refs/teg-source/heads/main"]);
+  }
+
+  // The user's Checkout and the address hold conflicting names at the same time.
+  const head = fixtureGit(repository, "rev-parse", "main");
+  fixtureGit(source, "branch", "feature/a", first);
+  for (const fromAddress of [false, true, false]) {
+    await prepare(fromAddress, head);
+    assert.ok(sourceRefs().includes(`refs/teg-source/heads/${fromAddress ? "feature" : "feature/a"}`));
+  }
+
+  assert.equal(fixtureGit(path, "symbolic-ref", "HEAD"), "refs/heads/teg/task/agent");
+  assert.equal(fixtureGit(path, "rev-parse", "HEAD"), work);
+  assert.equal(fixtureGit(gitDir, "rev-parse", "refs/heads/fix/file"), work);
+  assert.equal(fixtureGit(kernelDir, "cat-file", "-t", work), "commit");
+});
+
 test("an unreachable address returns a repository failure without damaging the private checkout", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));

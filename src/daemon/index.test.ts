@@ -611,7 +611,9 @@ test("invalid Task sources finish on replay and on submission without blocking v
     try {
       assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout"));
       const failures = observed.events().filter(event => event.kind === "checkout-failed");
-      assert.deepEqual(failures.map(({ taskId, error }) => [taskId, error]), [...failed]);
+      assert.equal(failures.length, failed.size);
+      // A repository that cannot be identified fails at submission, ahead of earlier Tasks' queued fetches.
+      assert.deepEqual(new Map(failures.map(({ taskId, error }) => [taskId, error])), failed);
     } finally { observed.close(); }
   } finally { await restarted.close(); }
 });
