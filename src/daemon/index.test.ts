@@ -163,7 +163,7 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
-  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT]\n" });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT\n" });
 });
 
 test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {
@@ -1150,6 +1150,66 @@ for (const overflow of [false, true]) test(`forge Gate evidence reaches Chief an
       return report;
     }
   });
+
+test("teg waive acts on a failed Gate in the prepared Record and reports rejection reasons", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.runtime, dirname(paths.record)].map(path => mkdir(path, { recursive: true })));
+  const clock = fakeClock(42);
+  const { forge, pullRequests } = fakeForge();
+  const wiring = { ...options(paths), clock, forge, host: fakeHost().host };
+  const repository = "https://github.com/owner/project.git";
+  const first = "1".repeat(40);
+  const commit = "2".repeat(40);
+  const record = openRecord(paths.record);
+  let goalId: string;
+  try {
+    const kernel = createKernel(record, { ...wiring, newId: randomUUID,
+      agentDirectory: id => join(wiring.agentsDirectory, id), workspaceDirectory: (_, id) => join(root, id) });
+    passStartupProbe(kernel);
+    const goal = kernel.createGoal({ ...editGoal(repository, first), repository: {
+      source: repository, repository, startCommit: first, branch: "fix/file",
+    } });
+    assert.ok(goal.ok);
+    const { taskId } = goal.value;
+    goalId = goal.value.goalId;
+    const identity = { name: "User", email: "user@example.test" };
+    const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
+    assert.ok(kernel.checkoutFinished(fetch.id, { repository, gitDir: join(root, "repo.git"), baseBranch: "main", startCommit: first, identity }).ok);
+    assert.ok(kernel.dispatch(taskId, []).ok);
+    const workspace = kernel.pendingEffects().find(effect => effect.kind === "create-workspace")!;
+    assert.ok(kernel.workspaceCreated(workspace.id, workspace).ok);
+    const attempt = record.attempt(record.task(taskId)!.attemptId!)!;
+    assert.ok(kernel.reportOutcome({ agentId: attempt.agentId, launchNumber: 1 },
+      { attemptId: attempt.id, result: "done", summary: "Changed", commit }).ok);
+    const copy = kernel.pendingEffects().find(effect => effect.kind === "copy-commit")!;
+    assert.ok(kernel.copyCommitFinished(copy.id, { status: "accepted", commits: [{ author: identity, committer: identity, message: "Edit file" }] }).ok);
+    const push = kernel.pendingEffects().find(effect => effect.kind === "push-branch")!;
+    assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
+    const delivery = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+    const pr = await forge.openDraft(delivery);
+    assert.ok(!("error" in pr));
+    const { number, nodeId, url } = pr;
+    assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
+    assert.ok(kernel.workflowsInspected(delivery.id, ["on: push"]).ok);
+    const poll = kernel.pendingEffects().find(effect => effect.kind === "read-ci")!;
+    assert.ok(kernel.ciReadFinished(poll.id, poll.readAt, { commit, results: [{ name: "Tests", url, status: "failed" }] }).ok);
+  } finally { record.close(); }
+
+  const daemon = await startDaemon(wiring);
+  t.after(() => daemon.close());
+  await assert.rejects(cli(paths, "waive", goalId, first), { code: 1, stderr: "teg: commit-mismatch\n" });
+  assert.equal(pullRequests[0].draft, true);
+  assert.match((await cli(paths, "waive", goalId, commit)).stdout, /forge Gate waived/);
+  await daemon.renewModelTokens();
+  assert.equal(pullRequests[0].draft, false);
+  const { stdout } = await status(paths);
+  assert.ok(stdout.includes(`${goalId}: ready`));
+  assert.match(stdout, /\| ready \| forge Gate waived/);
+  assert.ok(stdout.includes(`Waived by user at 1970-01-01T00:00:00.042Z for ${commit}`));
+  await assert.rejects(cli(paths, "waive", goalId, commit), { code: 1, stderr: "teg: forge-gate-already-waived\n" });
+});
 
 for (const restart of [false, true]) {
   test(`acceptance waits for a closed Agent's launcher${restart ? " across restart" : " and reports a kept Workspace"}`,

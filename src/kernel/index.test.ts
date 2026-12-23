@@ -297,9 +297,10 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
 
 async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commit: string, path?: string) {
   const clock = fakeClock(42);
-  const { kernel, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
+  const { kernel, record, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
     "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice",
-    "rerun-1", "rerun-2", "rerun-failure"], true, undefined, clock, path);
+    "rerun-1", "rerun-2", "rerun-failure", "revision-message", "revision-copy", "revision-notice", "revision-delivery"],
+    true, undefined, clock, path);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
   const repository = "https://github.com/owner/project.git";
@@ -316,7 +317,7 @@ async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commi
   assert.ok(!("error" in pr));
   const { number, nodeId, url } = pr;
   assert.ok(kernel.pullRequestFinished(delivery.id, { number, nodeId, url }).ok);
-  return { kernel, clock, repository, ...fake, pr, options };
+  return { kernel, record, clock, repository, ...fake, pr, options };
 }
 
 for (const [name, file, contents, hasCI] of [
@@ -368,12 +369,12 @@ const pendingCheck = { ...passedCheck, status: "pending" } as const;
 
 async function startForgeReads(t: Parameters<typeof setup>[0], path?: string) {
   const delivered = "2".repeat(40);
-  const { kernel, clock, repository, forge, pr, options, reruns, setCI } = await deliverDraft(t, commit, delivered, path);
+  const { kernel, record, clock, repository, forge, pr, options, reruns, setCI } = await deliverDraft(t, commit, delivered, path);
   clock.advance(15_000); // The limits start at draft delivery, not workflow inspection or the first read.
   const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
   assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
   const poll = () => kernel.pendingEffects().find(effect => effect.kind === "read-ci");
-  return { kernel, clock, forge, pr, options, reruns, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
+  return { kernel, record, clock, forge, pr, options, reruns, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
     setCI(repository, returnedCommit, results);
     const effect = poll();
     assert.ok(effect);
@@ -394,6 +395,9 @@ test("a newly appearing CI result delays readiness until the result set is stabl
   assert.deepEqual(await read([passedCheck, laterCheck]), pending);
   clock.advance(30_000);
   assert.deepEqual(await read([laterCheck, passedCheck]), { ...pending, forgeGate: "passed" });
+  const beforeWaive = { status: kernel.status(), effects: kernel.pendingEffects() };
+  assert.deepEqual(kernel.waiveForgeGate({ goalId: "goal-1", commit: "2".repeat(40) }), { ok: false, reason: "forge-gate-passed" });
+  assert.deepEqual({ status: kernel.status(), effects: kernel.pendingEffects() }, beforeWaive);
   const ready = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
   assert.equal(ready.draft, false);
   assert.ok(kernel.pullRequestDraftFinished(ready.id, ready.draft, await forge.setDraft(ready)).ok);
@@ -402,9 +406,96 @@ test("a newly appearing CI result delays readiness until the result set is stabl
   assert.equal(poll(), undefined);
 });
 
+test("only a failed forge Gate at the current delivered commit can be waived once", async t => {
+  const { kernel, record, clock, forge, pr, read } = await startForgeReads(t);
+  const input = { goalId: "goal-1", commit: "2".repeat(40) };
+  const rejectsUnchanged = (reason: string, command = input) => {
+    const snapshot = () => ({ status: kernel.status(), events: record.events(), effects: kernel.pendingEffects() });
+    const before = snapshot();
+    assert.deepEqual(kernel.waiveForgeGate(command), { ok: false, reason });
+    assert.deepEqual(snapshot(), before);
+  };
+  rejectsUnchanged("unknown-goal", { ...input, goalId: "absent" });
+  rejectsUnchanged("forge-gate-waiting");
+  await read([pendingCheck]);
+  rejectsUnchanged("forge-gate-pending");
+  clock.advance(30_000);
+  await read([failingCheck]);
+  rejectsUnchanged("commit-mismatch", { ...input, commit });
+  assert.ok(kernel.waiveForgeGate(input).ok);
+  rejectsUnchanged("forge-gate-already-waived");
+  const waiver = { commit: input.commit, author: "user", at: clock.now() };
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url: pr.url, forgeGate: "waived", forgeGateWaiver: waiver });
+  assert.equal(kernel.status().goals[0].state, "open");
+  const mutations = kernel.pendingEffects().filter(effect => effect.kind === "set-pull-request-draft");
+  assert.equal(mutations.length, 1);
+  const [effect] = mutations;
+  assert.equal(effect.draft, false);
+  assert.ok(kernel.pullRequestDraftFinished(effect.id, false, await forge.setDraft(effect)).ok);
+  assert.equal(kernel.status().goals[0].state, "ready");
+  assert.equal(pr.draft, false);
+  rejectsUnchanged("forge-gate-already-waived");
+  const notices = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === "chief" &&
+    effect.message.kind === "notice" && effect.message.text.startsWith("Goal ready;") ? [effect.message.text] : []);
+  assert.deepEqual(notices, [`Goal ready; pull request ${pr.url}.`]);
+  assert.equal(record.events().filter(event => event.kind === "forge-gate-waived").length, 1);
+});
+
 const rerunCommand = { version: 1, kind: "rerun-failed-ci", sequence: 1, taskId: "task-1" } as const;
 const failingRun = { ...failingCheck, run: { id: 101, attempt: 2 } };
 const chiefLaunch = { agentId: "chief", launchNumber: 1 };
+
+test("a waiver does not follow a Task sent back and delivered at another commit", async t => {
+  const { kernel, clock, forge, pr, read } = await startForgeReads(t);
+  const taskId = "task-1";
+  const goalId = "goal-1";
+  const original = "2".repeat(40);
+  const revised = "3".repeat(40);
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  await read([failingCheck]);
+  const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs")!;
+  assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
+  assert.ok(kernel.waiveForgeGate({ goalId, commit: original }).ok);
+  const ready = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+  assert.ok(kernel.pullRequestDraftFinished(ready.id, false, await forge.setDraft(ready)).ok);
+
+  const workspace = kernel.pendingEffects().find(effect => effect.kind === "create-workspace")!;
+  assert.ok(kernel.workspaceCreated(workspace.id, workspace).ok);
+  const model = kernel.pendingEffects().find(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === specialist.agentId))!;
+  assert.ok(kernel.modelTokenFinished(model.id, { expires: clock.now() + 600_000 }).ok);
+  assert.ok(kernel.hello(specialist).ok);
+  assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 1, taskId, instructions: "Revise it." }).ok);
+  assert.deepEqual(kernel.waiveForgeGate({ goalId, commit: original }), { ok: false, reason: "commit-mismatch" });
+  const dispatch = kernel.dispatch(taskId, [specialist.agentId]);
+  assert.ok(dispatch.ok);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: dispatch.value.id, result: "done", summary: "Revised", commit: revised }).ok);
+  const copy = kernel.pendingEffects().find(effect => effect.kind === "copy-commit")!;
+  assert.ok(kernel.copyCommitFinished(copy.id, acceptedCopy).ok);
+  const draft = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+  assert.ok(draft.draft);
+  assert.ok(kernel.pullRequestDraftFinished(draft.id, true, await forge.setDraft(draft)).ok);
+  const push = kernel.pendingEffects().find(effect => effect.kind === "push-branch")!;
+  assert.equal(push.commit, revised);
+  assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
+  const delivery = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+  assert.ok(kernel.pullRequestFinished(delivery.id, { number: pr.number, nodeId: pr.nodeId, url: pr.url }).ok);
+  assert.ok(kernel.workflowsInspected(delivery.id, ["on: push"]).ok);
+  assert.deepEqual(kernel.waiveForgeGate({ goalId, commit: original }), { ok: false, reason: "commit-mismatch" });
+  assert.deepEqual(kernel.waiveForgeGate({ goalId, commit: revised }), { ok: false, reason: "forge-gate-waiting" });
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url: pr.url, forgeGate: "waiting" });
+  assert.equal(kernel.status().goals[0].state, "open");
+});
+
+test("a waiver supersedes a requested rerun even if its result arrives later", async t => {
+  const { kernel, read } = await startForgeReads(t);
+  await read([failingRun]);
+  assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+  const rerun = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+  assert.ok(kernel.waiveForgeGate({ goalId: "goal-1", commit: "2".repeat(40) }).ok);
+  assert.ok(kernel.ciRerunFinished(rerun.id, rerun.rerunId, [{ started: true }]).ok);
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "rerun-failed-ci" || effect.kind === "read-ci"));
+  assert.ok(kernel.pendingEffects().some(effect => effect.kind === "set-pull-request-draft" && !effect.draft));
+});
 
 for (const outcome of ["passed", "timed out"] as const) test(`a forge Gate rerun ${outcome} on new results only`, async t => {
   const { kernel, clock, forge, pr, poll, read, reruns } = await startForgeReads(t);

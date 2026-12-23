@@ -1,18 +1,48 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { encode, maxFrameBytes, version } from "../../protocol/index.ts";
-import type { ForgeGateFailure, Notice, RerunFailedCI, TaskMessage } from "../../protocol/index.ts";
+import type { ForgeGateFailure, Notice, RerunFailedCI, TaskMessage, WaiveForgeGateRequest } from "../../protocol/index.ts";
 import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx } from "../../record/index.ts";
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 
-export function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
+function currentResult(tx: Tx, taskId: string, commit: string) {
   const task = tx.task(taskId);
   const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
-  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done" &&
-    attempt.reported?.commit === commit && tx.goalForTask(taskId)?.state === "open" && tx.latestPush(taskId)?.request.id === id;
+  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done" && attempt.reported?.commit === commit;
+}
+
+export function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
+  return currentResult(tx, taskId, commit) && tx.goalForTask(taskId)?.state === "open" && tx.latestPush(taskId)?.request.id === id;
+}
+
+export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest, options: KernelOptions) {
+  const goal = tx.goalById(goalId);
+  if (!goal) return reject("unknown-goal");
+  const { taskId } = goal;
+  const push = tx.latestPush(taskId);
+  if (push?.result?.status !== "pushed" || push.request.commit !== commit || !currentResult(tx, taskId, commit)) {
+    return reject("commit-mismatch");
+  }
+  const id = push.request.id;
+  const delivery = tx.pullRequestEffect(id);
+  switch (delivery?.ci?.state) {
+    case "waiting": return reject("forge-gate-waiting");
+    case "pending": return reject("forge-gate-pending");
+    case "passed": return reject("forge-gate-passed");
+    case "waived": return reject("forge-gate-already-waived");
+    case "failed": break;
+    default: return reject("forge-gate-unavailable");
+  }
+  if (goal.state !== "open" || delivery.stage !== "draft") return reject("forge-gate-unavailable");
+  const at = options.clock.now();
+  // A queued or in-flight rerun must not replace the waiver with a pending Gate.
+  if (delivery.rerun?.state === "requested") tx.setForgeRerun(id, null);
+  tx.setForgeGate(id, { state: "waived", waiver: { commit, author: "user", at } }, "mark-ready", null);
+  tx.appendEvent({ kind: "forge-gate-waived", taskId, at });
+  return ok({ goalId, commit });
 }
 
 export function rerunFailedCI(tx: Tx, { taskId }: RerunFailedCI, options: KernelOptions) {

@@ -1,9 +1,9 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
-import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status } from "../protocol/index.ts";
+import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
-import { ciReadFinished, ciRerunFinished, forgeLogsFetched } from "./commands/forge-gate.ts";
+import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -69,6 +69,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => sandboxProbeFinished(tx, id, result, options.clock)),
     createGoal: (input: CreateGoal) => record.transaction(tx => createGoal(tx, input, options)),
     acceptGoal: (input: AcceptGoalRequest) => record.transaction(tx => acceptGoal(tx, input, options)),
+    waiveForgeGate: (input: WaiveForgeGateRequest) => record.transaction(tx => waiveForgeGate(tx, input, options)),
     agentBlockClosed: (agentId: string) => record.transaction(tx => agentBlockClosed(tx, agentId, options)),
     agentDisconnected: (agentId: string) => record.transaction(tx => agentDisconnected(tx, agentId, options)),
     workspaceRemovalFinished: (id: string, result: WorkspaceRemoval) =>

@@ -210,6 +210,13 @@ function listenForUser(path: string, kernel: Kernel,
       if (result.ok) void runEffects().catch(crash);
       return;
     }
+    if (command.kind === "waive-forge-gate") {
+      const result = kernel.waiveForgeGate(command);
+      if (socket.writable) socket.end(encode(result.ok ? { version, kind: "forge-gate-waived", ...result.value }
+        : { version, kind: "reject", reason: result.reason }));
+      if (result.ok) void runEffects().catch(crash);
+      return;
+    }
     const { title, role, repository, instructions } = command;
     const result = await createGoal({ title, role, repository, instructions });
     if (socket.writable) socket.end(encode(result.ok ? { version, kind: "goal-created", ...result.value }

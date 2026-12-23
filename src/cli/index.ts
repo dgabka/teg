@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { acceptGoalResponse, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version } from "../protocol/index.ts";
+import { acceptGoalResponse, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -37,9 +37,13 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
     }
     const pr = task.pullRequest;
     const gate = pr && "forgeGate" in pr && pr.forgeGate ? ` | forge Gate ${pr.forgeGate}` : "";
-    if (pr?.state === "draft" || pr?.state === "ready") console.log(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
+    if (pr && "url" in pr) console.log(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
     else if (pr?.state === "pending") console.log("    Pull request: pending");
     else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
+    if (pr && "forgeGateWaiver" in pr) {
+      const { author, at, commit } = pr.forgeGateWaiver;
+      console.log(`      Waived by ${author} at ${new Date(at).toISOString()} for ${commit}`);
+    }
     if (pr && "forgeRerun" in pr && pr.forgeRerun) {
       const rerun = pr.forgeRerun;
       const error = "error" in rerun && rerun.error ? ` | ${rerun.error}` : "";
@@ -87,6 +91,11 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "accept-goal", goalId, commit }, acceptGoalResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} accepted`);
+    } else if (command === "waive" && args.length === 2) {
+      const [goalId, commit] = args;
+      const reply = await request({ version, kind: "waive-forge-gate", goalId, commit }, waiveForgeGateResponse);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      console.log(`Goal ${reply.goalId}: forge Gate waived for ${reply.commit}`);
     } else if (command === "dev-create-task" && (args.length === 4 || args.length === 5)) {
       const [role, address] = args;
       const [branch, instructions] = args.slice(-2);
@@ -100,7 +109,7 @@ if (import.meta.main) {
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status | teg accept GOAL [COMMIT]");
+      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

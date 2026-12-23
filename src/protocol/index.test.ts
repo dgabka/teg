@@ -16,10 +16,13 @@ for (const { schema, line, valid } of fixtures) {
   });
 }
 
-test("the user command to accept a Goal is not an Agent command", () => {
-  const line = '{"version":1,"kind":"accept-goal","goalId":"goal-1"}';
-  assert.equal(decode(userCommand, line).kind, "accept-goal");
-  assert.throws(() => decode(agentCommand, line), ProtocolError);
+for (const command of [
+  { version, kind: "accept-goal", goalId: "goal-1" },
+  { version, kind: "waive-forge-gate", goalId: "goal-1", commit: "1".repeat(40) },
+]) test(`${command.kind} is a user command, not an Agent command`, () => {
+  assert.deepEqual(decode(userCommand, JSON.stringify(command)), command);
+  assert.throws(() => decode(agentCommand, JSON.stringify(command)), ProtocolError);
+  assert.throws(() => decode(agentCommand, JSON.stringify({ ...command, sequence: 1 })), ProtocolError);
 });
 
 test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {

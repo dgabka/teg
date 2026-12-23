@@ -50,7 +50,9 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
-  Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit"), Type.Literal("ci-not-rerunnable")]);
+  Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit"), Type.Literal("ci-not-rerunnable"),
+  Type.Literal("forge-gate-unavailable"), Type.Literal("forge-gate-waiting"), Type.Literal("forge-gate-pending"),
+  Type.Literal("forge-gate-passed"), Type.Literal("forge-gate-already-waived")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 const goalIds = Type.Object({ goalId: id, taskId: id }, exact);
 const goalFields = { title: Type.String(), role: id, instructions: Type.String() };
@@ -69,6 +71,9 @@ const forgeGateFailure = Type.Object({
 }, exact);
 export type CIResultRef = Static<typeof ciResultRef>;
 export type ForgeGateFailure = Static<typeof forgeGateFailure>;
+const forgeGateWaiver = Type.Object({ commit: commitId, author: Type.Literal("user"), at: Type.Integer() }, exact);
+export type ForgeGateWaiver = Static<typeof forgeGateWaiver>;
+const waivedGate = { forgeGate: Type.Literal("waived"), forgeGateWaiver };
 const rerunStatus = { forgeRerun: Type.Optional(Type.Union([
   Type.Object({ state: Type.Literal("requested") }, exact),
   Type.Object({ state: Type.Literal("started"), at: Type.Integer(), error: Type.Optional(Type.String()) }, exact),
@@ -90,6 +95,8 @@ const baseMessages = {
   acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
     commit: Type.Optional(commitId) }, exact),
   goalAccepted: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-accepted"), goalId: id }, exact),
+  waiveForgeGate: Type.Object({ version: Type.Literal(version), kind: Type.Literal("waive-forge-gate"), goalId: id, commit: commitId }, exact),
+  forgeGateWaived: Type.Object({ version: Type.Literal(version), kind: Type.Literal("forge-gate-waived"), goalId: id, commit: commitId }, exact),
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
     goals: Type.Array(Type.Object({
@@ -115,6 +122,8 @@ const baseMessages = {
         Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure, ...rerunStatus }, exact),
         Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
         Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
+        Type.Object({ state: Type.Union([Type.Literal("draft"), Type.Literal("ready")]), url: Type.String(), ...waivedGate, ...rerunStatus }, exact),
+        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), ...waivedGate, ...rerunStatus }, exact),
         Type.Object({ state: Type.Literal("stopped"), error: Type.String() }, exact),
       ])),
     }, exact)),
@@ -184,7 +193,9 @@ export const messages = {
   }, exact),
 };
 export type GoalsReply = Static<typeof messages.goalsReply>;
-export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal]);
+export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal, messages.waiveForgeGate]);
+export const waiveForgeGateResponse = Type.Union([messages.forgeGateWaived, messages.rejection]);
+export type WaiveForgeGateRequest = Omit<Static<typeof messages.waiveForgeGate>, "kind" | "version">;
 export const acceptGoalResponse = Type.Union([messages.goalAccepted, messages.rejection]);
 export type AcceptGoalRequest = Omit<Static<typeof messages.acceptGoal>, "kind" | "version">;
 export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);

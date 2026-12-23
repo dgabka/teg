@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
+  CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
   Notice, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
@@ -28,6 +28,7 @@ import { forgeGate } from "./migrations/022-forge-gate.ts";
 import { ciReads } from "./migrations/023-ci-reads.ts";
 import { forgeLogs } from "./migrations/024-forge-logs.ts";
 import { ciReruns } from "./migrations/025-ci-reruns.ts";
+import { forgeGateWaivers } from "./migrations/026-forge-gate-waivers.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -101,7 +102,7 @@ export type ForgeLogTails = Record<number, string | null>;
 type PullRequestStage = "waiting" | "mark-ready" | "ready" | "return-to-draft" | "draft";
 export type WorkflowRun = { id: number; attempt: number };
 export type RerunResult = { started: true } | { error: string };
-type ForgeGate = { state: "waiting" } | { state: "passed"; results: CIResultRef[] } |
+type ForgeGate = { state: "waiting" } | { state: "passed"; results: CIResultRef[] } | { state: "waived"; waiver: ForgeGateWaiver } |
   ({ replacedRuns?: WorkflowRun[] } & ({ state: "pending"; previousPass?: CIResultRef[] } |
     { state: "failed"; failure: ForgeGateFailure; failedRuns?: WorkflowRun[] }));
 type ForgeRerun = { state: "requested"; rerunId: string; runs: WorkflowRun[] } |
@@ -113,7 +114,7 @@ type Event = { at: number } & (
   | { kind: "task-created" | "goal-created" | "goal-ready" | "goal-accepted" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
   | { kind: "branch-pushed" | "pull-request-delivered" | "forge-gate-waiting" |
-    "forge-gate-pending" | "forge-gate-passed" | "forge-gate-failed" | "pull-request-ready" | "pull-request-drafted"; taskId: string }
+    "forge-gate-pending" | "forge-gate-passed" | "forge-gate-failed" | "forge-gate-waived" | "pull-request-ready" | "pull-request-drafted"; taskId: string }
   | { kind: "branch-push-failed"; taskId: string; error: "remote-branch-changed" | "push-failed" }
   | { kind: "pull-request-failed"; taskId: string; error: string }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
@@ -350,6 +351,10 @@ export function openRecord(path: string) {
         .run(goal.id, goal.taskId, goal.title, goal.repository, goal.branch);
     },
     goalForTask,
+    goalById(id: string) {
+      return db.prepare("SELECT task_id AS taskId, state FROM goals WHERE id = ?")
+        .get(id) as { taskId: string; state: Status["goals"][number]["state"] } | undefined;
+    },
     goalAcceptance(id: string) {
       return db.prepare(`SELECT g.task_id AS taskId, g.state,
         CASE WHEN g.delivered_checkout IS NOT NULL AND a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS commitId
@@ -438,8 +443,8 @@ export function openRecord(path: string) {
         rerun: row.rerun === null ? null : JSON.parse(row.rerun) as ForgeRerun,
         result: row.result === null ? null : JSON.parse(row.result) as PullRequestResult };
     },
-    setForgeRerun(id: string, rerun: ForgeRerun) {
-      db.prepare("UPDATE pull_request_effects SET rerun = ? WHERE id = ?").run(JSON.stringify(rerun), id);
+    setForgeRerun(id: string, rerun: ForgeRerun | null) {
+      db.prepare("UPDATE pull_request_effects SET rerun = ? WHERE id = ?").run(rerun === null ? null : JSON.stringify(rerun), id);
     },
     finishPullRequest(id: string, result: PullRequestRef, at: number) {
       db.prepare(`UPDATE pull_request_effects SET result = ?, error = NULL, retry_at = NULL,
@@ -552,10 +557,11 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 21) db.exec(forgeGate);
       if (typeof version === "number" && version >= 0 && version <= 22) db.exec(ciReads);
       if (typeof version === "number" && version >= 0 && version <= 23) db.exec(forgeLogs);
-      if (typeof version === "number" && version >= 0 && version <= 24) {
-        db.exec(ciReruns);
+      if (typeof version === "number" && version >= 0 && version <= 24) db.exec(ciReruns);
+      if (typeof version === "number" && version >= 0 && version <= 25) {
+        db.exec(forgeGateWaivers);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 25) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 26) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -596,13 +602,15 @@ export function openRecord(path: string) {
       const gate = row.ci === null ? null : JSON.parse(row.ci) as ForgeGate;
       const rerun = row.rerun === null ? null : JSON.parse(row.rerun) as ForgeRerun;
       const status = rerun && { forgeRerun: rerun.state === "requested" ? { state: rerun.state } : rerun };
-      const passed = gate?.state === "passed" && { forgeGate: "passed" as const };
-      if (row.error !== null) return { state: "retrying", error: row.error, ...passed, ...status };
+      const cleared = gate?.state === "waived" ? { forgeGate: "waived" as const, forgeGateWaiver: gate.waiver }
+        : gate?.state === "passed" ? { forgeGate: "passed" as const } : {};
+      if (row.error !== null) return { state: "retrying", error: row.error, ...cleared, ...status };
       if (row.result === null) return { state: "pending" };
       const result = JSON.parse(row.result) as PullRequestResult;
       if ("error" in result) return { state: "stopped", error: result.error };
       const { url } = result;
-      if (row.stage === "ready" || row.stage === "return-to-draft") return { state: "ready", url, ...passed, ...status };
+      if (row.stage === "ready" || row.stage === "return-to-draft") return { state: "ready", url, ...cleared, ...status };
+      if (gate?.state === "waived") return { state: "draft", url, forgeGate: "waived", forgeGateWaiver: gate.waiver, ...status };
       if (gate?.state === "failed") return { state: "draft", url, forgeGate: "failed", forgeGateFailure: gate.failure, ...status };
       return { state: "draft", url, ...(gate && { forgeGate: gate.state }), ...status };
     },
