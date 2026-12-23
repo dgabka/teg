@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -1280,8 +1282,49 @@ async function githubFixture(t: { after(run: () => unknown): void }, workflow = 
       { attemptId: attempt.id, result: "done", summary: "Changed", commit })).ok);
     return { ...created.value, commit, path };
   }
-  return { ...fake, paths, source, clock, wiring, deliver };
+  return { ...fake, paths, source, config, clock, wiring, deliver };
 }
+
+test("a push that lacks credentials does not hold up another Agent's message", { timeout: 30_000 }, async t => {
+  const { paths, config, clock, wiring, deliver } = await githubFixture(t);
+  let pushes = 0;
+  const server = createServer((_request, response) => {
+    pushes++;
+    response.writeHead(401, { "WWW-Authenticate": 'Basic realm="test"' }).end();
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  await writeFile(config, `${await readFile(config, "utf8")}[url "http://127.0.0.1:${(server.address() as AddressInfo).port}/"]\n` +
+    "pushInsteadOf = https://github.com/\n");
+  const daemon = await startDaemon(wiring);
+  const socket = createConnection(paths.launcherSocket);
+  try {
+    const record = openRecord(paths.record);
+    const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+    record.close();
+    const { agentId, launchNumber } = chief;
+    const reader = lines(socket);
+    socket.write(encode({ version, kind: "launch-request", agentId, launchNumber }));
+    await receive(messages.launchSpec, reader);
+    socket.write(encode({ version, kind: "hello", agentId, launchNumber }));
+    await receive(messages.helloReply, reader);
+
+    await deliver(daemon);
+    assert.match((await receive(messages.notice, reader)).text, /reported done with commit/);
+    assert.match((await status(paths)).stdout, /Git push failed; retry scheduled/);
+    const created = await daemon.createGoal(plan);
+    assert.ok(created.ok);
+    const attempt = daemon.attempt(daemon.task(created.value.taskId)!.attemptId!)!;
+    clock.advance(30_000); // The push is retried ahead of the message.
+    const before = pushes;
+    assert.ok((await daemon.reportOutcome(daemon.agent(attempt.agentId)!, { attemptId: attempt.id, result: "failed", summary: "Could not plan" })).ok);
+    assert.equal((await receive(messages.notice, reader)).text, "Attempt reported failed: Could not plan");
+    assert.ok(pushes > before);
+  } finally {
+    socket.destroy();
+    await daemon.close();
+  }
+});
 
 test("a branch whose pull request was merged gets one new pull request, also after a lost reply and restart", async t => {
   const { forge, pullRequests, paths, source, clock, wiring, deliver } = await githubFixture(t);

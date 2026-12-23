@@ -51,6 +51,49 @@ function startGit(args: string[], stdio: StdioOptions) {
   return { child, done };
 }
 
+export const remoteLimits = { exchangeMs: 60_000, transferMs: 15 * 60_000 };
+
+// Runs a command that contacts a repository's address. Its own session has no terminal for Git, SSH or a credential
+// helper to prompt on, and lets the time limit end the command's children with it.
+function remote(args: string[], limitMs: number, env: NodeJS.ProcessEnv = {}) {
+  return new Promise<{ ok: boolean; stdout: string }>((resolve, reject) => {
+    const { SSH_ASKPASS: _, ...inherited } = process.env;
+    const child = spawn("git", [...gitFlags, "-c", "credential.interactive=false", ...args], {
+      // An empty GIT_ASKPASS also overrides core.askPass.
+      env: gitEnv({ ...inherited, ...env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS_REQUIRE: "never" }),
+      stdio: ["ignore", "pipe", "ignore"], detached: true,
+    });
+    const signal = (name: NodeJS.Signals) => {
+      // Fails with ESRCH once every process has ended, or on macOS with EPERM while they are being collected.
+      try { if (child.pid) process.kill(-child.pid, name); } catch {}
+    };
+    // The session outlives a kernel that exits.
+    const stop = () => signal("SIGTERM");
+    process.once("exit", stop);
+    let stdout = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    let timedOut = false;
+    let kill: NodeJS.Timeout | undefined;
+    const limit = setTimeout(() => {
+      timedOut = true;
+      stop(); // Git removes its lock and temporary files.
+      kill = setTimeout(signal, 2000, "SIGKILL");
+    }, limitMs);
+    const settle = () => {
+      clearTimeout(limit);
+      clearTimeout(kill);
+      process.off("exit", stop);
+    };
+    child.once("error", (error: NodeJS.ErrnoException) => { settle(); reject(gitFailure(args, error.code)); });
+    child.once("exit", () => {
+      if (!timedOut) return;
+      signal("SIGKILL");
+      child.stdout.destroy();
+    });
+    child.once("close", code => { settle(); resolve({ ok: code === 0 && !timedOut, stdout }); });
+  });
+}
+
 async function removeClonedBranches(clone: string) {
   const gitDir = `--git-dir=${clone}`;
   const list = startGit([gitDir, "for-each-ref", "--format=delete %(refname)", "refs/heads"], ["ignore", "pipe", "ignore"]);
@@ -169,14 +212,6 @@ async function hasCommit(inRepository: string, commit: string) {
   return await copyGit([inRepository, "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${commit}\n`) === `${commit} commit`;
 }
 
-async function sourceCommand(args: string[]) {
-  // Fetch can emit one diagnostic per ref; the caller only needs its exit status.
-  return startGit(args, "ignore").done.catch(error => {
-    if (typeof error.code === "number") return unavailable;
-    throw error;
-  });
-}
-
 async function readIdentity(source: string) {
   const local = isAbsolute(source) && await run(["-C", source, "rev-parse", "--is-inside-work-tree"]).catch(error => {
     if (typeof error.code !== "number") throw error;
@@ -240,7 +275,11 @@ async function removeCleanWorkspace({ gitDir, path, branch }: Parameters<Git["re
   return { removed: true };
 }
 
-export const git: Git = {
+type Limited<Method extends (request: never) => unknown> =
+  (request: Parameters<Method>[0], limits?: typeof remoteLimits) => ReturnType<Method>;
+
+export const git: Omit<Git, "fetchCheckout" | "pushBranch"> &
+  { fetchCheckout: Limited<Git["fetchCheckout"]>; pushBranch: Limited<Git["pushBranch"]> } = {
   async identify(address) {
     const source = await sourcePath(address, process.cwd());
     if (source === undefined) return { repository: address, source: address };
@@ -256,21 +295,16 @@ export const git: Git = {
     if (typeof originPath === "object") return originPath;
     return { source, repository: originPath ?? origin };
   },
-  async fetchCheckout({ gitDir, source, repository, branch, fetchFromAddress }) {
+  async fetchCheckout({ gitDir, source, repository, branch, fetchFromAddress }, limits = remoteLimits) {
     const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
     // Git cannot store both a branch and a directory of branches under that name.
     const conflicts = (name: string) => goalRef !== undefined &&
       (name === goalRef || name.startsWith(`${goalRef}/`) || goalRef.startsWith(`${name}/`));
     const parents = branch?.split("/").slice(0, -1).map((_, index, parts) => `refs/heads/${parts.slice(0, index + 1).join("/")}`) ?? [];
-    const refs = await run(["ls-remote", "--symref", "--", repository, "HEAD",
-      ...(goalRef ? [goalRef, `${goalRef}/*`, ...parents] : [])]).catch(error => {
-      // Only branches below the Goal's branch can fill the output buffer.
-      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { error: "remote-branch-in-use" } as const;
-      if (typeof error.code === "number") return unavailable;
-      throw error;
-    });
-    if (typeof refs !== "string") return refs;
-    const advertised = refs.split("\n").map(line => line.split("\t"));
+    const refs = await remote(["ls-remote", "--symref", "--", repository, "HEAD",
+      ...(goalRef ? [goalRef, `${goalRef}/*`, ...parents] : [])], limits.exchangeMs);
+    if (!refs.ok) return unavailable;
+    const advertised = refs.stdout.split("\n").map(line => line.split("\t"));
     if (advertised.some(([value, name]) => name && conflicts(name) && !value.startsWith("ref: "))) {
       return { error: "remote-branch-in-use" };
     }
@@ -288,8 +322,8 @@ export const git: Git = {
       const temporary = await mkdtemp(join(parent, ".clone-"));
       try {
         const clone = join(temporary, "checkout.git");
-        const cloned = await sourceCommand(["clone", "--bare", "--no-local", "--template=", "--", fetchSource, clone]);
-        if (cloned === unavailable) return unavailable;
+        const cloned = await remote(["clone", "--bare", "--no-local", "--template=", "--", fetchSource, clone], limits.transferMs);
+        if (!cloned.ok) return unavailable;
         // Reserve local branches for Teg; fetch source refs into a separate namespace.
         await removeClonedBranches(clone);
         await rename(clone, gitDir);
@@ -300,12 +334,11 @@ export const git: Git = {
     // A real directory lets the sandbox bind it read-only without creating a host-side stub.
     await mkdir(join(gitDir, "hooks"), { recursive: true });
     const inCheckout = `--git-dir=${gitDir}`;
-    const fetch = [inCheckout, "fetch", "--no-tags", "--no-recurse-submodules", "--"];
-    if (await sourceCommand([...fetch, fetchSource, "+refs/*:refs/teg-source/*"])) return unavailable;
+    const fetch = async (from: string, refspec: string) =>
+      (await remote([inCheckout, "fetch", "--no-tags", "--no-recurse-submodules", "--", from, refspec], limits.transferMs)).ok;
+    if (!await fetch(fetchSource, "+refs/*:refs/teg-source/*")) return unavailable;
     // The user's Checkout may be behind the address, or the branch may have moved since ls-remote.
-    if (!await hasCommit(inCheckout, head) && await sourceCommand([...fetch, repository, `+${head}:refs/teg-address/HEAD`])) {
-      return unavailable;
-    }
+    if (!await hasCommit(inCheckout, head) && !await fetch(repository, `+${head}:refs/teg-address/HEAD`)) return unavailable;
     await writeIdentity([inCheckout, "config", "--local"], identity);
     return { baseBranch, head, identity };
   },
@@ -415,7 +448,7 @@ export const git: Git = {
     }
     return files;
   },
-  async pushBranch({ kernelDir, repository, branch, commit, lastPushed }) {
+  async pushBranch({ kernelDir, repository, branch, commit, lastPushed }, limits = remoteLimits) {
     const destination = `--git-dir=${kernelDir}`;
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(destination, commit)) {
       throw new Error("Push requires an exact commit from the kernel repository");
@@ -423,17 +456,13 @@ export const git: Git = {
     const ref = `refs/heads/${branch}`;
     const args = [destination, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
       `--force-with-lease=${ref}:${lastPushed ?? ""}`, "--", repository, `${commit}:${ref}`];
-    return new Promise(resolve => {
-      execFile("git", [...gitFlags, ...args], { env: gitEnv({ ...process.env, LC_ALL: "C", GIT_NO_REPLACE_OBJECTS: "1" }) },
-        (error, stdout) => {
-          // Git reports an already-current ref as up to date, even with an older lease.
-          const stale = stdout.split("\n").some(line => {
-            const [flag, refs, summary] = line.split("\t");
-            return flag === "!" && refs?.endsWith(`:${ref}`) && summary === "[rejected] (stale info)";
-          });
-          resolve({ status: !error ? "pushed" : stale ? "remote-branch-changed" : "push-failed" });
-        });
+    const { ok, stdout } = await remote(args, limits.exchangeMs, { LC_ALL: "C", GIT_NO_REPLACE_OBJECTS: "1" });
+    // Git reports an already-current ref as up to date, even with an older lease.
+    const stale = stdout.split("\n").some(line => {
+      const [flag, refs, summary] = line.split("\t");
+      return flag === "!" && refs?.endsWith(`:${ref}`) && summary === "[rejected] (stale info)";
     });
+    return { status: ok ? "pushed" : stale ? "remote-branch-changed" : "push-failed" };
   },
   async deliverBranch({ kernelDir, gitDir, branch, commit }) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(`--git-dir=${kernelDir}`, commit)) {

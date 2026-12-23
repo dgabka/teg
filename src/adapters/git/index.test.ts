@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer } from "node:net";
+import type { AddressInfo, Server } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { promisify } from "node:util";
 import { testRootPrefix } from "../../paths.ts";
 import { bareRepository, fixtureGit, fixtureGitConfig } from "../../testkit/index.ts";
 import { git } from "./index.ts";
@@ -323,4 +330,128 @@ test("forge delivery pushes only the accepted commit, replays without updating, 
   for (let i = 0; i < 2; i++) assert.deepEqual(await git.pushBranch(revision), { status: "pushed" });
   assert.equal(fixtureGit(source, "rev-parse", ref), second);
   assert.equal((await readFile(updates, "utf8")).trim().split("\n").length, 2);
+});
+
+const exec = promisify(execFile);
+const shell = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+
+// A killed process stays listed until its new parent has collected it.
+async function ends(ended: () => Promise<boolean>, message: string) {
+  for (let attempt = 0; attempt < 20 && !await ended(); attempt++) await setTimeout(50);
+  assert.ok(await ended(), message);
+}
+
+async function listen(t: { after(run: () => unknown): void }, server: Server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return `127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function remoteFixture(t: { after(run: () => unknown): void }) {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, first } = await bareRepository(root);
+  const gitDir = join(root, "checkout.git");
+  const kernelDir = join(root, "kernel.git");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  assert.equal((await git.copyCommit({ id: "start", gitDir, kernelDir, commit: first, base: first })).status, "accepted");
+  return { root, source, gitDir, push: { kernelDir, branch: "fix/file", commit: first, lastPushed: null } };
+}
+
+test("remote commands in a terminal fail without prompting for HTTPS or SSH credentials", { timeout: 60_000 }, async t => {
+  const { root, push } = await remoteFixture(t);
+  let requests = 0;
+  const host = await listen(t, createHttpServer((_request, response) => {
+    requests++;
+    response.writeHead(401, { "WWW-Authenticate": 'Basic realm="test"' }).end();
+  }));
+  const askpass = join(root, "askpass");
+  await writeFile(askpass, `#!/bin/sh\necho asked >> ${shell(join(root, "asked"))}\necho secret\n`, { mode: 0o700 });
+  // Stands in for ssh, which asks for passwords, passphrases and host keys on the terminal.
+  const ssh = join(root, "ssh");
+  await writeFile(ssh, `#!/bin/sh\necho used >> ${shell(join(root, "ssh-used"))}\n(echo SSH-PROMPT > /dev/tty) 2>/dev/null\nexit 255\n`, { mode: 0o700 });
+  const program = join(root, "remote.mjs");
+  await writeFile(program, `import { git } from ${JSON.stringify(new URL("index.ts", import.meta.url).href)};
+    for (const repository of ["http://${host}/project.git", "ssh://git@example.invalid/project.git"]) {
+      console.log(JSON.stringify(await git.pushBranch({ ...${JSON.stringify(push)}, repository })));
+      console.log(JSON.stringify(await git.fetchCheckout({ source: repository, repository, gitDir: ${JSON.stringify(join(root, "new.git"))} })));
+    }
+    console.log("finished");\n`);
+  const command = [process.execPath, program];
+  const child = spawn("script", process.platform === "darwin" ? ["-q", "/dev/null", ...command]
+    : ["-qec", command.map(shell).join(" "), "/dev/null"],
+  { env: { ...process.env, GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, GIT_SSH_COMMAND: shell(ssh) },
+    stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+  await once(child, "close");
+  assert.match(output, /finished/);
+  assert.equal(output.match(/"push-failed"/g)?.length, 2);
+  assert.equal(output.match(/"repository-unavailable"/g)?.length, 2);
+  assert.doesNotMatch(output, /Username|Password|SSH-PROMPT/);
+  assert.ok(requests >= 2);
+  assert.equal((await readFile(join(root, "ssh-used"), "utf8")).trim().split("\n").length, 2);
+  await assert.rejects(stat(join(root, "asked")), { code: "ENOENT" });
+});
+
+test("a remote command to a server that never answers ends at its limit with its children", { timeout: 60_000 }, async t => {
+  const { root, source, gitDir, push } = await remoteFixture(t);
+  let connections = 0;
+  const host = await listen(t, createServer(socket => {
+    connections++;
+    socket.on("error", () => {});
+    socket.resume();
+  }));
+  const silent = `http://${host}/project.git`;
+  const limits = { exchangeMs: 1000, transferMs: 1000 };
+  const commands = {
+    push: () => git.pushBranch({ ...push, repository: silent }, limits),
+    "ls-remote": () => git.fetchCheckout({ source: silent, repository: silent, gitDir }, limits),
+    // A reachable address leaves only the transfer from the source to wait for.
+    fetch: () => git.fetchCheckout({ source: silent, repository: source, gitDir }, { ...limits, exchangeMs: 30_000 }),
+    clone: () => git.fetchCheckout({ source: silent, repository: source, gitDir: join(root, "new.git") }, { ...limits, exchangeMs: 30_000 }),
+  };
+  for (const [name, command] of Object.entries(commands)) {
+    const before = connections;
+    assert.deepEqual(await command(), name === "push" ? { status: "push-failed" } : { error: "repository-unavailable" }, name);
+    assert.equal(connections, before + 1, name);
+    await ends(async () => !(await exec("ps", ["-A", "-o", "args="])).stdout.includes(host), `${name} left a process`);
+  }
+  assert.deepEqual((await readdir(root)).filter(name => name.startsWith(".clone-")), []);
+});
+
+test("a push that reached the remote before its limit counts as pushed when repeated", { timeout: 30_000 }, async t => {
+  const { root, source, push } = await remoteFixture(t);
+  const hook = join(source, "hooks", "post-receive");
+  const pid = join(root, "hook-pid");
+  await writeFile(hook, `#!/bin/sh\necho $$ > ${shell(pid)}\nexec sleep 60\n`, { mode: 0o700 });
+  const request = { ...push, repository: source };
+  assert.deepEqual(await git.pushBranch(request, { exchangeMs: 3000, transferMs: 3000 }), { status: "push-failed" });
+  assert.equal(fixtureGit(source, "rev-parse", "refs/heads/fix/file"), push.commit);
+  const hookPid = Number(await readFile(pid, "utf8"));
+  await ends(async () => {
+    try { process.kill(hookPid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  }, "the hook is still running");
+  assert.deepEqual(await git.pushBranch(request), { status: "pushed" });
+});
+
+test("remote commands still use the user's credential helper", { timeout: 30_000 }, async t => {
+  const { root, push } = await remoteFixture(t);
+  const authorizations = new Set<string | undefined>();
+  const host = await listen(t, createHttpServer((request, response) => {
+    authorizations.add(request.headers.authorization);
+    response.writeHead(request.headers.authorization ? 404 : 401, { "WWW-Authenticate": 'Basic realm="test"' }).end();
+  }));
+  const config = join(root, "global.gitconfig");
+  await writeFile(config, `[include]\npath = ${fixtureGitConfig}\n[credential]\nhelper = "!f() { echo username=user; echo password=secret; }; f"\n`);
+  process.env.GIT_CONFIG_GLOBAL = config;
+  t.after(() => { process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig; });
+  const expected = `Basic ${Buffer.from("user:secret").toString("base64")}`;
+  const repository = `http://${host}/project.git`;
+  assert.deepEqual(await git.pushBranch({ ...push, repository }), { status: "push-failed" });
+  assert.ok(authorizations.delete(expected));
+  assert.deepEqual(await git.fetchCheckout({ source: repository, repository, gitDir: join(root, "new.git") }), { error: "repository-unavailable" });
+  assert.ok(authorizations.has(expected));
 });
