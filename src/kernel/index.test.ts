@@ -299,7 +299,7 @@ async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commi
   const clock = fakeClock(42);
   const { kernel, record, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
     "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice",
-    "rerun-1", "rerun-2", "rerun-failure", "revision-message", "revision-copy", "revision-notice", "revision-delivery"],
+    "rerun-1", "rerun-2", "rerun-failure", "revision-message", "revision-copy", "revision-notice", "revision-delivery", "revision-ready"],
     true, undefined, clock, path);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
@@ -445,7 +445,7 @@ const rerunCommand = { version: 1, kind: "rerun-failed-ci", sequence: 1, taskId:
 const failingRun = { ...failingCheck, run: { id: 101, attempt: 2 } };
 const chiefLaunch = { agentId: "chief", launchNumber: 1 };
 
-test("a waiver does not follow a Task sent back and delivered at another commit", async t => {
+test("a revised pull request needs a new Gate and only its current commit can be accepted", async t => {
   const { kernel, clock, forge, pr, read } = await startForgeReads(t);
   const taskId = "task-1";
   const goalId = "goal-1";
@@ -484,6 +484,17 @@ test("a waiver does not follow a Task sent back and delivered at another commit"
   assert.deepEqual(kernel.waiveForgeGate({ goalId, commit: revised }), { ok: false, reason: "forge-gate-waiting" });
   assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url: pr.url, forgeGate: "waiting" });
   assert.equal(kernel.status().goals[0].state, "open");
+  for (let i = 0; i < 2; i++) {
+    clock.advance(30_000);
+    const poll = kernel.pendingEffects().find(effect => effect.kind === "read-ci")!;
+    assert.ok(kernel.ciReadFinished(poll.id, poll.readAt, { commit: revised, results: [passedCheck] }).ok);
+  }
+  const markReady = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+  assert.ok(kernel.pullRequestDraftFinished(markReady.id, false, await forge.setDraft(markReady)).ok);
+  assert.deepEqual(kernel.acceptGoal({ goalId }), { ok: false, reason: "commit-required" });
+  assert.deepEqual(kernel.acceptGoal({ goalId, commit }), { ok: false, reason: "commit-mismatch" });
+  assert.deepEqual(kernel.acceptGoal({ goalId, commit: original }), { ok: false, reason: "commit-mismatch" });
+  assert.ok(kernel.acceptGoal({ goalId, commit: revised }).ok);
 });
 
 test("a waiver supersedes a requested rerun even if its result arrives later", async t => {
@@ -1084,6 +1095,20 @@ test("a Specialist remains available until its other Goal has been accepted", t 
   assert.ok(kernel.agentDisconnected(identity.agentId).ok);
   assert.equal(kernel.status().agents[0].state, "retired");
   assert.equal(kernel.launch({ agentId: identity.agentId }).ok, false);
+});
+
+test("reporting the GitHub start commit produces a result but no delivery to accept", t => {
+  const { kernel } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1", "copy-1"]);
+  const repository = "https://github.com/owner/project.git";
+  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository } }).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.reportOutcome({ agentId: "agent-1", launchNumber: 1 },
+    { attemptId: "attempt-1", result: "done", summary: "Already fixed", commit }).ok);
+  assert.ok(kernel.copyCommitFinished("copy-1", { status: "accepted", commits: [] }).ok);
+  assert.equal(kernel.status().tasks[0].resultCommit, commit);
+  assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1", commit }), { ok: false, reason: "unexpected-commit" });
+  assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
 });
 
 for (const withRepository of [false, true]) {

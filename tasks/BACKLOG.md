@@ -80,6 +80,13 @@ Work in the order listed. TASK-001, TASK-015 and TASK-002 carry the riskiest int
 
 Planned on 2026-12-21. Scope: [ROADMAP.md](../docs/ROADMAP.md) M2.
 
+### Manual acceptance ([TASK-035](M02/TASK-035.md))
+
+| Run | Date | Host | Model | Goal | Pull request |
+| --- | --- | --- | --- | --- | --- |
+| Scratch GitHub check | Pending | — | — | — | — |
+| [README](../README.md) with a real model | Pending | — | — | — | — |
+
 ### Decisions
 
 Decided while preparing M2, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [ADR 0023](../docs/adr/0023-draft-until-ci-passes.md) record:

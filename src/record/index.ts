@@ -357,7 +357,10 @@ export function openRecord(path: string) {
     },
     goalAcceptance(id: string) {
       return db.prepare(`SELECT g.task_id AS taskId, g.state,
-        CASE WHEN g.delivered_checkout IS NOT NULL AND a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS commitId
+        CASE WHEN a.outcome = 'done' AND (g.delivered_checkout IS NOT NULL OR
+          (SELECT pr.stage = 'ready' AND json_extract(pr.request, '$.commit') = json_extract(a.reported, '$.commit')
+           FROM pull_request_effects pr WHERE pr.task_id = t.id ORDER BY pr.rowid DESC LIMIT 1))
+        THEN json_extract(a.reported, '$.commit') END AS commitId
         FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id WHERE g.id = ?`)
         .get(id) as { taskId: string; state: Status["goals"][number]["state"]; commitId: string | null } | undefined;
     },
