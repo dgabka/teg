@@ -84,8 +84,14 @@ Planned on 2026-12-21. Scope: [ROADMAP.md](../docs/ROADMAP.md) M2.
 
 | Run | Date | Host | Model | Goal | Pull request |
 | --- | --- | --- | --- | --- | --- |
-| Scratch GitHub check | Pending | — | — | — | — |
-| [README](../README.md) with a real model | Pending | — | — | — | — |
+| Passing CI | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `1a127674` | [teg-scratch#1](https://github.com/dgabka/teg-scratch/pull/1) |
+| Failing CI, then a rerun | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `67e47ab4` | [teg-scratch#2](https://github.com/dgabka/teg-scratch/pull/2) |
+| Failing CI, then a send-back | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `b2a3ab1c` | [teg-scratch#4](https://github.com/dgabka/teg-scratch/pull/4) |
+| Failing CI, then a waiver | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `7e03fc57` | [teg-scratch#3](https://github.com/dgabka/teg-scratch/pull/3) |
+| Repository without CI | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `1939f8ed` | [teg-scratch-noci#1](https://github.com/dgabka/teg-scratch-noci/pull/1) |
+| [README](../README.md) with a real model | 2026-12-23 | `hyperion` | `openai-codex/gpt-6.2-sol`, low | `1a127674` | [teg-scratch#1](https://github.com/dgabka/teg-scratch/pull/1) |
+
+Run at `fab5c90` with `gh` 2.108.0 in place of the dev shell's 2.98.0. All five Goals were accepted. Apart from the repository names, nothing on GitHub mentions Teg.
 
 ### Decisions
 
@@ -121,7 +127,7 @@ Decided while preparing M2, beyond what REQUIREMENTS.md, ARCHITECTURE.md and [AD
 
 Work in the order listed. TASK-021, TASK-024 and TASK-035 carry the riskiest integration: Chief's visible tab, its journaled commands and the whole flow. They are assigned to the escalation engineer.
 
-TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-batch-review.md). TASK-035 stays in progress until its manual runs are recorded.
+TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-batch-review.md). TASK-035's manual runs are recorded above.
 
 | ID | Title | Status | Dependencies | Commit | Review |
 | --- | --- | --- | --- | --- | --- |
@@ -141,7 +147,7 @@ TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-ba
 | [TASK-032](M02/TASK-032.md) | A failed forge Gate reaches Chief with the failing logs | implemented | TASK-025, TASK-030, TASK-031 | `de74269` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-033](M02/TASK-033.md) | Chief reruns failed CI jobs | implemented | TASK-030, TASK-031 | `88cb7df` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-034](M02/TASK-034.md) | The user waives a failed forge Gate | implemented | TASK-030 | `b1f023d` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-035](M02/TASK-035.md) | Run M2 end to end | in-progress | TASK-023, TASK-032, TASK-033, TASK-034 | `760b8b2` | [batch review](../reviews/M02-batch-review.md) |
+| [TASK-035](M02/TASK-035.md) | Run M2 end to end | implemented | TASK-023, TASK-032, TASK-033, TASK-034 | `760b8b2` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-037](M02/TASK-037.md) | A Git failure in delivery or cleanup is reported and leaves the kernel running | implemented | none | `665577f` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-038](M02/TASK-038.md) | A send-back without a new commit keeps the delivered result | implemented | none | `dbefdc0` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-039](M02/TASK-039.md) | A failed CI read is shown and never fails the forge Gate | implemented | none | `b318624` | [batch review](../reviews/M02-batch-review.md) |
@@ -152,7 +158,7 @@ TASK-037 to TASK-047 correct findings of [M02-batch-review.md](../reviews/M02-ba
 | [TASK-044](M02/TASK-044.md) | Chief sees forge delivery, and cannot publish Teg's identifiers | implemented | none | `cf0042d` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-045](M02/TASK-045.md) | Stopping the kernel ends its remote Git commands | implemented | none | `c45e6e0` | [batch review](../reviews/M02-batch-review.md) |
 | [TASK-046](M02/TASK-046.md) | The architecture text and the dev shell match the code | implemented | none | `c71a5f9` | [batch review](../reviews/M02-batch-review.md) |
-| [TASK-047](M02/TASK-047.md) | Stopping the kernel records no failure for a command it interrupts | ready | none | | |
+| [TASK-047](M02/TASK-047.md) | Stopping the kernel records no failure for a command it interrupts | implemented | none | `1a322f0` | [batch review](../reviews/M02-batch-review.md) |
 
 ### Coverage
 

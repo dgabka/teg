@@ -1,8 +1,8 @@
 # M2 batch review
 
-Review of the M2 implementation, `07ce41a` to `760b8b2` on top of `fd8d9cc`, against [BACKLOG.md](../tasks/BACKLOG.md), the M2 tickets and the approved design. The corrections are `665577f` and `dbefdc0` to `c71a5f9`. Locations of BR-11 to BR-22 refer to `760b8b2`, those of BR-23 to BR-26 to `cf0042d`, and that of BR-27 to `c71a5f9`. Finding numbers continue from [M01-batch-review.md](M01-batch-review.md).
+Review of the M2 implementation, `07ce41a` to `760b8b2` on top of `fd8d9cc`, against [BACKLOG.md](../tasks/BACKLOG.md), the M2 tickets and the approved design. The corrections are `665577f`, `dbefdc0` to `c71a5f9`, and `1a322f0`. Locations of BR-11 to BR-22 refer to `760b8b2`, those of BR-23 to BR-26 to `cf0042d`, and that of BR-27 to `c71a5f9`. Finding numbers continue from [M01-batch-review.md](M01-batch-review.md).
 
-Verdict: **approved**. BR-11 to BR-25 are corrected. BR-27 is minor and open, and BR-26 is optional. M2's acceptance still needs the manual runs of [TASK-035](../tasks/M02/TASK-035.md).
+Verdict: **approved**. BR-11 to BR-25 and BR-27 are corrected. BR-26 is optional. The manual runs of [TASK-035](../tasks/M02/TASK-035.md) are recorded in the [backlog](../tasks/BACKLOG.md#manual-acceptance-task-035).
 
 ## Critical
 
@@ -125,7 +125,7 @@ Verdict: **approved**. BR-11 to BR-25 are corrected. BR-27 is minor and open, an
 - **Location:** `src/daemon/index.ts:335–338`, `:569`; `src/adapters/model-login/index.ts:21–25`.
 - **Requirement:** ARCHITECTURE "Recovery": the Record is the intent, and a restart repeats an unfinished effect.
 - **Impact:** A signal from the terminal also reaches the kernel's other child processes. If it ends `pi auth print-bearer-token` while an Agent launches, the kernel records a failed login before it exits, and the Task fails for good. Ctrl+C has done this since M1. A closed terminal does it since `c45e6e0`, which handles SIGHUP: before, the effect stayed pending. Both were reproduced. The call lasts seconds, so the window is short. A CI log being fetched is likewise recorded as unavailable (inferred).
-- **Correction:** Once the kernel is stopping, an interrupted command records no result: [TASK-047](../tasks/M02/TASK-047.md).
+- **Correction:** Once the kernel is stopping, an interrupted command records no result: [TASK-047](../tasks/M02/TASK-047.md). Corrected in `1a322f0`.
 
 ## Suggestions
 
@@ -142,5 +142,3 @@ At `c71a5f9`, type checking, lint and the protocol tests on Bun pass. All 330 un
 The integration, conformance and scenario suites pass on Linux, except that "Pi cancels overflow compaction" fails now and then with "Pi did not settle". It also failed 1 of 12 runs at `fd8d9cc`, so M2 did not cause it.
 
 A Record written by `760b8b2` with a sent-back Task upgrades to the current schema with its events intact, and its forge Gate resumes.
-
-Not verified: the GitHub check and the real-model run that TASK-035 still lists as pending.

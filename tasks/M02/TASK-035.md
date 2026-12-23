@@ -1,6 +1,6 @@
 # TASK-035: Run M2 end to end
 
-Status: in-progress
+Status: implemented
 Dependencies: TASK-023, TASK-032, TASK-033, TASK-034
 
 ## Objective
