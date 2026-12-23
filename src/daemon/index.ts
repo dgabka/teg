@@ -5,7 +5,7 @@ import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { githubForge } from "../adapters/forge-github/index.ts";
-import { git } from "../adapters/git/index.ts";
+import { git, remoteLimits } from "../adapters/git/index.ts";
 import { rexHost } from "../adapters/host-rex/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
@@ -274,6 +274,8 @@ type DaemonOptions = Pick<KernelOptions, "home"> &
   modelLogin?: ModelLogin;
   forge?: Forge;
   piProfile?: string;
+  /** Aborted to stop the kernel, also while it starts. close() aborts it too. */
+  stopping?: AbortController;
 };
 
 export async function startDaemon(options: DaemonOptions) {
@@ -296,20 +298,23 @@ export async function startDaemon(options: DaemonOptions) {
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),
   });
   let effects = Promise.resolve();
-  let closing = false;
+  const stopping = options.stopping ?? new AbortController();
+  const stop = stopping.signal;
+  const remoteOptions = { ...remoteLimits, abort: stop };
   async function createGoal({ repository, ...input }: CreateGoalRequest) {
-    if (closing) return { ok: false, reason: "invalid-message" } as const;
+    if (stop.aborted) return { ok: false, reason: "invalid-message" } as const;
     if (!repository) return kernel.createGoal(input);
     const { address, branch, startCommit } = repository;
     const identified = await git.identify(address);
-    if (closing) return { ok: false, reason: "invalid-message" } as const;
+    if (stop.aborted) return { ok: false, reason: "invalid-message" } as const;
     return kernel.createGoal({ ...input, repository: { branch, startCommit,
       ...("error" in identified ? { source: address, ...identified } : identified) } });
   }
   function runEffects(): Promise<void> {
-    if (closing) return effects;
+    if (stop.aborted) return effects;
     effects = effects.then(async () => {
       for (;;) {
+        if (stop.aborted) return;
         if (kernel.launchesAllowed()) {
           const connected = listener.running().filter(id => listener.deliveryChannel(id));
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
@@ -324,6 +329,7 @@ export async function startDaemon(options: DaemonOptions) {
               (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
         if (!pending.length) return;
         for (const effect of pending) {
+          if (stop.aborted) return;
           let result;
           switch (effect.kind) {
             case "model-token": {
@@ -358,7 +364,7 @@ export async function startDaemon(options: DaemonOptions) {
               const { repository, source } = identified;
               const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
               const branch = record.goalForTask(effect.taskId)?.branch ?? undefined;
-              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !task.startCommit });
+              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !task.startCommit }, remoteOptions);
               if ("error" in fetched) {
                 result = kernel.checkoutFinished(effect.id, fetched);
                 break;
@@ -388,7 +394,7 @@ export async function startDaemon(options: DaemonOptions) {
             }
             case "push-branch": {
               const { kernelDir } = repositoryPaths(options.state, effect.repository);
-              result = kernel.pushBranchFinished(effect.id, await git.pushBranch({ ...effect, kernelDir }));
+              result = kernel.pushBranchFinished(effect.id, await git.pushBranch({ ...effect, kernelDir }, remoteOptions));
               break;
             }
             case "deliver-pull-request":
@@ -471,6 +477,9 @@ export async function startDaemon(options: DaemonOptions) {
           if (!result.ok) throw new Error(`${effect.kind} result rejected: ${result.reason}`);
         }
       }
+    }).catch(error => {
+      // An interrupted remote command has no result, so its effect stays pending for the next start.
+      if (!stop.aborted || error !== stop.reason) throw error;
     });
     return effects;
   }
@@ -478,7 +487,7 @@ export async function startDaemon(options: DaemonOptions) {
   try {
     kernel.recoverFailedLaunches();
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
-      if (!closing && record.retirement(agentId)) void runEffects().catch(crash);
+      if (!stop.aborted && record.retirement(agentId)) void runEffects().catch(crash);
     });
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
@@ -494,7 +503,7 @@ export async function startDaemon(options: DaemonOptions) {
       throw error;
     }
     async function execute<T extends { ok: boolean }>(command: () => T) {
-      if (closing) throw new Error("Daemon is closing");
+      if (stop.aborted) throw new Error("Daemon is closing");
       try {
         const result = command();
         if (result.ok) await runEffects();
@@ -530,7 +539,7 @@ export async function startDaemon(options: DaemonOptions) {
         return result;
       },
       async close() {
-        closing = true;
+        stopping.abort();
         clearInterval(timer);
         try {
           await effects;
@@ -555,13 +564,18 @@ if (import.meta.main) {
     process.umask(0o077);
     const paths = tegPaths();
     const { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } = process.env;
-    const daemon = await startDaemon({ ...paths, recordPath: paths.record, rexSocket: socket,
+    const stopping = new AbortController();
+    // The handlers stay, so that a second signal cannot end the kernel before its remote Git command.
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => stopping.abort());
+    const daemon = await startDaemon({ ...paths, stopping, recordPath: paths.record, rexSocket: socket,
       host: rexHost({ socket, env: { PATH, HOME, XDG_RUNTIME_DIR, PI_CODING_AGENT_DIR } }, paths.home),
     });
-    console.log(`Teg kernel listening on ${paths.userSocket}`);
-    const stop = () => { void daemon.close().catch(crash); };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    const close = () => { void daemon.close().catch(crash); };
+    if (stopping.signal.aborted) close();
+    else {
+      stopping.signal.addEventListener("abort", close);
+      console.log(`Teg kernel listening on ${paths.userSocket}`);
+    }
   } catch (error) {
     crash(error instanceof Error ? error.message : error);
   }

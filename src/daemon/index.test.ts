@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
+import { createConnection, createServer as createSocketServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { git } from "../adapters/git/index.ts";
 import { piModelLogin } from "../adapters/model-login/index.ts";
@@ -1336,6 +1337,128 @@ test("a push that lacks credentials does not hold up another Agent's message", {
     await daemon.close();
   }
 });
+
+for (const command of ["ls-remote", "clone", "push"] as const) {
+  test(`stopping the kernel process during ${command} leaves no Git process and keeps the effect`, { timeout: 180_000 }, async t => {
+    const { paths, source, config, wiring, deliver } = await githubFixture(t);
+    const reachable = await readFile(config, "utf8");
+    let connections = 0;
+    const server = createSocketServer(socket => {
+      connections++;
+      socket.on("error", () => {});
+      socket.resume();
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const silent = `http://${host}/project.git`;
+
+    await mkdir(paths.config, { recursive: true });
+    await writeFile(join(paths.config, "engineer.md"), "# Engineer\n");
+    const model = { provider: "openai-codex", id: "gpt-5.4", thinking: "high" };
+    await writeFile(join(paths.config, "config.json"), JSON.stringify({ checkouts: [], roles: [
+      { name: "lead", kind: "chief", model, instructions: "engineer.md" },
+      { name: "engineer", kind: "specialist", model, instructions: "engineer.md" },
+    ] }));
+    // Neither the forge nor a model provider may be contacted.
+    const bin = join(paths.root, "bin");
+    await mkdir(bin);
+    for (const name of ["gh", "pi"]) await writeFile(join(bin, name), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    async function start() {
+      const kernel = spawn(process.execPath, [join(import.meta.dirname, "index.ts"), "--rex-socket", paths.rexSocket], {
+        env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime, PATH: `${bin}:${process.env.PATH}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      t.after(() => kernel.kill("SIGKILL"));
+      let output = "";
+      for (const stream of [kernel.stdout, kernel.stderr]) stream.on("data", chunk => { output += chunk; });
+      const exited = once(kernel, "exit");
+      const until = async (condition: () => boolean | Promise<boolean>) => {
+        while (!await condition()) {
+          assert.equal(kernel.exitCode ?? kernel.signalCode, null, output);
+          await delay(50);
+        }
+      };
+      return { kernel, exited, until, output: () => output };
+    }
+    const inspect = <T>(read: (record: ReturnType<typeof openRecord>) => T) => {
+      const record = openRecord(paths.record);
+      try { return read(record); } finally { record.close(); }
+    };
+
+    if (command === "push") {
+      // A failed push leaves a retry that is due when the next kernel starts.
+      await writeFile(config, `${reachable}[url "${join(paths.root, "absent")}/"]\npushInsteadOf = https://github.com/\n`);
+      const daemon = await startDaemon(wiring);
+      try { await deliver(daemon); } finally { await daemon.close(); }
+      await writeFile(config, `${reachable}[url "http://${host}/"]\npushInsteadOf = https://github.com/\n`);
+    } else if (command === "clone") {
+      await mkdir(paths.state, { recursive: true });
+      inspect(record => {
+        const kernel = createKernel(record, { ...wiring, newId: randomUUID, agentDirectory: () => paths.piProfile, workspaceDirectory: () => paths.state });
+        // Only the transfer from the source has to wait.
+        assert.ok(kernel.createGoal({ ...plan, repository: { source: silent, repository: source, branch: "fix/file",
+          startCommit: fixtureGit(source, "rev-parse", "main") } }).ok);
+      });
+    }
+
+    const kind = command === "push" ? "push-branch" : "fetch-checkout";
+    const effects = () => inspect(record => record.pendingEffects().filter(effect => effect.kind === kind));
+    const realGit = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+    let created = command !== "ls-remote";
+    let before = created ? effects() : [];
+    for (const signals of [["SIGINT"], ["SIGTERM"], ["SIGHUP"], ["SIGINT", "SIGINT"]] as const) {
+      const seen = connections;
+      // Git that is slow to end keeps the kernel running when the second signal arrives.
+      if (signals.length > 1) await writeFile(join(bin, "git"), `#!/bin/sh\ntrap '' TERM\n'${realGit}' "$@"\ncode=$?\n[ $code = 0 ] || sleep 1\nexit $code\n`, { mode: 0o700 });
+      const { kernel, exited, until, output } = await start();
+      if (!created) {
+        // The first command runs in a started kernel, and the later ones while it starts.
+        await until(() => output().includes("listening"));
+        await cli(paths, "dev-create-task", "engineer", silent, "fix/file", "Edit file.txt.");
+        created = true;
+      }
+      await until(() => connections > seen);
+      const at = performance.now();
+      for (const signal of signals) {
+        kernel.kill(signal);
+        await delay(50);
+      }
+      assert.deepEqual(await exited, [0, null], `${signals}: ${output()}`);
+      assert.ok(performance.now() - at < 5000, `${signals} took too long`);
+      // A killed process stays listed until its new parent has collected it.
+      const left = async () => (await exec("ps", ["-A", "-o", "args="])).stdout.split("\n")
+        .filter(args => args.includes(host) || args.includes(paths.root));
+      for (let attempt = 0; attempt < 20 && (await left()).length; attempt++) await delay(50);
+      assert.deepEqual(await left(), [], `${signals}`);
+      if (!before.length) before = effects();
+      assert.equal(before.length, 1);
+      assert.deepEqual(effects(), before);
+      assert.ok(inspect(record => !record.events().some(event => event.kind === "checkout-failed")));
+      assert.equal(connections, seen + 1, "another command started");
+    }
+
+    const { taskId } = before[0] as { taskId: string };
+    await rm(join(bin, "git"));
+    const pushes = join(source, "pushes");
+    await writeFile(join(source, "hooks", "post-receive"), `#!/bin/sh\ncat >> '${pushes}'\n`, { mode: 0o700 });
+    await writeFile(config, `${reachable}[url "${source}"]\ninsteadOf = ${silent}\n`);
+    const { kernel, exited, until, output } = await start();
+    await until(() => output().includes("listening"));
+    // The Record has one writer, so it is read only once the kernel has exited.
+    const finished = command === "push" ? /\| pushed$/m : new RegExp(`${taskId}: (?!pending)`);
+    await until(async () => finished.test((await status(paths)).stdout));
+    kernel.kill("SIGTERM");
+    assert.deepEqual(await exited, [0, null], output());
+    assert.deepEqual(effects(), []);
+    if (command === "push") {
+      assert.equal(inspect(record => record.pushStatus(taskId))?.state, "pushed");
+      assert.equal((await readFile(pushes, "utf8")).trim().split("\n").length, 1);
+    } else {
+      assert.ok(inspect(record => record.task(taskId))?.checkout);
+    }
+  });
+}
 
 test("a branch whose pull request was merged gets one new pull request, also after a lost reply and restart", async t => {
   const { forge, pullRequests, paths, source, clock, wiring, deliver } = await githubFixture(t);
