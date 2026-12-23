@@ -82,8 +82,7 @@ type CopyCommitEffect = {
   gitDir: string; commit: string; base: string;
 };
 export type BranchDelivery = { branch: string; gitDir: string; commit: string };
-// Effects from Records predating send-back lack the attempt ID.
-type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; attemptId?: string; repository: string };
+type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; taskId: string; repository: string };
 type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string; taskId: string; agentId: string };
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
 export type PushBranch = { repository: string; branch: string; commit: string; lastPushed: string | null };
@@ -359,9 +358,9 @@ export function openRecord(path: string) {
     goalAcceptance(id: string) {
       return db.prepare(`SELECT g.task_id AS taskId, g.state,
         CASE WHEN a.outcome = 'done' AND (g.delivered_checkout IS NOT NULL OR
-          (SELECT pr.stage = 'ready' AND json_extract(pr.request, '$.commit') = json_extract(a.reported, '$.commit')
+          (SELECT pr.stage = 'ready' AND json_extract(pr.request, '$.commit') = t.result_commit
            FROM pull_request_effects pr WHERE pr.task_id = t.id ORDER BY pr.rowid DESC LIMIT 1))
-        THEN json_extract(a.reported, '$.commit') END AS commitId
+        THEN t.result_commit END AS commitId
         FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id WHERE g.id = ?`)
         .get(id) as { taskId: string; state: Status["goals"][number]["state"]; commitId: string | null } | undefined;
     },
@@ -474,13 +473,17 @@ export function openRecord(path: string) {
         .get(attemptId) as { request: string; tails: string | null } | undefined);
     },
     stopForgeGate(taskId: string) {
-      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', ci = NULL, retry_at = NULL, rerun = NULL
+      // The Gate is kept, so that reading can resume if the attempt adds no commit.
+      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', retry_at = NULL, rerun = NULL
         WHERE task_id = ? AND (stage = 'waiting' OR json_extract(rerun, '$.state') = 'requested')`).run(taskId);
+    },
+    restartForgeLimits(id: string, at: number) {
+      db.prepare("UPDATE pull_request_effects SET delivered_at = ? WHERE id = ?").run(at, id);
     },
     deferPullRequest(id: string, error: string, retryAt: number) {
       db.prepare("UPDATE pull_request_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
     },
-    setPullRequestStage(id: string, stage: PullRequestStage) {
+    setPullRequestStage(id: string, stage: PullRequestStage | null) {
       db.prepare("UPDATE pull_request_effects SET stage = ?, error = NULL, retry_at = NULL WHERE id = ?").run(stage, id);
     },
     requestReturnToDraft(taskId: string) {
@@ -495,6 +498,13 @@ export function openRecord(path: string) {
     },
     deferBranchDelivery(id: string, error: string, retryAt: number) {
       db.prepare("UPDATE git_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
+    },
+    latestBranchDelivery(taskId: string) {
+      const row = db.prepare(`SELECT request, result FROM git_effects WHERE task_id = ?
+        AND json_extract(request, '$.kind') = 'deliver-branch' ORDER BY rowid DESC LIMIT 1`)
+        .get(taskId) as { request: string; result: string | null } | undefined;
+      if (row) return { request: JSON.parse(row.request) as DeliverBranchEffect,
+        result: row.result === null ? null : JSON.parse(row.result) as BranchDelivery };
     },
     supersedeBranchDelivery(taskId: string) {
       db.prepare(`UPDATE git_effects SET result = '{"superseded":true}' WHERE task_id = ? AND result IS NULL
@@ -601,7 +611,9 @@ export function openRecord(path: string) {
       g.branch, g.delivered_checkout AS checkout,
       (SELECT e.error FROM git_effects e WHERE e.task_id = t.id AND e.result IS NULL
         AND json_extract(e.request, '$.kind') = 'deliver-branch') AS deliveryError,
-      CASE WHEN a.outcome = 'done' THEN json_extract(a.reported, '$.commit') END AS resultCommit
+      CASE WHEN a.outcome = 'done' THEN COALESCE(json_extract(a.reported, '$.commit'),
+        CASE WHEN EXISTS (SELECT 1 FROM git_effects e WHERE e.task_id = t.id
+          AND json_extract(e.request, '$.kind') IN ('deliver-branch', 'push-branch')) THEN t.result_commit END) END AS resultCommit
       FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id ORDER BY g.rowid`).all() as
       (Omit<Status["goals"][number], "delivery" | "deliveryError"> & { branch: string | null; checkout: string | null; deliveryError: string | null })[])
       .map(({ branch, checkout, deliveryError, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null,
@@ -619,7 +631,10 @@ export function openRecord(path: string) {
         .get(taskId) as { result: string | null; stage: PullRequestStage | null; error: string | null;
           ci: string | null; rerun: string | null } | undefined;
       if (!row) return;
-      const gate = row.ci === null ? null : JSON.parse(row.ci) as ForgeGate;
+      const recorded = row.ci === null ? null : JSON.parse(row.ci) as ForgeGate;
+      // A send-back stops the reads and leaves the Gate at the draft stage.
+      const stopped = row.stage === "draft" && (recorded?.state === "waiting" || recorded?.state === "pending");
+      const gate = stopped ? null : recorded;
       const rerun = row.rerun === null ? null : JSON.parse(row.rerun) as ForgeRerun;
       const status = rerun && { forgeRerun: rerun.state === "requested" ? { state: rerun.state } : rerun };
       const cleared = gate?.state === "waived" ? { forgeGate: "waived" as const, forgeGateWaiver: gate.waiver }

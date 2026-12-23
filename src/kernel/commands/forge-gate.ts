@@ -11,7 +11,7 @@ import { ok, reject } from "./result.ts";
 function currentResult(tx: Tx, taskId: string, commit: string) {
   const task = tx.task(taskId);
   const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
-  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done" && attempt.reported?.commit === commit;
+  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done";
 }
 
 export function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
@@ -43,6 +43,19 @@ export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest
   tx.setForgeGate(id, { state: "waived", waiver: { commit, author: "user", at } }, "mark-ready", null);
   tx.appendEvent({ kind: "forge-gate-waived", taskId, at });
   return ok({ goalId, commit });
+}
+
+/** Reads a Gate again that a send-back stopped. Its limits count from now. */
+export function resumeForgeGate(tx: Tx, id: string, options: KernelOptions) {
+  const delivery = tx.pullRequestEffect(id);
+  if (delivery?.stage !== "draft" || delivery.ci?.state === "failed") return;
+  const { ci, request: { taskId } } = delivery;
+  const at = options.clock.now();
+  tx.restartForgeLimits(id, at);
+  if (ci?.state === "waiting" || ci?.state === "pending") {
+    tx.setForgeGate(id, ci.state === "pending" ? { state: "pending", replacedRuns: ci.replacedRuns } : ci, "waiting", at);
+    tx.appendEvent({ kind: `forge-gate-${ci.state}`, taskId, at });
+  } else tx.setPullRequestStage(id, null); // The Task was sent back before its workflows were inspected.
 }
 
 export function rerunFailedCI(tx: Tx, { taskId }: RerunFailedCI, options: KernelOptions) {

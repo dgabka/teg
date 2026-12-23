@@ -299,7 +299,7 @@ async function deliverDraft(t: Parameters<typeof setup>[0], first: string, commi
   const clock = fakeClock(42);
   const { kernel, record, roles, options } = setup(t, [...chiefIds, "task-1", "fetch-1", "agent-1", conversation,
     "workspace-1", "attempt-1", "message-1", "copy-1", "notice-1", "delivery-1", "notice-2", "failure-notice",
-    "rerun-1", "rerun-2", "rerun-failure", "revision-message", "revision-copy", "revision-notice", "revision-delivery", "revision-ready"],
+    "rerun-1", "rerun-2", "rerun-failure", "revision-message", "revision-copy", "revision-notice", "revision-delivery", "revision-ready", "spare-1", "spare-2", "spare-3", "spare-4"],
     true, undefined, clock, path);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
@@ -367,12 +367,12 @@ const laterCheck = { name: "Lint", url: "https://example.test/lint", status: "pa
 const failingCheck = { name: "Build", url: "https://example.test/build", status: "failed" } as const;
 const pendingCheck = { ...passedCheck, status: "pending" } as const;
 
-async function startForgeReads(t: Parameters<typeof setup>[0], path?: string) {
+async function startForgeReads(t: Parameters<typeof setup>[0], path?: string, inspected = true) {
   const delivered = "2".repeat(40);
   const { kernel, record, clock, repository, forge, pr, options, reruns, setCI } = await deliverDraft(t, commit, delivered, path);
   clock.advance(15_000); // The limits start at draft delivery, not workflow inspection or the first read.
   const inspection = kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows")!;
-  assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
+  if (inspected) assert.ok(kernel.workflowsInspected(inspection.id, ["on: push"]).ok);
   const poll = () => kernel.pendingEffects().find(effect => effect.kind === "read-ci");
   return { kernel, record, clock, forge, pr, options, reruns, poll, async read(results: readonly CIResult[], returnedCommit = delivered) {
     setCI(repository, returnedCommit, results);
@@ -830,6 +830,149 @@ for (const scenario of ["local delivered", "local pending", "forge retrying", "f
   assert.deepEqual(record.events(), events);
 });
 
+for (const repeated of [false, true]) {
+  const how = repeated ? "the current commit" : "no commit";
+  const delivered = "2".repeat(40);
+
+  // Sends the delivered Task back. The returned function ends the new attempt without a new commit.
+  async function sendBack({ kernel, clock }: Awaited<ReturnType<typeof startForgeReads>>) {
+    const specialist = { agentId: "agent-1", launchNumber: 1 };
+    const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs");
+    if (logs) assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
+    const workspace = kernel.pendingEffects().find(effect => effect.kind === "create-workspace")!;
+    assert.ok(kernel.workspaceCreated(workspace.id, workspace).ok);
+    const model = kernel.pendingEffects().find(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === "agent-1"))!;
+    assert.ok(kernel.modelTokenFinished(model.id, { expires: clock.now() + 600_000_000 }).ok);
+    assert.ok(kernel.hello(specialist).ok);
+    assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 10, taskId: "task-1", instructions: "Check it" }).ok);
+    const dispatched = kernel.dispatch("task-1", [specialist.agentId]);
+    assert.ok(dispatched.ok);
+    assert.equal(kernel.status().goals[0].state, "open");
+    return () => {
+      assert.ok(kernel.reportOutcome(specialist, { attemptId: dispatched.value.id, result: "done", summary: "No change needed",
+        ...(repeated && { commit: delivered }) }).ok);
+      const copy = kernel.pendingEffects().find(effect => effect.kind === "copy-commit");
+      assert.equal(copy !== undefined, repeated);
+      if (copy) assert.ok(kernel.copyCommitFinished(copy.id, { status: "accepted", commits: [] }).ok);
+      assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "push-branch" || effect.kind === "deliver-pull-request"));
+      assert.equal(kernel.status().goals[0].resultCommit, delivered);
+    };
+  }
+  async function markReady({ kernel, forge }: Awaited<ReturnType<typeof startForgeReads>>) {
+    const ready = kernel.pendingEffects().find(effect => effect.kind === "set-pull-request-draft")!;
+    assert.equal(ready.draft, false);
+    assert.ok(kernel.pullRequestDraftFinished(ready.id, false, await forge.setDraft(ready)).ok);
+  }
+  function acceptsOnlyDelivered({ kernel }: Awaited<ReturnType<typeof startForgeReads>>) {
+    assert.equal(kernel.status().goals[0].state, "ready");
+    assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1" }), { ok: false, reason: "commit-required" });
+    assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1", commit }), { ok: false, reason: "commit-mismatch" });
+    assert.ok(kernel.acceptGoal({ goalId: "goal-1", commit: delivered }).ok);
+  }
+
+  for (const gate of ["passed", "waived"] as const) for (const markedReady of ["before", "during", "after"] as const) {
+    test(`a ${gate} pull request marked ready ${markedReady} a send-back with ${how} makes the Goal ready`, async t => {
+      const flow = await startForgeReads(t);
+      const { kernel, clock, read } = flow;
+      if (gate === "waived") {
+        await read([failingCheck]);
+        assert.ok(kernel.waiveForgeGate({ goalId: "goal-1", commit: delivered }).ok);
+      } else {
+        await read([passedCheck]);
+        clock.advance(30_000);
+        await read([passedCheck]);
+      }
+      if (markedReady === "before") await markReady(flow);
+      const finish = await sendBack(flow);
+      if (markedReady === "during") await markReady(flow);
+      finish();
+      if (markedReady === "after") {
+        assert.equal(kernel.status().goals[0].state, "open");
+        await markReady(flow);
+      }
+      const pullRequest = kernel.status().tasks[0].pullRequest;
+      assert.ok(pullRequest?.state === "ready" && pullRequest.forgeGate === gate);
+      acceptsOnlyDelivered(flow);
+    });
+  }
+
+  for (const recovery of ["rerun", "waiver"] as const) test(`a failed Gate survives a send-back with ${how} and clears by ${recovery}`, async t => {
+    const flow = await startForgeReads(t);
+    const { kernel, clock, forge, read, poll } = flow;
+    const failed = await read([failingRun]);
+    // An unfinished rerun is cancelled by the send-back; the failure is not.
+    assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+    (await sendBack(flow))();
+    assert.equal(poll(), undefined);
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, failed);
+    assert.equal(kernel.status().goals[0].state, "open");
+    if (recovery === "waiver") assert.ok(kernel.waiveForgeGate({ goalId: "goal-1", commit: delivered }).ok);
+    else {
+      assert.ok(kernel.applyReport(chiefLaunch, { ...rerunCommand, sequence: 11 }).ok);
+      const rerun = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+      const replies = await Promise.all(rerun.runs.map(run => forge.rerunFailedJobs({ ...rerun, run })));
+      assert.ok(kernel.ciRerunFinished(rerun.id, rerun.rerunId, replies).ok);
+      const passed = { ...failingRun, status: "passed" as const, run: { id: 101, attempt: 3 } };
+      await read([passed]);
+      clock.advance(30_000);
+      await read([passed]);
+    }
+    await markReady(flow);
+    acceptsOnlyDelivered(flow);
+  });
+
+  for (const state of ["waiting", "pending"] as const) test(`a ${state} Gate is read again with new limits after a send-back with ${how}`, async t => {
+    const flow = await startForgeReads(t);
+    const { kernel, clock, read, poll } = flow;
+    const limit = state === "waiting" ? 600_000 : 7_200_000;
+    const results = state === "waiting" ? [] : [pendingCheck];
+    const before = await read(results);
+    const finish = await sendBack(flow);
+    clock.advance(limit * 2);
+    assert.equal(poll(), undefined);
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url: flow.pr.url });
+    finish();
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, before);
+    clock.advance(limit - 1);
+    assert.deepEqual(await read(results), before);
+    clock.advance(1);
+    assert.deepEqual(await read(results), { state: "draft", url: flow.pr.url, forgeGate: "failed",
+      forgeGateFailure: { reason: state === "waiting" ? "first-result-timeout" : "completion-timeout", results: [] } });
+  });
+
+  test(`a Gate waiting for a rerun still ignores the replaced failure after a send-back with ${how}`, async t => {
+    const flow = await startForgeReads(t);
+    const { kernel, clock, forge, read } = flow;
+    await read([failingRun]);
+    assert.ok(kernel.applyReport(chiefLaunch, rerunCommand).ok);
+    const rerun = kernel.pendingEffects().find(effect => effect.kind === "rerun-failed-ci")!;
+    const replies = await Promise.all(rerun.runs.map(run => forge.rerunFailedJobs({ ...rerun, run })));
+    assert.ok(kernel.ciRerunFinished(rerun.id, rerun.rerunId, replies).ok);
+    (await sendBack(flow))();
+    assert.deepEqual(await read([failingRun]), { state: "draft", url: flow.pr.url, forgeGate: "pending" });
+    const passed = { ...failingRun, status: "passed" as const, run: { id: 101, attempt: 3 } };
+    for (let i = 0; i < 2; i++) {
+      clock.advance(30_000);
+      await read([passed]);
+    }
+    await markReady(flow);
+    acceptsOnlyDelivered(flow);
+  });
+
+  test(`workflows inspected during a send-back with ${how} are inspected again after it`, async t => {
+    const flow = await startForgeReads(t, undefined, false);
+    const { kernel } = flow;
+    const inspection = () => kernel.pendingEffects().find(effect => effect.kind === "inspect-workflows");
+    const finish = await sendBack(flow);
+    assert.ok(kernel.workflowsInspected(inspection()!.id, []).ok);
+    assert.equal(inspection(), undefined);
+    finish();
+    assert.ok(kernel.workflowsInspected(inspection()!.id, []).ok);
+    await markReady(flow);
+    acceptsOnlyDelivered(flow);
+  });
+}
+
 test("rejected send-backs leave the Record unchanged", t => {
   const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds, "attempt-1", "message-1",
     "notice-1", "notice-2", "task-2", "other", "c11a1b37-7cea-4f4a-9a05-de7df8010303",
@@ -1119,10 +1262,65 @@ test("a refused branch delivery is shown and retried until a newer commit replac
   assert.deepEqual(deliveries(), []);
 });
 
-test("accepting a Goal without a commit ends the retries of its earlier delivery", t => {
+for (const repeated of [false, true]) for (const scenario of ["local delivered", "push retrying", "push stopped"] as const) {
+  test(`${scenario} delivery is kept after a send-back that reports ${repeated ? "its commit" : "no commit"}`, t => {
+    const clock = fakeClock(42);
+    const local = scenario === "local delivered";
+    const repository = local ? start.repository : "https://github.com/owner/project.git";
+    const { kernel, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1",
+      "effect-1", "copy-1", "delivery-1", ...chiefIds, "attempt-2", "message-2", ...(repeated ? ["copy-2"] : []), "notice-1", "notice-2"],
+    true, undefined, clock);
+    const delivered = "2".repeat(40);
+    assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository } }).ok);
+    assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository }).ok);
+    assert.ok(kernel.dispatch("task-1", []).ok);
+    const specialist = { agentId: "agent-1", launchNumber: 1 };
+    assert.ok(kernel.workspaceCreated("workspace-1",
+      { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1", gitDir: preparedCheckout.gitDir }).ok);
+    assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+    assert.ok(kernel.hello(specialist).ok);
+    assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: delivered }).ok);
+    assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+    if (local) assert.ok(kernel.branchDelivered("delivery-1", { branch: start.branch, gitDir: preparedCheckout.gitDir, commit: delivered }).ok);
+    else assert.ok(kernel.pushBranchFinished("delivery-1", { status: scenario === "push stopped" ? "remote-branch-changed" : "push-failed" }).ok);
+    const before = kernel.status();
+    roles.set("lead", { kind: "chief", env: {} });
+    assert.ok(kernel.ensureChief([]).ok);
+    assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Check it" }).ok);
+    assert.ok(kernel.dispatch("task-1", ["agent-1"]).ok);
+    assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "No change needed",
+      ...(repeated && { commit: delivered }) }).ok);
+    if (repeated) assert.ok(kernel.copyCommitFinished("copy-2", { status: "accepted", commits: [] }).ok);
+    assert.deepEqual(kernel.status().goals, before.goals);
+    assert.deepEqual(kernel.status().tasks[0].push, before.tasks[0].push);
+    clock.advance(30_000);
+    const deliveries = kernel.pendingEffects().filter(effect => effect.kind === "deliver-branch" || effect.kind === "push-branch");
+    assert.deepEqual(deliveries.map(({ id }) => id), scenario === "push retrying" ? ["delivery-1"] : []);
+    if (local) {
+      assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1" }), { ok: false, reason: "commit-required" });
+      assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1", commit }), { ok: false, reason: "commit-mismatch" });
+      assert.ok(kernel.acceptGoal({ goalId: "goal-1", commit: delivered }).ok);
+    } else {
+      assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1", commit: delivered }), { ok: false, reason: "goal-not-ready" });
+      if (scenario === "push retrying") {
+        assert.ok(kernel.pushBranchFinished("delivery-1", { status: "pushed" }).ok);
+        const draft = kernel.pendingEffects().find(effect => effect.kind === "deliver-pull-request")!;
+        assert.equal(draft.body, "Changed it");
+        assert.ok(kernel.pullRequestFinished(draft.id, { number: 1, nodeId: "PR_1", url: "https://github.com/owner/project/pull/1" }).ok);
+        assert.ok(kernel.workflowsInspected(draft.id, []).ok);
+        assert.ok(kernel.pullRequestDraftFinished(draft.id, false, { draft: false }).ok);
+        assert.equal(kernel.status().goals[0].state, "ready");
+      }
+    }
+  });
+}
+
+for (const repeated of [false, true]) test(`a pending local delivery finishes after a send-back that reports ${repeated ? "its commit" : "no commit"}`, t => {
   const clock = fakeClock(42);
   const { kernel, roles } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1",
-    "effect-1", "copy-1", "delivery-1", ...chiefIds, "attempt-2", "message-2", "notice-1", "notice-2"], true, undefined, clock);
+    "effect-1", "copy-1", "delivery-1", ...chiefIds, "attempt-2", "message-2", ...(repeated ? ["copy-2"] : []), "notice-1", "notice-2"],
+  true, undefined, clock);
+  const delivered = "2".repeat(40);
   assert.ok(kernel.createGoal(goalInput).ok);
   assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
   assert.ok(kernel.dispatch("task-1", []).ok);
@@ -1131,19 +1329,26 @@ test("accepting a Goal without a commit ends the retries of its earlier delivery
     { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1", gitDir: preparedCheckout.gitDir }).ok);
   assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
   assert.ok(kernel.hello(specialist).ok);
-  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: delivered }).ok);
   assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
   assert.ok(kernel.branchDelivered("delivery-1", { error: "cannot lock ref" }).ok);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
   assert.ok(kernel.applyReport({ agentId: "chief", launchNumber: 1 },
-    { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Drop it" }).ok);
+    { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Check it" }).ok);
   assert.ok(kernel.dispatch("task-1", ["agent-1"]).ok);
-  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "Dropped it" }).ok);
-  assert.ok(kernel.acceptGoal({ goalId: "goal-1" }).ok);
+  assert.ok(kernel.reportOutcome(specialist, { attemptId: "attempt-2", result: "done", summary: "No change needed",
+    ...(repeated && { commit: delivered }) }).ok);
+  if (repeated) assert.ok(kernel.copyCommitFinished("copy-2", { status: "accepted", commits: [] }).ok);
+  assert.deepEqual(kernel.status().goals[0], { id: "goal-1", taskId: "task-1", title: goalInput.title, state: "open",
+    resultCommit: delivered, delivery: null, deliveryError: "cannot lock ref" });
+  assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1" }), { ok: false, reason: "goal-not-ready" });
   clock.advance(30_000);
-  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "deliver-branch"));
-  assert.equal(kernel.status().goals[0].deliveryError, undefined);
+  assert.deepEqual(kernel.pendingEffects().filter(effect => effect.kind === "deliver-branch").map(({ id }) => id), ["delivery-1"]);
+  assert.ok(kernel.branchDelivered("delivery-1", { branch: start.branch, gitDir: preparedCheckout.gitDir, commit: delivered }).ok);
+  assert.equal(kernel.status().goals[0].state, "ready");
+  assert.deepEqual(kernel.acceptGoal({ goalId: "goal-1" }), { ok: false, reason: "commit-required" });
+  assert.ok(kernel.acceptGoal({ goalId: "goal-1", commit: delivered }).ok);
 });
 
 for (const delivered of [true, false]) {

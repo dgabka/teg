@@ -5,7 +5,7 @@ import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
-import { currentDelivery, rerunFailedCI } from "./forge-gate.ts";
+import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
@@ -86,9 +86,7 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
   requestChiefNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
     : `Attempt reported ${result}: ${report.summary}`, options);
-  if (result === "done" && !commit && tx.goalForTask(task.id) && !tx.latestPush(task.id)) {
-    readyWithoutDelivery(tx, task.id, options);
-  }
+  if (result === "done" && !commit && tx.goalForTask(task.id)) finishWithoutNewCommit(tx, task.id, options);
   return ok(undefined);
 }
 
@@ -96,10 +94,25 @@ function referenceIds(tx: Tx, taskId: string, goalId: string | undefined) {
   return [taskId, ...(goalId ? [goalId] : []), ...tx.attemptAndAgentIds()];
 }
 
-function readyWithoutDelivery(tx: Tx, taskId: string, options: KernelOptions) {
-  tx.readyGoal(taskId, null);
+function goalReady(tx: Tx, taskId: string, checkout: string | null, result: string, options: KernelOptions) {
+  tx.readyGoal(taskId, checkout);
   tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
-  requestChiefNotice(tx, taskId, "Goal ready; no branch delivered. See the Task report.", options);
+  requestChiefNotice(tx, taskId, `Goal ready; ${result}`, options);
+}
+
+/** The commit delivered before, if any, stays the result. An unfinished delivery makes the Goal ready when it completes. */
+function finishWithoutNewCommit(tx: Tx, taskId: string, options: KernelOptions) {
+  const branch = tx.latestBranchDelivery(taskId);
+  const push = tx.latestPush(taskId);
+  if (branch) {
+    if (branch.result) goalReady(tx, taskId, branch.request.gitDir, `branch ${branch.request.branch} in ${branch.request.gitDir}.`, options);
+  } else if (push) {
+    const { id } = push.request;
+    if (!currentDelivery(tx, push.request)) return; // A newer commit was withheld because pushes have stopped.
+    const pr = tx.pullRequestEffect(id);
+    if (pr?.stage === "ready" && pr.result && "url" in pr.result) goalReady(tx, taskId, null, `pull request ${pr.result.url}.`, options);
+    else resumeForgeGate(tx, id, options);
+  } else goalReady(tx, taskId, null, "no branch delivered. See the Task report.", options);
 }
 
 export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult, options: KernelOptions) {
@@ -139,18 +152,20 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
     at: options.clock.now() });
   if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
   else if (goal?.branch) {
-    if (task.deliveryKind === "github") {
+    const github = task.deliveryKind === "github";
+    if (commit === base && (github || tx.latestBranchDelivery(taskId))) finishWithoutNewCommit(tx, taskId, options);
+    else if (github) {
       const previous = tx.latestPush(taskId);
-      if (commit !== base && previous?.result?.status !== "remote-branch-changed") {
+      if (previous?.result?.status !== "remote-branch-changed") {
         // A queued revision runs only after its predecessor has been recorded as pushed.
         tx.requestGit({ kind: "push-branch", id: options.newId(), taskId, repository, branch: goal.branch, commit,
           lastPushed: previous?.request.commit ?? null, after: previous?.request.id ?? null });
         tx.requestReturnToDraft(taskId);
-      } else if (!previous) readyWithoutDelivery(tx, taskId, options);
+      }
     } else {
       // A late retry of the previous commit would move the branch back.
       tx.supersedeBranchDelivery(taskId);
-      tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId, attemptId,
+      tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId,
         repository, gitDir, branch: goal.branch, commit });
     }
   }
@@ -254,9 +269,7 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
       tx.setPullRequestStage(id, push && push.request.id !== id && !push.result ? "return-to-draft" : "ready");
       tx.appendEvent({ kind: "pull-request-ready", taskId, at });
       if (currentDelivery(tx, effect.request)) {
-        tx.readyGoal(taskId, null);
-        tx.appendEvent({ kind: "goal-ready", taskId, at });
-        requestChiefNotice(tx, taskId, `Goal ready; pull request ${effect.result.url}.`, options);
+        goalReady(tx, taskId, null, `pull request ${effect.result.url}.`, options);
       }
     }
   }
@@ -266,7 +279,7 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
 export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { error: string }, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "deliver-branch") return reject("invalid-message");
-  const { taskId, attemptId, branch, gitDir, commit } = effect.request;
+  const { taskId, branch, gitDir, commit } = effect.request;
   if ("error" in result) {
     if (effect.result) return ok(undefined);
     const at = options.clock.now();
@@ -279,12 +292,10 @@ export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { e
   const task = tx.task(taskId)!;
   const latest = tx.attempt(task.attemptId!)!;
   tx.finishGit(id, result);
-  // Delivery may finish after Chief has already sent this attempt back.
-  if (task.state !== "done" || (attemptId !== undefined && latest.id !== attemptId) ||
-    latest.outcome !== "done" || latest.reported?.commit !== commit) return ok(undefined);
-  if (task.resultCommit !== commit || tx.goalForTask(taskId)?.state !== "open") return reject("invalid-message");
-  tx.readyGoal(taskId, gitDir);
-  tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
-  requestChiefNotice(tx, taskId, `Goal ready; branch ${branch} in ${gitDir}.`, options);
+  // Delivery may finish after Chief has already sent the Task back.
+  if (task.state !== "done" || latest.outcome !== "done") return ok(undefined);
+  // Earlier kernels could make the Goal ready while its delivery was still being retried.
+  if (task.resultCommit !== commit || tx.goalForTask(taskId)?.state === "accepted") return reject("invalid-message");
+  goalReady(tx, taskId, gitDir, `branch ${branch} in ${gitDir}.`, options);
   return ok(undefined);
 }

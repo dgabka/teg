@@ -15,8 +15,6 @@ export function acceptGoal(tx: Tx, { goalId, commit }: AcceptGoalRequest, option
     if (commit !== goal.commitId) return reject("commit-mismatch");
   }
   tx.acceptGoal(goalId);
-  // Acceptance releases the branch name, so an unfinished delivery must not write to it later.
-  tx.supersedeBranchDelivery(goal.taskId);
   tx.appendEvent({ kind: "goal-accepted", taskId: goal.taskId, at: options.clock.now() });
   for (const { agentId } of tx.retirementCandidates(goal.taskId)) tx.requestRetirement(agentId, goal.taskId);
   return ok({ goalId });
