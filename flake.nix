@@ -10,8 +10,8 @@
       let pkgs = nixpkgs.legacyPackages.${system}; in {
         default = pkgs.mkShell {
           packages = [ pkgs.nodejs_24 pkgs.bun pkgs.git pkgs.gh pkgs.socat pi.packages.${system}.default rex.packages.${system}.default ]
-            # The sandbox runtime scans with rg and resolves tools with which under Node.
-            ++ nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap pkgs.ripgrep pkgs.which ];
+            # The sandbox runtime scans with rg and resolves tools with which under Node. The tests run script and ps.
+            ++ nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap pkgs.ripgrep pkgs.which pkgs.util-linux pkgs.procps ];
         };
       });
   };
