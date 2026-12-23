@@ -474,7 +474,7 @@ export function openRecord(path: string) {
     },
     stopForgeGate(taskId: string) {
       // The Gate is kept, so that reading can resume if the attempt adds no commit.
-      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', retry_at = NULL, rerun = NULL
+      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', retry_at = NULL, error = NULL, rerun = NULL
         WHERE task_id = ? AND (stage = 'waiting' OR json_extract(rerun, '$.state') = 'requested')`).run(taskId);
     },
     restartForgeLimits(id: string, at: number) {
@@ -639,7 +639,7 @@ export function openRecord(path: string) {
       const status = rerun && { forgeRerun: rerun.state === "requested" ? { state: rerun.state } : rerun };
       const cleared = gate?.state === "waived" ? { forgeGate: "waived" as const, forgeGateWaiver: gate.waiver }
         : gate?.state === "passed" ? { forgeGate: "passed" as const } : {};
-      if (row.error !== null) return { state: "retrying", error: row.error, ...cleared, ...status };
+      if (row.error !== null && row.stage !== "waiting") return { state: "retrying", error: row.error, ...cleared, ...status };
       if (row.result === null) return { state: "pending" };
       const result = JSON.parse(row.result) as PullRequestResult;
       if ("error" in result) return { state: "stopped", error: result.error };
@@ -647,7 +647,8 @@ export function openRecord(path: string) {
       if (row.stage === "ready" || row.stage === "return-to-draft") return { state: "ready", url, ...cleared, ...status };
       if (gate?.state === "waived") return { state: "draft", url, forgeGate: "waived", forgeGateWaiver: gate.waiver, ...status };
       if (gate?.state === "failed") return { state: "draft", url, forgeGate: "failed", forgeGateFailure: gate.failure, ...status };
-      return { state: "draft", url, ...(gate && { forgeGate: gate.state }), ...status };
+      return { state: "draft", url, ...(gate && { forgeGate: gate.state }),
+        ...(row.error !== null && { forgeGateError: row.error }), ...status };
     },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, t.base_branch AS baseBranch, t.start_commit AS startCommit,

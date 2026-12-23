@@ -118,7 +118,8 @@ const baseMessages = {
       pullRequest: Type.Optional(Type.Union([
         Type.Object({ state: Type.Literal("pending") }, exact),
         Type.Object({ state: Type.Literal("draft"), url: Type.String(),
-          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])), ...rerunStatus,
+          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])),
+          forgeGateError: Type.Optional(Type.String()), ...rerunStatus,
         }, exact),
         Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure, ...rerunStatus }, exact),
         Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),

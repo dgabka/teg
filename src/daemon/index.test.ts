@@ -1026,6 +1026,12 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
     assert.equal(fixtureGit(source, "branch", "--list", "teg/*"), "");
     assert.deepEqual(reads, hasCI ? [{ repository, commit }] : []);
     if (hasCI) {
+      const { readCI } = forge;
+      forge.readCI = async () => ({ error: "GitHub API call failed" });
+      clock.advance(30_000);
+      await recovered.renewModelTokens();
+      assert.match((await status(paths)).stdout, /draft \| forge Gate waiting\n {6}CI read failed: GitHub API call failed \| retry scheduled/);
+      forge.readCI = readCI;
       setCI(repository, commit, [{ name: "Tests", url: "https://example.test/ci", status: "passed" }]);
       clock.advance(30_000);
       await recovered.renewModelTokens();

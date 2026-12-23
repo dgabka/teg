@@ -98,11 +98,16 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
     throw new Error("Waiting forge Gate has no recorded delivery");
   }
   const at = Math.max(readAt, options.clock.now());
+  if ("error" in reply) {
+    // A failed read is no evidence about CI, so it leaves the Gate and any earlier matching read as they are.
+    tx.deferPullRequest(id, reply.error, at + 30_000);
+    return ok(undefined);
+  }
   const { firstResultTimeoutMs, completionTimeoutMs } = { ...forgeGateDefaults, ...options.forgeGate };
   const replacedRuns = ci.state === "pending" ? ci.replacedRuns : undefined;
   const previousAttempts = new Map(replacedRuns?.map(run => [run.id, run.attempt]));
   const observed = new Set<number>();
-  const results = "error" in reply || reply.commit !== commit ? [] : reply.results.filter(({ run }) => {
+  const results = reply.commit !== commit ? [] : reply.results.filter(({ run }) => {
     if (!run) return true;
     const previous = previousAttempts.get(run.id);
     if (previous === undefined) return true;

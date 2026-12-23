@@ -406,6 +406,72 @@ test("a newly appearing CI result delays readiness until the result set is stabl
   assert.equal(poll(), undefined);
 });
 
+const readError = { error: "GitHub API call failed" };
+
+for (const later of ["passing", "missing"] as const) test(`CI read errors past the first-result limit leave the Gate waiting; ${later} results then decide it`, async t => {
+  const root = mkdtempSync(testRootPrefix());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "record.sqlite");
+  const { kernel, clock, pr, poll, read } = await startForgeReads(t, path);
+  const waiting = { state: "draft", url: pr.url, forgeGate: "waiting" };
+  const fail = () => {
+    const effect = poll()!;
+    assert.ok(kernel.ciReadFinished(effect.id, effect.readAt, readError).ok);
+    assert.deepEqual(kernel.status().tasks[0].pullRequest, { ...waiting, forgeGateError: readError.error });
+  };
+  fail();
+  clock.advance(29_999);
+  assert.equal(poll(), undefined);
+  clock.advance(1);
+  fail();
+  clock.advance(600_000);
+  fail();
+  const reopened = openRecord(path);
+  try { assert.deepEqual(reopened.pullRequestStatus("task-1"), { ...waiting, forgeGateError: readError.error }); }
+  finally { reopened.close(); }
+  clock.advance(30_000);
+  if (later === "missing") {
+    assert.deepEqual(await read([]), { ...waiting, forgeGate: "failed", forgeGateFailure: { reason: "first-result-timeout", results: [] } });
+    return;
+  }
+  assert.deepEqual(await read([passedCheck]), { ...waiting, forgeGate: "pending" });
+  clock.advance(30_000);
+  assert.deepEqual(await read([passedCheck]), { ...waiting, forgeGate: "passed" });
+});
+
+test("a CI read error between two matching reads neither counts as one nor discards the first", async t => {
+  const { kernel, clock, pr, poll, read } = await startForgeReads(t);
+  const pending = { state: "draft", url: pr.url, forgeGate: "pending" };
+  assert.deepEqual(await read([passedCheck]), pending);
+  clock.advance(30_000);
+  const effect = poll()!;
+  assert.ok(kernel.ciReadFinished(effect.id, effect.readAt, readError).ok);
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { ...pending, forgeGateError: readError.error });
+  clock.advance(30_000);
+  assert.deepEqual(await read([passedCheck]), { ...pending, forgeGate: "passed" });
+});
+
+test("a CI read error at the completion limit fails the Gate only after a successful read", async t => {
+  const { kernel, clock, pr, poll, read } = await startForgeReads(t);
+  const pending = { state: "draft", url: pr.url, forgeGate: "pending" };
+  await read([pendingCheck]);
+  clock.advance(7_185_000);
+  const effect = poll()!;
+  assert.ok(kernel.ciReadFinished(effect.id, effect.readAt, readError).ok);
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { ...pending, forgeGateError: readError.error });
+  clock.advance(30_000);
+  assert.deepEqual(await read([pendingCheck]), { ...pending, forgeGate: "failed",
+    forgeGateFailure: { reason: "completion-timeout", results: [] } });
+});
+
+test("sending a Task back drops the error of a CI read that is no longer retried", async t => {
+  const { kernel, pr, poll } = await startForgeReads(t);
+  const effect = poll()!;
+  assert.ok(kernel.ciReadFinished(effect.id, effect.readAt, readError).ok);
+  assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 1, taskId: "task-1", instructions: "Revise it" }).ok);
+  assert.deepEqual(kernel.status().tasks[0].pullRequest, { state: "draft", url: pr.url });
+});
+
 test("only a failed forge Gate at the current delivered commit can be waived once", async t => {
   const { kernel, record, clock, forge, pr, read } = await startForgeReads(t);
   const input = { goalId: "goal-1", commit: "2".repeat(40) };
