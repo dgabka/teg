@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startDaemon } from "../../src/daemon/index.ts";
+import { openRecord } from "../../src/record/index.ts";
 import { fakeModelLogin, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 const linux = process.platform !== "linux" && "Local socket confinement requires Linux";
@@ -19,7 +20,7 @@ async function waitFor<T>(check: () => T | undefined | Promise<T | undefined>, m
   assert.fail(message);
 }
 
-for (const reason of ["manual", "threshold", "overflow"] as const) test(`Pi cancels ${reason} compaction in an Agent's block`, {
+for (const reason of ["manual", "threshold", "overflow"] as const) test(`Pi cancels ${reason} compaction in Chief's block`, {
   timeout: 20_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
@@ -40,7 +41,8 @@ for (const reason of ["manual", "threshold", "overflow"] as const) test(`Pi canc
   await writeFile(join(testBin, "pi"), `#!/bin/sh
 exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
 `, { mode: 0o700 });
-  const roles = new Map([["engineer", { env: {
+  // Chief remains available across the separate prompts needed to trigger compaction.
+  const roles = new Map([["lead", { kind: "chief" as const, env: {
     PATH: `${testBin}:${rex.env.PATH}`, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1",
     TEG_TEST_EXTENSION: fileURLToPath(new URL("./compaction-observer.ts", import.meta.url)),
@@ -63,10 +65,9 @@ exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
     return { expires };
   });
   const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, host: rex.host, modelLogin });
+  const record = openRecord(paths.record);
   try {
-    const launch = await daemon.launch({ role: "engineer" });
-    assert.ok(launch.ok);
-    const { agentId } = launch.value;
+    const [{ agentId }] = record.agentStatuses();
     const agent = await waitFor(() => {
       const current = daemon.agent(agentId);
       if (current?.state === "idle") return current;
@@ -101,5 +102,8 @@ exec "$(PATH=\${PATH#*:} command -v pi)" "$@" -e "$TEG_TEST_EXTENSION"
       assert.equal(input.at(-1)?.content[0]?.text, prompt);
     }
     assert.deepEqual(result, { type: "failed", reason, aborted: true });
-  } finally { await daemon.close(); }
+  } finally {
+    record.close();
+    await daemon.close();
+  }
 });

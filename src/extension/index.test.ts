@@ -71,18 +71,28 @@ test("Chief replays unconfirmed creation, journals CI reruns and reads Goals wit
   assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 6);
 });
 
-test("the extension delivers fragmented Tasks and notices once and acknowledges persisted IDs on Bun", { timeout: 5000 }, async t => {
+test("the extension acknowledges persisted deliveries once per frame before reporting an immediate settle on Bun", { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "teg-extension-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const conversation = join(root, "conversation.jsonl");
   const entry = (id: string, customType = "teg-task") => encode({ type: "custom_message", customType, details: { id } });
   await writeFile(conversation, entry("already-on-disk"));
   const child = spawn("bun", ["--eval", `
+    import { appendFileSync } from 'node:fs';
     import teg from ${JSON.stringify(extension)};
     const handlers = {};
+    const file = ${JSON.stringify(conversation)};
     await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: () => {},
-      sendMessage: (message, options) => console.log(JSON.stringify({ message, options })) });
-    handlers.session_start({}, { sessionManager: { getSessionFile: () => ${JSON.stringify(conversation)} } });
+      appendEntry: (customType, data) => appendFileSync(file, JSON.stringify({ type: 'custom', customType, data }) + '\\n'),
+      sendMessage: (message, options) => {
+        console.log(JSON.stringify({ message, options }));
+        if (message.customType === 'teg-notice') {
+          handlers.agent_start();
+          handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'error' }] });
+          handlers.agent_settled();
+        }
+      } });
+    handlers.session_start({}, { sessionManager: { getSessionFile: () => file } });
   `], {
     env: { ...process.env, [channelEnv]: "3", [launchEnv]: JSON.stringify(identity) },
     stdio: ["ignore", "pipe", "pipe", "pipe"], signal: t.signal,
@@ -135,7 +145,9 @@ test("the extension delivers fragmented Tasks and notices once and acknowledges 
     await appendFile(conversation, entry("notice-1", "teg-notice"));
     assert.deepEqual(await noticeAck, ack("notice-1"));
     assert.deepEqual(await receive(messages.messageAck, reader), ack("notice-1"));
-    channel.end();
+    assert.deepEqual(await receive(messages.agentSettled, reader), { ...identity, version: 1, kind: "agent-settled",
+      sequence: 1, lastMessageId: "notice-1", error: true });
+    channel.end(encode({ version: 1, kind: "report-receipt", sequence: 1, status: "applied" }));
     assert.deepEqual(await closed, [0, null], stderr);
     assert.equal(injected.trim().split("\n").length, 2);
     assert.match(stderr, /kernel acknowledged bun-agent launch 3/);

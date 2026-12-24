@@ -2,6 +2,7 @@ import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
+import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
@@ -65,6 +66,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     },
     launchesAllowed,
     pendingEffects: () => record.pendingEffects(options.clock.now()),
+    requestIdleStops: () => record.transaction(tx => requestIdleStops(tx, options)),
+    resumeWaitingAgents: (connected: readonly string[]) => record.transaction(tx => launchesAllowed()
+      ? resumeWaitingAgents(tx, connected, options) : reject("sandbox-probe-failed")),
+    stopBlockClosed: (identity: LaunchIdentity) => record.transaction(tx => stopBlockClosed(tx, identity, options)),
+    stopDisconnected: (identity: LaunchIdentity) => record.transaction(tx => stopDisconnected(tx, identity, options)),
     requestSandboxProbe() {
       const intent = record.transaction(tx => requestSandboxProbe(tx, options.clock, options.newId));
       probeId = intent.value;
@@ -125,7 +131,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {
       if (!launchesAllowed()) return reject("sandbox-probe-failed");
       const agent = record.agent(agentId);
-      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId) || record.retirement(agentId)) return reject("launch-mismatch");
+      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId) || record.retirement(agentId) ||
+        record.stopPhase(agentId)) return reject("launch-mismatch");
       const rejection = authenticationRejection(record.launchModelStatus(agent));
       if (rejection) return reject(rejection);
       return agent.modelExpires !== null ? ok(agent.spec) : reject("launch-mismatch");

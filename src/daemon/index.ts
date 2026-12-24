@@ -318,15 +318,22 @@ export async function startDaemon(options: DaemonOptions) {
         if (kernel.launchesAllowed()) {
           const connected = listener.running().filter(id => listener.deliveryChannel(id));
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
+          const resumed = kernel.resumeWaitingAgents(listener.running());
+          if (!resumed.ok) throw new Error(`Agent resume rejected: ${resumed.reason}`);
         }
+        kernel.requestIdleStops();
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
         const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
           effect.kind === "read-ci" || effect.kind === "rerun-failed-ci" || effect.kind === "fetch-forge-logs" ||
-          (effect.kind === "retire-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
+          (effect.kind === "stop-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
+            : effect.kind === "retire-agent" ?
+              (!record.stopPhase(effect.agentId) || record.stopPhase(effect.agentId) === "stopped") &&
+              (!effect.blockClosed || !listener.hasLauncher(effect.agentId))
             : kernel.launchesAllowed() && (effect.kind !== "send-message" ||
-              (effect.agentId !== null && !record.retirement(effect.agentId) && listener.deliveryChannel(effect.agentId)))));
+              (effect.agentId !== null && !record.retirement(effect.agentId) && !record.stopPhase(effect.agentId) &&
+                listener.deliveryChannel(effect.agentId)))));
         if (!pending.length) return;
         for (const effect of pending) {
           if (stop.aborted) return;
@@ -448,13 +455,14 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.pullRequestDraftFinished(effect.id, effect.draft, reply);
               break;
             }
+            case "stop-agent":
             case "retire-agent": {
               const { agentId } = effect;
               if (!effect.blockClosed) {
                 for (const block of record.agentBlocks(agentId)) await options.host.closeBlock(block);
-                result = kernel.agentBlockClosed(agentId);
+                result = effect.kind === "stop-agent" ? kernel.stopBlockClosed(effect) : kernel.agentBlockClosed(agentId);
               } else {
-                result = kernel.agentDisconnected(agentId);
+                result = effect.kind === "stop-agent" ? kernel.stopDisconnected(effect) : kernel.agentDisconnected(agentId);
               }
               break;
             }
@@ -464,7 +472,7 @@ export async function startDaemon(options: DaemonOptions) {
             }
             case "send-message": {
               const { agentId } = effect;
-              if (agentId === null || record.retirement(agentId)) continue;
+              if (agentId === null || record.retirement(agentId) || record.stopPhase(agentId)) continue;
               const connection = listener.deliveryChannel(agentId);
               if (!connection) continue;
               const { socket, identity } = connection;
@@ -500,7 +508,7 @@ export async function startDaemon(options: DaemonOptions) {
   try {
     kernel.recoverFailedLaunches();
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
-      if (!stop.aborted && record.retirement(agentId)) void runEffects().catch(crash);
+      if (!stop.aborted && (record.retirement(agentId) || record.stopPhase(agentId))) void runEffects().catch(crash);
     });
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);

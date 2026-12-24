@@ -25,8 +25,10 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
     return workspace?.branch === planWorkspace(task, checkout, agent.agentId, options).branch &&
       workspace.path === agent.spec.workspace?.path && workspace.gitDir === agent.spec.workspace?.gitDir;
   });
-  if (previous && !idle) return reject("invalid-message");
-  const selected = idle ? ok(idle) : launch(tx, { taskId }, options, false);
+  if (previous && !idle && tx.stopPhase(previous.agentId) !== "stopped") return reject("invalid-message");
+  const selected = idle ? ok(idle) : previous
+    ? launch(tx, { agentId: previous.agentId }, options, connected.includes(previous.agentId))
+    : launch(tx, { taskId }, options, false);
   if (!selected.ok) return selected;
   const { agentId } = selected.value;
   const attempt = { id: options.newId(), taskId, agentId };
@@ -49,6 +51,7 @@ export function messageSent(tx: Tx, identity: LaunchIdentity, messageId: string,
   if (!message.requested) return ok(undefined);
   const at = clock.now();
   tx.markMessageSent(messageId, at);
+  tx.setSettled(identity.agentId, null);
   tx.appendEvent({ ...identity, messageId, kind: "message-sent", at });
   return ok(undefined);
 }

@@ -869,6 +869,69 @@ for (const [metadata, reason] of [
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "deliver-branch"));
 });
 
+test("a Specialist waits for its commit and latest answer before stopping and resumes a queued notice", t => {
+  const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1",
+    "message-1", "effect-1", "copy-1", "delivery-1", "effect-2"]);
+  assert.ok(kernel.createGoal(goalInput).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", preparedCheckout).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.workspaceCreated("workspace-1", { path: "/workspaces/agent-1", branch: "teg/task-1/agent-1",
+    gitDir: preparedCheckout.gitDir }).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block-1").ok);
+  const identity = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.hello(identity).ok);
+  const deliver = (id: string, launch = identity) => {
+    assert.ok(kernel.messageSent(launch, id).ok);
+    assert.ok(kernel.acknowledgeMessage(launch, id).ok);
+  };
+  const notice = (id: string) => record.transaction(tx => {
+    tx.requestMessage(identity.agentId, { version: 1, kind: "notice", id, goalId: "goal-1", taskId: "task-1", text: "Follow up" });
+    return { ok: true };
+  });
+  const settle = (sequence: number, lastMessageId: string) => kernel.applyReport(identity,
+    { ...identity, version: 1, kind: "agent-settled", sequence, lastMessageId, error: false });
+  const stop = () => {
+    assert.ok(kernel.requestIdleStops().ok);
+    return kernel.pendingEffects().find(effect => effect.kind === "stop-agent");
+  };
+  deliver("message-1");
+  assert.ok(kernel.reportOutcome(identity, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+  assert.ok(settle(1, "message-1").ok);
+  assert.equal(stop(), undefined);
+  assert.equal(record.attempt("attempt-1")?.outcome, null);
+  notice("notice-1");
+  deliver("notice-1");
+  assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
+  assert.ok(settle(2, "message-1").ok); // An in-flight report from before the notice cannot stop this launch.
+  assert.equal(stop(), undefined);
+  assert.ok(settle(3, "notice-1").ok);
+  assert.equal(stop()?.blockClosed, 0);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.equal(stop()?.blockClosed, 1);
+  assert.notEqual(record.agent(identity.agentId)?.state, "stopped");
+  assert.equal(kernel.launch({ agentId: identity.agentId }).ok, false);
+  notice("notice-2");
+  assert.ok(kernel.resumeWaitingAgents([identity.agentId]).ok);
+  assert.equal(record.agent(identity.agentId)?.launchNumber, 1);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.equal(record.agent(identity.agentId)?.state, "stopped");
+  assert.equal(record.agent(identity.agentId)?.blockId, null);
+  assert.ok(kernel.resumeWaitingAgents([]).ok);
+  assert.ok(kernel.resumeWaitingAgents([]).ok);
+  const resumed = { ...identity, launchNumber: 2 };
+  assert.ok(kernel.modelTokenFinished("effect-2", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-2", "block-2").ok);
+  assert.ok(kernel.hello(resumed).ok);
+  const deliveries = () => kernel.pendingEffects().filter(effect => effect.kind === "send-message").map(effect => effect.id);
+  assert.deepEqual(deliveries(), ["notice-2"]);
+  deliver("notice-2", resumed);
+  assert.deepEqual(deliveries(), []);
+  assert.ok(kernel.applyReport(resumed, { ...identity, version: 1, kind: "agent-settled", sequence: 4,
+    lastMessageId: "notice-2", error: false }).ok);
+  assert.equal(stop(), undefined);
+});
+
 for (const scenario of ["local delivered", "local pending", "forge retrying", "forge stopped"] as const) test(`Chief sends repository work back with ${scenario} delivery`, t => {
   const forge = scenario.startsWith("forge");
   const repository = forge ? "https://github.com/owner/project.git" : start.repository;

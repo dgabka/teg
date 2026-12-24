@@ -27,7 +27,7 @@ test("a 4b0b5ac Record keeps its CLI status and resumes unfinished work after mi
   legacy.exec(baseline("sql"));
   const record = openRecord(path);
   using _closeRecord = { [Symbol.dispose]: record.close };
-  assert.equal(legacy.prepare("PRAGMA user_version").get()?.user_version, 28);
+  assert.equal(legacy.prepare("PRAGMA user_version").get()?.user_version, 29);
   assert.deepEqual(legacy.prepare("PRAGMA foreign_key_check").all(), []);
 
   let nextId: string | undefined;

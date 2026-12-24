@@ -68,7 +68,7 @@ async function scratch(t: TestContext, github = false) {
   } };
 }
 
-test("a development Task runs in a hidden, sandboxed Pi and appears in status at the accepted commit", {
+test("a sandboxed development Task appears in status at the accepted commit and its Specialist stops", {
   timeout: 25_000, skip: linux,
 }, async t => {
   const { rex, paths, env, checkout, runner, source, first, cli, submit } = await scratch(t);
@@ -104,7 +104,7 @@ test("a development Task runs in a hidden, sandboxed Pi and appears in status at
     let status: string;
     for (;;) {
       status = await cli("status");
-      if (status.includes(`${taskId}: done`)) break;
+      if (status.includes(`${taskId}: done`) && /: stopped .*Role kind: specialist/.test(status)) break;
       assert.ok(Date.now() < deadline, `${status}\nModel requests: ${endpoint.requests.length}\n${toolOutput ?? "No tool output"}`);
       await delay(50);
     }
@@ -121,9 +121,9 @@ test("a development Task runs in a hidden, sandboxed Pi and appears in status at
     const attempt = record.attempt(record.task(taskId)!.attemptId!)!;
     const agent = record.agent(attempt.agentId)!;
     const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
-    assert.equal(blocks.length, 2);
-    assert.equal(blocks.find(block => block.block_id === record.agent(chief.agentId)!.blockId)?.placement, "placed");
-    assert.equal(blocks.find(block => block.block_id === agent.blockId)?.placement, "detached");
+    assert.equal(agent.state, "stopped");
+    assert.deepEqual(blocks.map(block => block.block_id), [record.agent(chief.agentId)!.blockId]);
+    assert.equal(blocks[0].placement, "placed");
     assert.ok(endpoint.requests[0]?.body.includes(instructions));
     assert.ok(endpoint.requests[0].body.includes(taskId));
     assert.ok(commit);
@@ -238,7 +238,8 @@ for (const flow of ["pass", "send-back"]) test(`Chief delivers a GitHub pull req
       assert.ok(agentId, status);
       const workspace = repositoryPaths(paths.state, repository).workspace(agentId);
       assert.equal(fixtureGit(workspace, "rev-parse", "HEAD"), commit);
-      assert.ok((await rex.listBlocks(session.session_id)).some(block => block.placement === "detached"));
+      await waitFor(async () => (await cli("status")).includes(`${agentId}: stopped`));
+      assert.deepEqual((await rex.listBlocks(session.session_id)).map(block => block.block_id), [chief.block_id]);
       assert.equal((await cli("accept", goalId, commit)).trim(), `Goal ${goalId} accepted`);
       await waitFor(() => !existsSync(workspace));
       assert.deepEqual((await rex.listBlocks(session.session_id)).map(block => block.block_id), [chief.block_id]);

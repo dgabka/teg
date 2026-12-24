@@ -17,6 +17,8 @@ type Pi = {
   on(event: "session_start", handler: (event: unknown, ctx: { sessionManager: { getSessionFile(): string | undefined } }) => void): void;
   on(event: "session_shutdown", handler: () => void): void;
   on(event: "session_before_compact", handler: () => { cancel: true }): void;
+  on(event: "agent_start" | "agent_settled", handler: () => void): void;
+  on(event: "agent_end", handler: (event: { messages: { role: string; stopReason?: string }[] }) => void): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask | typeof rerunFailedCI;
@@ -107,6 +109,7 @@ export default async function teg(pi: Pi) {
     const reply = await receive(helloResponse, reader);
     if (reply.kind === "reject") throw new Error(`Hello rejected: ${reply.reason}`);
     if (!sameLaunch(identity, reply)) throw new Error("Wrong launch in hello reply");
+    const { roleKind } = reply;
     console.error(`Teg: kernel acknowledged ${reply.agentId} launch ${reply.launchNumber}`);
     pi.on("session_before_compact", () => ({ cancel: true }));
     pi.on("session_shutdown", () => stop.abort());
@@ -188,11 +191,11 @@ export default async function teg(pi: Pi) {
           return reply;
         } finally { signal.removeEventListener("abort", disconnected); }
       };
-      submit = async command => {
+      const submitReport: NonNullable<typeof submit> = async command => {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
-          "rerun-failed-ci": "CI rerun" }[command.kind];
+          "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
@@ -231,8 +234,25 @@ export default async function teg(pi: Pi) {
           if (ownSequence !== undefined) waiters.delete(ownSequence);
         }
       };
+      submit = submitReport;
       const persisted = new Set<string>();
       let delivering = Promise.resolve();
+      let awaitingAck = 0;
+      let lastMessageId: string | null = null;
+      let settled = false;
+      let runError = false;
+      // A fast turn can settle before the persistence poll sends its acknowledgement.
+      function reportSettled() {
+        if (!settled || awaitingAck !== 0 || roleKind === "chief") return;
+        settled = false;
+        void submitReport({ ...identity, kind: "agent-settled", lastMessageId, error: runError })
+          .catch(error => { if (!signal.aborted) fail(error); });
+      }
+      pi.on("agent_start", () => { settled = false; runError = false; });
+      pi.on("agent_end", ({ messages }) => {
+        runError = messages.findLast(message => message.role === "assistant")?.stopReason === "error";
+      });
+      pi.on("agent_settled", () => { settled = true; reportSettled(); });
       async function readChannel() {
         await loaded;
         for await (const line of reader) {
@@ -249,6 +269,7 @@ export default async function teg(pi: Pi) {
             continue;
           }
           // Pi can persist this message after a model turn that itself waits for a receipt.
+          awaitingAck++;
           delivering = delivering.then(async () => {
             signal.throwIfAborted();
             const { id, taskId } = message;
@@ -257,6 +278,7 @@ export default async function teg(pi: Pi) {
               if (!await onDisk(sessionManager.getSessionFile(), customType, id)) {
                 const content = message.kind === "notice" ? `Goal: ${message.goalId}\nTask: ${taskId}\n\n${message.text}`
                   : `Task: ${taskId}\nAttempt: ${message.attemptId}\nWorkspace: ${message.workspace ?? "none"}\n\n${message.instructions}`;
+                settled = false;
                 pi.sendMessage({ customType, content, display: true, details: { id } }, { deliverAs: "followUp", triggerTurn: true });
                 // Pi signals message_end before appending, and defers the first Conversation write.
                 while (!await onDisk(sessionManager.getSessionFile(), customType, id)) await delay(50, undefined, { signal });
@@ -264,6 +286,9 @@ export default async function teg(pi: Pi) {
               persisted.add(id);
             }
             await send({ kind: "message-ack", version, id });
+            lastMessageId = id;
+            awaitingAck--;
+            reportSettled();
           });
           void delivering.catch(error => { if (!signal.aborted) fail(error); });
         }

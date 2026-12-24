@@ -31,6 +31,7 @@ import { ciReruns } from "./migrations/025-ci-reruns.ts";
 import { forgeGateWaivers } from "./migrations/026-forge-gate-waivers.ts";
 import { branchDeliveryFailures } from "./migrations/027-branch-delivery-failures.ts";
 import { workRepositories } from "./migrations/028-work-repositories.ts";
+import { agentStops } from "./migrations/029-agent-stops.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -111,10 +112,12 @@ type ForgeGate = { state: "waiting" } | { state: "passed"; results: CIResultRef[
     { state: "failed"; failure: ForgeGateFailure; failedRuns?: WorkflowRun[] }));
 type ForgeRerun = { state: "requested"; rerunId: string; runs: WorkflowRun[] } |
   { state: "started"; at: number; error?: string } | { state: "refused"; error: string };
+type StopPhase = "closing" | "disconnecting" | "stopped";
 type Retirement = { agentId: string; taskId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string; title: string; repository: string | null; branch: string | null };
 type Event = { at: number } & (
-  | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" })
+  | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" |
+    "agent-settled" | "agent-stop-requested" | "agent-stop-block-closed" | "agent-stopped" })
   | { kind: "task-created" | "goal-created" | "goal-ready" | "goal-accepted" | "checkout-fetched"; taskId: string }
   | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
   | { kind: "branch-pushed" | "pull-request-delivered" | "forge-gate-waiting" |
@@ -152,9 +155,15 @@ export function openRecord(path: string) {
   function retirement(agentId: string) {
     return db.prepare(`SELECT ${retirementColumns} FROM retirements WHERE agent_id = ?`).get(agentId) as Retirement | undefined;
   }
+  const pendingMessages = `EXISTS (SELECT 1 FROM messages m WHERE m.agent_id = agents.id AND m.cancelled_at IS NULL
+    AND (m.requested = 1 OR m.acknowledged_at IS NULL))`;
+  function stopPhase(agentId: string) {
+    return db.prepare("SELECT stop_phase FROM agents WHERE id = ?").get(agentId)?.stop_phase as StopPhase | null | undefined;
+  }
   const agentStatus = `id AS agentId, launch_number AS launchNumber,
     CASE WHEN EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id AND r.finished = 1) THEN 'retired'
-      WHEN ${failedLaunch} THEN 'stopped' WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
+      WHEN stop_phase = 'stopped' OR ${failedLaunch} THEN 'stopped'
+      WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
   function agent(id: string): Agent | undefined {
     const row = db.prepare(`SELECT ${agentStatus}, role, role_kind AS roleKind,
       provider, model_expires AS modelExpires,
@@ -250,6 +259,29 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, workRepository, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    stopPhase,
+    lastMessageSent({ agentId, launchNumber }: LaunchIdentity) {
+      return db.prepare(`SELECT message_id FROM events WHERE agent_id = ? AND launch_number = ? AND kind = 'message-sent'
+        ORDER BY sequence DESC LIMIT 1`).get(agentId, launchNumber)?.message_id as string | undefined;
+    },
+    setSettled(agentId: string, error: boolean | null) {
+      db.prepare("UPDATE agents SET settled_error = ? WHERE id = ?").run(error === null ? null : Number(error), agentId);
+    },
+    stopCandidates() {
+      return db.prepare(`SELECT id AS agentId, launch_number AS launchNumber FROM agents
+        WHERE role_kind <> 'chief' AND state = 'idle' AND block_id IS NOT NULL AND settled_error IS NOT NULL
+          AND stop_phase IS NULL AND NOT ${pendingMessages}
+          AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.agent_id = agents.id AND a.outcome IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all() as LaunchIdentity[];
+    },
+    setStopPhase(agentId: string, phase: StopPhase) {
+      db.prepare(`UPDATE agents SET stop_phase = ?, block_id = CASE WHEN ? = 'stopped' THEN NULL ELSE block_id END
+        WHERE id = ?`).run(phase, phase, agentId);
+    },
+    stoppedAgentsWithMessages() {
+      return db.prepare(`SELECT id AS agentId FROM agents WHERE stop_phase = 'stopped' AND ${pendingMessages}
+        AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all() as { agentId: string }[];
+    },
     chief() {
       const row = db.prepare("SELECT id FROM agents WHERE role_kind = 'chief'").get();
       return row && agent(row.id as string);
@@ -259,7 +291,7 @@ export function openRecord(path: string) {
         ORDER BY launch_number DESC LIMIT 1`).get(agentId, launchNumber)?.block_id as string | undefined;
     },
     idleAgents(role: string) {
-      return (db.prepare(`SELECT id FROM agents WHERE role = ? AND state = 'idle' AND NOT ${assigned}
+      return (db.prepare(`SELECT id FROM agents WHERE role = ? AND state = 'idle' AND stop_phase IS NULL AND NOT ${assigned}
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`)
         .all(role) as { id: string }[]).map(({ id }) => agent(id)!);
     },
@@ -389,7 +421,8 @@ export function openRecord(path: string) {
           WHERE a.agent_id = s.id AND g.state <> 'accepted') ORDER BY s.rowid`).all(taskId) as { agentId: string }[];
     },
     requestRetirement(agentId: string, taskId: string) {
-      db.prepare("INSERT INTO retirements (agent_id, task_id) VALUES (?, ?)").run(agentId, taskId);
+      db.prepare("INSERT INTO retirements (agent_id, task_id, block_closed) VALUES (?, ?, ?)")
+        .run(agentId, taskId, Number(stopPhase(agentId) === "stopped"));
     },
     markBlockClosed(agentId: string) {
       db.prepare("UPDATE retirements SET block_closed = 1 WHERE agent_id = ?").run(agentId);
@@ -540,7 +573,8 @@ export function openRecord(path: string) {
         sessionId, JSON.stringify(spec), agent.provider);
     },
     startLaunch({ agentId, launchNumber }: LaunchIdentity) {
-      db.prepare("UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL, model_expires = NULL WHERE id = ?").run(launchNumber, agentId);
+      db.prepare(`UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL, model_expires = NULL,
+        settled_error = NULL, stop_phase = NULL WHERE id = ?`).run(launchNumber, agentId);
     },
     requestBlock(effect: CreateBlockEffect) {
       db.prepare("INSERT INTO effects (id, kind, agent_id, launch_number, session_label) VALUES (?, ?, ?, ?, ?)")
@@ -605,10 +639,11 @@ export function openRecord(path: string) {
         db.exec(forgeGateWaivers);
       }
       if (typeof version === "number" && version >= 0 && version <= 26) db.exec(branchDeliveryFailures);
-      if (typeof version === "number" && version >= 0 && version <= 27) {
-        db.exec(workRepositories);
+      if (typeof version === "number" && version >= 0 && version <= 27) db.exec(workRepositories);
+      if (typeof version === "number" && version >= 0 && version <= 28) {
+        db.exec(agentStops);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 28) throw new Error(`Unsupported Record schema: ${version}`);
+      } else if (version !== 29) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -618,6 +653,7 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, workRepository, goalForTask, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    stopPhase,
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as
@@ -710,6 +746,9 @@ export function openRecord(path: string) {
           AND (m.result IS NULL OR json_extract(m.result, '$.error') IS NOT NULL))
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = effects.agent_id) ORDER BY rowid`)
         .all().map(row => ({ ...row }) as CreateBlockEffect),
+      ...(db.prepare(`SELECT id AS agentId, launch_number AS launchNumber, stop_phase = 'disconnecting' AS blockClosed
+        FROM agents WHERE stop_phase IN ('closing', 'disconnecting') ORDER BY rowid`).all() as (LaunchIdentity & { blockClosed: 0 | 1 })[])
+        .map(stop => ({ ...stop, id: stop.agentId, kind: "stop-agent" as const })),
       ...(db.prepare(`SELECT ${retirementColumns} FROM retirements WHERE finished = 0 ORDER BY rowid`).all() as Retirement[])
         .map(retirement => ({ ...retirement, id: retirement.agentId, kind: "retire-agent" as const })),
       ...db.prepare(`SELECT request FROM git_effects WHERE result IS NULL AND (retry_at IS NULL OR retry_at <= ?)

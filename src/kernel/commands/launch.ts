@@ -59,7 +59,9 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
   let identity: LaunchIdentity;
   let initial: { task: Task; workspace: Workspace } | undefined;
   if ("agentId" in input) {
-    if (launcherConnected || tx.waitingForWorkspace(input.agentId) || tx.retirement(input.agentId)) return reject("launch-mismatch");
+    const phase = tx.stopPhase(input.agentId);
+    if (launcherConnected || (phase && phase !== "stopped") || tx.waitingForWorkspace(input.agentId) ||
+      tx.retirement(input.agentId)) return reject("launch-mismatch");
     const previous = tx.agent(input.agentId);
     if (!previous || tx.launchModelStatus(previous) === "pending") return reject("launch-mismatch");
     identity = validate(identitySchema, { agentId: input.agentId, launchNumber: previous.launchNumber + 1 });
@@ -125,7 +127,9 @@ export function blockCreated(tx: Tx, id: string, blockId: string, clock: Clock) 
 
 export function hello(tx: Tx, { agentId, launchNumber }: LaunchIdentity, clock: Clock) {
   const agent = tx.agent(agentId);
-  if (agent?.launchNumber !== launchNumber || tx.waitingForWorkspace(agentId) || tx.retirement(agentId)) return reject("launch-mismatch");
+  if (agent?.launchNumber !== launchNumber || tx.waitingForWorkspace(agentId) || tx.retirement(agentId) || tx.stopPhase(agentId)) {
+    return reject("launch-mismatch");
+  }
   const rejection = authenticationRejection(tx.launchModelStatus(agent));
   if (rejection) return reject(rejection);
   if (agent.modelExpires === null) return reject("launch-mismatch");

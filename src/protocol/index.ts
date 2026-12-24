@@ -11,7 +11,7 @@ export const identitySchema = Type.Object({
 }, { additionalProperties: false });
 export type LaunchIdentity = Static<typeof identitySchema>;
 
-const launch = <K extends "launch-request" | "hello" | "hello-reply">(kind: K) => ({
+const launch = <K extends "launch-request" | "hello" | "hello-reply" | "agent-settled">(kind: K) => ({
   version: Type.Literal(version), kind: Type.Literal(kind), ...identitySchema.properties,
 });
 const exact = { additionalProperties: false };
@@ -175,6 +175,8 @@ const baseMessages = {
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
+  agentSettled: Type.Object({ ...launch("agent-settled"), sequence, lastMessageId: Type.Union([id, Type.Null()]),
+    error: Type.Boolean() }, exact),
   reportReceipt: Type.Union([
     Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(goalIds) }, exact),
     Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
@@ -214,7 +216,9 @@ export const helloResponse = Type.Union([messages.helloReply, messages.rejection
 export const agentDelivery = Type.Union([
   messages.taskMessage, messages.notice, messages.reportReceipt, messages.goalsReply, messages.rejection,
 ]);
-export const journalReport = Type.Union([messages.reportOutcome, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI]);
+export const journalReport = Type.Union([
+  messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
+]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
 export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, journalReport]);

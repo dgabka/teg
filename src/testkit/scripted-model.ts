@@ -7,7 +7,7 @@ import { zstdDecompressSync } from "node:zlib";
 type Reply = string | { text: string; inputTokens: number } | { error: "context_length_exceeded" }
   | { tool: string; args: Record<string, unknown> };
 
-export async function startScriptedModel(replies: readonly (Reply | ((body: string) => Reply))[]) {
+export async function startScriptedModel(replies: readonly (Reply | ((body: string) => Reply | Promise<Reply>))[]) {
   const requests: { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }[] = [];
   const server = createServer(async (req, res) => {
     const request = { method: req.method, url: req.url, headers: req.headers, body: "" };
@@ -18,7 +18,7 @@ export async function startScriptedModel(replies: readonly (Reply | ((body: stri
       const raw = Buffer.concat(chunks);
       request.body = (req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(raw) : raw).toString();
       const step = replies[index];
-      const reply = typeof step === "function" ? step(request.body) : step;
+      const reply = typeof step === "function" ? await step(request.body) : step;
       if (req.method !== "POST" || !req.url?.endsWith("/responses") || reply === undefined) {
         res.writeHead(400).end("Unexpected request to the scripted model");
         return;

@@ -4,23 +4,24 @@ import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate 
 import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
-import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
+import { recordSettled } from "./agent-stop.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
+import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 
-function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "specialist" = "specialist") {
+function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "specialist" | "any") {
   const agent = tx.agent(agentId);
   if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
-  return agent.roleKind === role ? ok(undefined) : reject("invalid-message");
+  return role === "any" || agent.roleKind === role ? ok(undefined) : reject("invalid-message");
 }
 
 export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions,
   identified?: Awaited<ReturnType<Git["identify"]>>) {
   try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
-  const caller = authorize(tx, identity, input.kind === "report-outcome" ? "specialist" : "chief");
+  const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any" : input.kind === "report-outcome" ? "specialist" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -41,6 +42,11 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
+  if (input.kind === "agent-settled") {
+    const result = recordSettled(tx, identity, input, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
+    return result;
+  }
   const { version: _, kind: _kind, sequence: _sequence, ...outcome } = input;
   const result = recordOutcome(tx, agentId, outcome, options);
   if (result.ok) tx.recordAppliedReport(agentId, input);
@@ -48,7 +54,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
 }
 
 export function reportOutcome(tx: Tx, identity: LaunchIdentity, input: ReportOutcome, options: KernelOptions) {
-  const caller = authorize(tx, identity);
+  const caller = authorize(tx, identity, "specialist");
   if (!caller.ok) return caller;
   try { validate(outcomeSchema, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }

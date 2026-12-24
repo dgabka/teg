@@ -233,6 +233,68 @@ test("Chief receives a queued notice after connecting and acknowledges it only a
   }
 });
 
+test("a Director stops after an immediate answer and resumes a notice queued during the stop", {
+  timeout: 20_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const release = Promise.withResolvers<string>();
+  const endpoint = await startScriptedModel(["Immediate answer", () => release.promise]);
+  t.after(() => endpoint.close());
+  const notice = (agentId: string, id: string, text: string) => record.transaction(tx => {
+    tx.requestMessage(agentId, { version: 1, kind: "notice", id, goalId: "goal-1", taskId: "task-1", text });
+    return { ok: true };
+  });
+  let agentId: string;
+  let closes = 0;
+  let firstBlock: string | null = null;
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, modelLogin: scriptedLogin(endpoint.url),
+    roles: new Map([["director", { kind: "director", env }]]), host: { ...rex.host, async closeBlock(block) {
+      if (++closes === 1) {
+        firstBlock = block.blockId;
+        assert.equal(record.agent(agentId)?.state, "idle");
+        notice(agentId, "slow", "Take your time");
+      }
+      await rex.host.closeBlock(block);
+    } },
+  });
+  const record = openRecord(paths.record);
+  try {
+    const launched = await daemon.launch({ role: "director" });
+    assert.ok(launched.ok);
+    agentId = launched.value.agentId;
+    notice(agentId, "fast", "Answer immediately");
+    await daemon.renewModelTokens();
+    const deadline = Date.now() + 12_000;
+    async function waitFor(done: () => boolean, message: string) {
+      while (!done()) {
+        assert.ok(Date.now() < deadline, message);
+        await delay(20);
+      }
+    }
+    await waitFor(() => endpoint.requests.length === 2 && record.message("slow")?.acknowledgedAt != null,
+      "The Director did not stop, resume and acknowledge the next notice");
+    const resumed = daemon.agent(agentId)!;
+    assert.equal(resumed.launchNumber, 2);
+    assert.equal(resumed.state, "idle");
+    assert.notEqual(resumed.blockId, firstBlock);
+    assert.deepEqual((await rex.listBlocks(session)).map(block => block.block_id), [resumed.blockId]);
+    assert.match(endpoint.requests[1].body, /Take your time/);
+    assert.equal(record.events().filter(event => event.kind === "message-sent" && event.messageId === "slow").length, 1);
+    release.resolve("Slow answer");
+    await waitFor(() => daemon.agent(agentId)?.state === "stopped", "The Director did not stop after the slow answer");
+    assert.deepEqual(await rex.listBlocks(session), []);
+  } finally {
+    release.resolve("Slow answer");
+    await daemon.close();
+    record.close();
+  }
+});
+
 test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at the default branch head", {
   timeout: 20_000, skip: linux,
 }, async t => {
@@ -275,7 +337,7 @@ test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at 
   } finally { await daemon.close(); }
 });
 
-test("Chief sends a Task back and the same Specialist delivers a second commit", {
+test("Chief sends a Task back to a stopped Specialist and its Conversation delivers a second commit", {
   timeout: 25_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
@@ -304,6 +366,7 @@ test("Chief sends a Task back and the same Specialist delivers a second commit",
     const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
     if (outputs.length === 0) {
       const revision = task.includes(instructions) ? "second" : "first";
+      if (revision === "second") assert.ok(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes(initial)));
       return { tool: "bash", args: { command: `set -e; echo ${revision} >file.txt; git add file.txt; ` +
         `git commit -m 'Write ${revision} revision'; git rev-parse HEAD` } };
     }
@@ -338,14 +401,18 @@ test("Chief sends a Task back and the same Specialist delivers a second commit",
     await waitFor(() => goal().state === "ready" && daemon.agent(chief.agentId)?.state === "idle", "First delivery or Chief missing");
     const first = goal().resultCommit!;
     const firstAttempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+    await waitFor(() => daemon.agent(firstAttempt.agentId)?.state === "stopped", "Specialist did not stop");
     const agent = daemon.agent(firstAttempt.agentId)!;
-    await rex.submitPrompt(session, daemon.agent(chief.agentId)!.blockId!, prompt);
+    const chiefBlock = daemon.agent(chief.agentId)!.blockId!;
+    assert.deepEqual((await rex.listBlocks(session)).map(block => block.block_id), [chiefBlock]);
+    await rex.submitPrompt(session, chiefBlock, prompt);
     await waitFor(() => goal().state === "ready" && goal().resultCommit !== first, "Second delivery missing");
     const second = goal().resultCommit!;
     const attempt = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
     assert.notEqual(attempt.id, firstAttempt.id);
     assert.equal(attempt.agentId, agent.agentId);
-    assert.equal(daemon.agent(agent.agentId)?.launchNumber, agent.launchNumber);
+    assert.equal(daemon.agent(agent.agentId)?.launchNumber, agent.launchNumber + 1);
+    assert.deepEqual(daemon.agent(agent.agentId)?.spec, agent.spec);
     const workspace = agent.spec.workspace!.path;
     assert.equal(fixtureGit(workspace, "rev-parse", `${second}^`), first);
     assert.equal(fixtureGit(workspace, "rev-parse", "refs/heads/fix/file"), second);
@@ -536,7 +603,8 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
       await delay(20);
     }
     const entries = readFileSync(conversationFile, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
-    assert.deepEqual(entries.filter(entry => entry.type === "custom" && entry.customType === "teg-report").map(entry => entry.data),
+    assert.deepEqual(entries.filter(entry => entry.type === "custom" && entry.customType === "teg-report" &&
+      entry.data?.kind === "report-outcome").map(entry => entry.data),
       [{ version: 1, kind: "report-outcome", sequence: 1, attemptId: "wrong-attempt",
         result: "done", summary: "Updated file.txt" },
       { version: 1, kind: "report-outcome", sequence: 2, attemptId: attempt.id,

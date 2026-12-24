@@ -83,7 +83,7 @@ export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, opt
   if (!attempt?.outcome || task?.state === "ready" || !goal) return reject("invalid-message");
   if (goal.state === "accepted") return reject("goal-already-accepted");
   const agent = tx.agent(attempt.agentId);
-  if (!agent || agent.state === "stopped" || tx.retirement(attempt.agentId) ||
+  if (!agent || (agent.state === "stopped" && tx.stopPhase(agent.agentId) !== "stopped") || tx.retirement(attempt.agentId) ||
     Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2) return reject("invalid-message");
   tx.reopenTask(taskId, instructions);
   tx.stopForgeGate(taskId);
