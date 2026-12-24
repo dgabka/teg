@@ -80,13 +80,14 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
     let workspaceSpec: LaunchSpec["workspace"];
-    if (task?.checkout) {
-      const workspace = planWorkspace(task, task.checkout, identity.agentId, options);
+    const checkout = task && tx.workRepository(task.id)?.checkout;
+    if (checkout) {
+      const workspace = planWorkspace(task, checkout, identity.agentId, options);
       initial = { task, workspace };
       workspaceSpec = { path: workspace.path, gitDir: workspace.gitDir };
     }
-    const confinement = agentConfinement(options, role, agentDir, workspaceSpec, task?.checkout?.userCheckout);
-    if (workspaceSpec && task?.checkout?.identity) confinement.writeProtected.push(join(workspaceSpec.gitDir, "identities"));
+    const confinement = agentConfinement(options, role, agentDir, workspaceSpec, checkout?.userCheckout);
+    if (workspaceSpec && checkout?.identity) confinement.writeProtected.push(join(workspaceSpec.gitDir, "identities"));
     const spec: LaunchSpec = { sessionId, agentDir, confinement,
       ...(role.model && { model: role.model }),
       ...(role.instructions !== undefined && { instructions: role.instructions }),

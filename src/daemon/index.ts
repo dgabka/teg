@@ -353,11 +353,11 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "fetch-checkout": {
-              const task = record.task(effect.taskId);
-              if (!task) throw new Error("Checkout effect has no Task");
+              const work = record.workRepository(effect.taskId);
+              if (!work) throw new Error("Checkout effect has no repository entry");
               // Only effects written before Goal creation moved identification into preflight need this lookup.
-              const identified = effect.repository === undefined ? await git.identify(effect.source) :
-                { repository: effect.repository, source: effect.source };
+              const identified = work.repository === null ? await git.identify(work.source) :
+                { repository: work.repository, source: work.source };
               if ("error" in identified) {
                 result = kernel.checkoutFinished(effect.id, identified);
                 break;
@@ -365,14 +365,14 @@ export async function startDaemon(options: DaemonOptions) {
               const { repository, source } = identified;
               const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
               const branch = record.goalForTask(effect.taskId)?.branch ?? undefined;
-              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !task.startCommit }, remoteOptions);
+              const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !work.startCommit }, remoteOptions);
               if ("error" in fetched) {
                 result = kernel.checkoutFinished(effect.id, fetched);
                 break;
               }
-              const startCommit = task.startCommit ?? fetched.head;
+              const startCommit = work.startCommit ?? fetched.head;
               // An unfinished effect can see a new default head after restart. Each seed copy pins its own commit.
-              const id = task.startCommit ? effect.id : `${effect.id}:${startCommit}`;
+              const id = work.startCommit ? effect.id : `${effect.id}:${startCommit}`;
               const copied = await git.copyCommit({ id, gitDir, kernelDir, commit: startCommit, base: startCommit });
               if (copied.status !== "accepted" && copied.status !== "missing-commit") throw new Error("Could not seed the Task's start commit");
               result = kernel.checkoutFinished(effect.id, copied.status === "missing-commit" ? { error: "missing-start-commit" }
@@ -534,6 +534,7 @@ export async function startDaemon(options: DaemonOptions) {
     return {
       agent: record.agent,
       task: record.task,
+      workRepository: record.workRepository,
       attempt: record.attempt,
       workspace: record.workspace,
       sandboxProbe: record.sandboxProbe,

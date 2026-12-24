@@ -15,13 +15,14 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
   const failure = standingForgeFailure(tx, taskId);
   if (failure?.tails === null) return reject("invalid-message");
+  const checkout = tx.workRepository(taskId)?.checkout;
   const idle = tx.idleAgents(task.role).find(agent => {
     if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;
     if (previous) return agent.agentId === previous.agentId;
     // The launch specification is immutable, including the Task's Workspace grant.
-    if (!task.checkout) return agent.spec.workspace === undefined;
-    const workspace = tx.workspaceIntent(agent.agentId, task.checkout.repository);
-    return workspace?.branch === planWorkspace(task, task.checkout, agent.agentId, options).branch &&
+    if (!checkout) return agent.spec.workspace === undefined;
+    const workspace = tx.workspaceIntent(agent.agentId, checkout.repository);
+    return workspace?.branch === planWorkspace(task, checkout, agent.agentId, options).branch &&
       workspace.path === agent.spec.workspace?.path && workspace.gitDir === agent.spec.workspace?.gitDir;
   });
   if (previous && !idle) return reject("invalid-message");

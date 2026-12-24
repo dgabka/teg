@@ -56,7 +56,7 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   }
   const goalId = options.newId();
   const taskId = options.newId();
-  const delivery = source === null ? null : deliveryKind(identity, repository?.keepLocal, options);
+  const delivery = deliveryKind(identity, repository?.keepLocal, options);
   if (repository && delivery === "github") {
     const ids = [goalId, taskId, ...tx.goalAndTaskIds(), ...tx.attemptAndAgentIds()];
     if (mentionsInternalReference(title, ids)) return reject("invalid-title");
@@ -64,9 +64,8 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   }
   const failure = repository && "error" in repository ? repository.error : undefined;
   const at = options.clock.now();
-  tx.insertTask({ id: taskId, role, source, instructions, startCommit, resultCommit: startCommit, checkout: null,
-    deliveryKind: delivery,
-    state: failure ? "failed" : source === null ? "ready" : "pending" });
+  tx.insertTask({ id: taskId, role, instructions, state: failure ? "failed" : source === null ? "ready" : "pending" });
+  if (source !== null) tx.insertWorkRepository(taskId, { repository: identity, source, startCommit, deliveryKind: delivery });
   tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
   tx.appendEvent({ kind: "goal-created", taskId, at });
   tx.appendEvent({ kind: "task-created", taskId, at });
@@ -103,16 +102,17 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
   const { taskId } = effect.request;
   const previous = effect.result;
   const task = tx.task(taskId);
-  if (!task || (!previous && task.state !== "pending")) return reject("invalid-message");
+  const work = tx.workRepository(taskId);
+  if (!task || !work || (!previous && task.state !== "pending")) return reject("invalid-message");
   if ("error" in result) {
     if (previous) return "error" in previous && previous.error === result.error ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
     tx.finishTask(taskId, "failed");
     recordCheckoutFailure(tx, taskId, result.error, options);
   } else {
-    if (!result.repository || (effect.request.repository !== undefined && result.repository !== effect.request.repository) ||
+    if (!result.repository || (work.repository !== null && result.repository !== work.repository) ||
       !result.gitDir.startsWith("/") || !result.baseBranch || !exactCommit.test(result.startCommit) ||
-      (task.startCommit !== null && task.startCommit !== result.startCommit) ||
+      (work.startCommit !== null && work.startCommit !== result.startCommit) ||
       (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
     if (previous) return "repository" in previous && previous.repository === result.repository &&
       previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout &&
@@ -132,15 +132,16 @@ export function planWorkspace(task: Task, checkout: Checkout, agentId: string, o
 
 export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: KernelOptions,
   initial?: { launchNumber: number; workspace: Workspace }) {
-  const checkout = task.checkout;
+  const work = tx.workRepository(task.id);
+  const checkout = work?.checkout;
   const agent = tx.agent(agentId);
-  if (!checkout || !task.resultCommit || agent?.role !== task.role || agent.roleKind !== "specialist") return reject("invalid-message");
+  if (!checkout || !work.resultCommit || agent?.role !== task.role || agent.roleKind !== "specialist") return reject("invalid-message");
   const existing = tx.workspaceIntent(agentId, checkout.repository);
   if (existing !== undefined) return ok(existing ?? undefined);
   // A new Workspace goes into the initial launch specification, which cannot change later.
   if (!initial) return reject("invalid-message");
   tx.requestGit({ kind: "create-workspace", id: options.newId(), taskId: task.id, agentId,
-    repository: checkout.repository, commit: task.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber,
+    repository: checkout.repository, commit: work.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber,
     ...(checkout.identity && { identity: checkout.identity }) });
   tx.appendEvent({ kind: "workspace-requested", taskId: task.id, agentId, at: options.clock.now() });
   return ok(undefined);

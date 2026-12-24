@@ -545,7 +545,7 @@ test("a hidden Specialist corrects a rejected report and delivers a Workspace co
       assert.ok(Date.now() < deadline, "the kernel did not accept the commit");
       await delay(20);
     }
-    const completed = daemon.task(task.value.taskId)!;
+    const completed = daemon.workRepository(task.value.taskId)!;
     assert.ok(reportedCommit);
     assert.notEqual(reportedCommit, first);
     assert.equal(completed.resultCommit, reportedCommit);

@@ -276,7 +276,7 @@ for (const [repository, expected, keepLocal, mirrorGitHub] of [
   const created = kernel.applyReport(chief, { version: 1, kind: "create-goal", sequence: 1, ...plan,
     repository: { address: "/checkout", branch: start.branch, ...(keepLocal && { keepLocal }) } }, { source: "/checkout", repository });
   assert.ok(created.ok);
-  assert.equal(record.task("task-1")?.deliveryKind, expected);
+  assert.equal(record.workRepository("task-1")?.deliveryKind, expected);
   assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository }).ok);
   assert.ok(kernel.dispatch("task-1", []).ok);
   const accepted = "2".repeat(40);
@@ -1252,7 +1252,7 @@ test("checkout failure requests one Chief notice even before Chief is launched",
 test("checkout completion records the resolved start and base once before dispatch", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1"]);
   assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, startCommit: undefined } }).ok);
-  assert.equal(record.task("task-1")?.startCommit, null);
+  assert.equal(record.workRepository("task-1")?.startCommit, null);
   assert.equal(kernel.dispatch("task-1", []).ok, false);
 
   const result = { ...preparedCheckout, baseBranch: "stable/release" };
@@ -1669,8 +1669,9 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
     "task-2", "fetch-2"]);
   assert.ok(kernel.createGoal(goalInput).ok);
   assert.deepEqual(record.task("task-1"), { id: "task-1", role: goalInput.role, instructions: goalInput.instructions,
-    source: "/source", baseBranch: null, startCommit: commit, resultCommit: commit, checkout: null, attemptId: null,
-    deliveryKind: "local", state: "pending" });
+    attemptId: null, state: "pending" });
+  assert.deepEqual(record.workRepository("task-1"), { repository: "/source", source: "/source", baseBranch: null,
+    startCommit: commit, resultCommit: commit, checkout: null, deliveryKind: "local" });
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source", repository: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
   const checkout = { ...preparedCheckout, userCheckout: "/source" };
@@ -1789,7 +1790,7 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
     { result: "done", commit: report.commit, summary: report.summary });
   assert.equal(record.attempt(report.attemptId)?.outcome, null);
   assert.equal(state(), "assigned");
-  assert.equal(record.task("task-1")?.resultCommit, commit);
+  assert.equal(record.workRepository("task-1")?.resultCommit, commit);
   assert.ok(kernel.applyReport(identity, entry).ok);
   assert.equal(kernel.applyReport(identity, { ...entry, commit }).ok, false);
   const copies = record.pendingEffects().filter(effect => effect.kind === "copy-commit");
@@ -1797,7 +1798,7 @@ test("a repository Task becomes pending, ready, assigned and done in order", t =
   assert.ok(kernel.copyCommitFinished(copies[0].id, acceptedCopy).ok);
   assert.equal(record.attempt(report.attemptId)?.outcome, "done");
   assert.equal(state(), "done");
-  assert.equal(record.task("task-1")?.resultCommit, report.commit);
+  assert.equal(record.workRepository("task-1")?.resultCommit, report.commit);
   assert.deepEqual(kernel.status().tasks[0], { id: "task-1", role: "engineer", state: "done",
     agentId: "agent-1", attemptId: "attempt-1", baseBranch: "main", startCommit: commit,
     resultCommit: report.commit, reportedResult: "done", outcome: "done" });

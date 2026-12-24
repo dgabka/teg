@@ -1,0 +1,20 @@
+Goals:
+  00000000-0000-4000-8000-000000000005: open | Title: Checkout failed | Task: 00000000-0000-4000-8000-000000000006 | Result commit: — | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000009: open | Title: Task sent back | Task: 00000000-0000-4000-8000-000000000010 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000022: open | Title: Commit to copy | Task: 00000000-0000-4000-8000-000000000023 | Result commit: — | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000033: open | Title: Workspace to create | Task: 00000000-0000-4000-8000-000000000034 | Result commit: — | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000041: open | Title: Checkout to fetch | Task: 00000000-0000-4000-8000-000000000042 | Result commit: — | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000044: open | Title: Task without a repository | Task: 00000000-0000-4000-8000-000000000045 | Result commit: — | Branch: — | Teg checkout: —
+Tasks:
+  00000000-0000-4000-8000-000000000006: failed | Role: engineer | Agent: — | Attempt: — | Result commit: — | Checkout error: missing-start-commit | Base branch: — | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000010: ready | Role: engineer | Agent: 00000000-0000-4000-8000-000000000012 | Attempt: 00000000-0000-4000-8000-000000000015 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000023: assigned | Role: engineer | Agent: 00000000-0000-4000-8000-000000000025 | Attempt: 00000000-0000-4000-8000-000000000028 | Result commit: 1111111111111111111111111111111111111111 | Reported: done | Outcome: — | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000034: assigned | Role: engineer | Agent: 00000000-0000-4000-8000-000000000036 | Attempt: 00000000-0000-4000-8000-000000000039 | Result commit: 1111111111111111111111111111111111111111 | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000042: pending | Role: engineer | Agent: — | Attempt: — | Result commit: — | Base branch: — | Start commit: —
+  00000000-0000-4000-8000-000000000045: ready | Role: engineer | Agent: — | Attempt: — | Result commit: — | Base branch: — | Start commit: —
+Agents:
+  00000000-0000-4000-8000-000000000002: idle | Launch: 1 | Role kind: chief
+  00000000-0000-4000-8000-000000000012: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000025: working | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000036: starting | Launch: 1 | Role kind: specialist
+Startup probe: passed (0.0.84)

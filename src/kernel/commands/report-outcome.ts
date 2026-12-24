@@ -64,20 +64,21 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (!task || task.attemptId !== attemptId) return reject("not-current-attempt");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
     ? ok(undefined) : reject("already-reported");
-  if (task.state !== "assigned" || (commit !== undefined && (!task.checkout || !task.resultCommit))) {
+  const work = tx.workRepository(task.id);
+  if (task.state !== "assigned" || (commit !== undefined && (!work?.checkout || !work.resultCommit))) {
     return reject("invalid-message");
   }
-  if (result === "done" && task.deliveryKind === "github") {
+  if (result === "done" && work?.deliveryKind === "github") {
     const goal = tx.goalForTask(task.id);
     const ids = referenceIds(tx, task.id, goal?.id);
     if (mentionsInternalReference(report.summary, ids)) return reject("pull-request-summary-mentions-teg-or-id");
     if (report.summary.includes("\0")) return reject("invalid-message");
   }
   tx.setReported(attemptId, report);
-  if (result === "done" && commit && task.checkout && task.resultCommit) {
-    const { repository, gitDir } = task.checkout;
+  if (result === "done" && commit && work?.checkout && work.resultCommit) {
+    const { repository, gitDir } = work.checkout;
     tx.requestGit({ kind: "copy-commit", id: options.newId(), taskId: task.id, attemptId, repository, gitDir,
-      commit, base: task.resultCommit });
+      commit, base: work.resultCommit });
   } else {
     tx.finishOutcome(attemptId, result);
     if (result !== "blocked") tx.finishTask(task.id, result);
@@ -127,8 +128,9 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const { attemptId, taskId, repository, gitDir, commit, base } = effect.request;
   if (result.status === "accepted" && (result.commits.length === 0) !== (commit === base)) return reject("invalid-message");
   const task = tx.task(taskId);
+  const work = tx.workRepository(taskId);
   const attempt = tx.attempt(attemptId);
-  if (task?.attemptId !== attemptId || task.state !== "assigned" || task.resultCommit !== base ||
+  if (task?.attemptId !== attemptId || task.state !== "assigned" || work?.resultCommit !== base ||
     attempt?.reported?.result !== "done" || attempt.reported.commit !== commit || attempt.outcome !== null) {
     return reject("invalid-message");
   }
@@ -136,7 +138,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const goal = tx.goalForTask(taskId);
   let status: "accepted" | CopyRejection = result.status;
   if (result.status === "accepted" && result.commits.length) {
-    const identity = task.checkout?.identity;
+    const identity = work.checkout?.identity;
     const matches = (actual: { name: string; email: string }) => actual.name === identity?.name && actual.email === identity?.email;
     const ids = referenceIds(tx, taskId, goal?.id);
     for (const { author, committer, message } of result.commits) {
@@ -152,7 +154,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
     at: options.clock.now() });
   if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
   else if (goal?.branch) {
-    const github = task.deliveryKind === "github";
+    const github = work.deliveryKind === "github";
     if (commit === base && (github || tx.latestBranchDelivery(taskId))) finishWithoutNewCommit(tx, taskId, options);
     else if (github) {
       const previous = tx.latestPush(taskId);
@@ -184,15 +186,15 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
   if (result.status === "pushed") {
     tx.finishGit(id, result);
     tx.appendEvent({ kind: "branch-pushed", taskId, at });
-    const task = tx.task(taskId);
+    const baseBranch = tx.workRepository(taskId)?.baseBranch;
     const goal = tx.goalForTask(taskId);
     const body = tx.acceptedSummary(taskId, commit);
-    if (!goal || !task?.baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
+    if (!goal || !baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
     const ids = referenceIds(tx, taskId, goal.id);
     // A push requested before pull request delivery was introduced may carry an unchecked summary.
     const blocked = mentionsInternalReference(goal.title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
       ? { error: "Pull request title or summary contains an internal reference or invalid text" } : undefined;
-    tx.requestPullRequest({ kind: "deliver-pull-request", id, taskId, repository, branch, baseBranch: task.baseBranch,
+    tx.requestPullRequest({ kind: "deliver-pull-request", id, taskId, repository, branch, baseBranch,
       commit, title: goal.title, body }, at, blocked);
     if (blocked) tx.appendEvent({ kind: "pull-request-failed", taskId, at, ...blocked });
   } else {
@@ -295,7 +297,7 @@ export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { e
   // Delivery may finish after Chief has already sent the Task back.
   if (task.state !== "done" || latest.outcome !== "done") return ok(undefined);
   // Earlier kernels could make the Goal ready while its delivery was still being retried.
-  if (task.resultCommit !== commit || tx.goalForTask(taskId)?.state === "accepted") return reject("invalid-message");
+  if (tx.workRepository(taskId)?.resultCommit !== commit || tx.goalForTask(taskId)?.state === "accepted") return reject("invalid-message");
   goalReady(tx, taskId, gitDir, `branch ${branch} in ${gitDir}.`, options);
   return ok(undefined);
 }

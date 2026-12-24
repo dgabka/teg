@@ -194,7 +194,7 @@ test("concurrent Goal requests through a Checkout and its origin reserve the bra
     const observed = openRecord(paths.record);
     try {
       assert.equal(observed.events().filter(event => event.kind === "task-created").length, 1);
-      assert.equal(observed.task(ids[2])?.checkout?.repository, source);
+      assert.equal(observed.workRepository(ids[2])?.checkout?.repository, source);
     } finally { observed.close(); }
     assert.ok((await status(paths)).stdout.includes(`${ids[1]}: open | Title: Fix integration tests | Task: ${ids[2]}`));
   } finally { await daemon.close(); }
@@ -631,9 +631,10 @@ test("Tasks without a start commit use the address's default head, while explici
     for (const [id, commit] of [[defaultId, remoteHead], [explicit.value.taskId, localHead]]) {
       const task = daemon.task(id)!;
       assert.equal(task.state, "assigned");
-      assert.equal(task.resultCommit, commit);
-      assert.equal(task.startCommit, commit);
-      assert.equal(task.baseBranch, "stable/release");
+      const work = daemon.workRepository(id)!;
+      assert.equal(work.resultCommit, commit);
+      assert.equal(work.startCommit, commit);
+      assert.equal(work.baseBranch, "stable/release");
       const attempt = daemon.attempt(task.attemptId!)!;
       const workspace = daemon.agent(attempt.agentId)!.spec.workspace!;
       assert.equal(fixtureGit(workspace.path, "rev-parse", "HEAD"), commit);
@@ -756,7 +757,7 @@ test("the kernel provisions a repository with more than 1 MiB of branch names ac
   try {
     const task = daemon.task(taskId)!;
     assert.equal(task.state, "assigned");
-    assert.equal(task.checkout?.repository, source);
+    assert.equal(daemon.workRepository(taskId)?.checkout?.repository, source);
     const attempt = daemon.attempt(task.attemptId!)!;
     const agent = daemon.agent(attempt.agentId)!;
     assert.ok(agent.blockId);
@@ -892,7 +893,7 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
     const restarted = await startDaemon(daemonOptions);
     try {
       assert.equal(restarted.task(taskId)?.state, "done");
-      assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
+      assert.equal(restarted.workRepository(taskId)?.resultCommit, report.commit);
       assert.equal(restarted.attempt(report.attemptId)?.outcome, "done");
       assert.equal(fixtureGit(kernelDir, "rev-list", report.commit), `${report.commit}\n${first}`);
       assert.equal(fixtureGit(gitDir, "rev-parse", `refs/heads/${branch}`), report.commit);
@@ -904,7 +905,7 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
       fixtureGit(workspace(identity.agentId), "switch", "--detach");
       fixtureGit(gitDir, "update-ref", "-d", `refs/heads/teg/${taskId}/${identity.agentId}`);
       assert.ok((await restarted.reportOutcome(identity, report)).ok);
-      assert.equal(restarted.task(taskId)?.resultCommit, report.commit);
+      assert.equal(restarted.workRepository(taskId)?.resultCommit, report.commit);
       const observed = openRecord(paths.record);
       try {
         assert.equal(observed.events().filter(event => event.kind === "outcome-reported").length, 1);
@@ -1595,7 +1596,7 @@ for (const command of ["ls-remote", "clone", "push"] as const) {
       assert.equal(inspect(record => record.pushStatus(taskId))?.state, "pushed");
       assert.equal((await readFile(pushes, "utf8")).trim().split("\n").length, 1);
     } else {
-      assert.ok(inspect(record => record.task(taskId))?.checkout);
+      assert.ok(inspect(record => record.workRepository(taskId))?.checkout);
     }
   });
 }

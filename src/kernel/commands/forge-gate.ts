@@ -11,7 +11,7 @@ import { ok, reject } from "./result.ts";
 function currentResult(tx: Tx, taskId: string, commit: string) {
   const task = tx.task(taskId);
   const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
-  return task?.state === "done" && task.resultCommit === commit && attempt?.outcome === "done";
+  return task?.state === "done" && tx.workRepository(taskId)?.resultCommit === commit && attempt?.outcome === "done";
 }
 
 export function currentDelivery(tx: Tx, { id, taskId, commit }: { id: string; taskId: string; commit: string }) {
