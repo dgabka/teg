@@ -894,6 +894,48 @@ for (const [metadata, reason] of [
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "deliver-branch"));
 });
 
+test("a settled attempt without an outcome fails only after its Task message and refuses a late outcome", t => {
+  const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds, "attempt-1", "message-1", "notice-1"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.createGoal(plan).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block-1").ok);
+  const identity = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.hello(identity).ok);
+  const settle = (sequence: number, lastMessageId: string | null) => kernel.applyReport(identity,
+    { ...identity, version: 1, kind: "agent-settled", sequence, lastMessageId, error: false });
+  record.transaction(tx => {
+    tx.requestMessage(identity.agentId, { version: 1, kind: "notice", id: "earlier-notice", goalId: "goal-1", taskId: "task-1", text: "Earlier work" });
+    return { ok: true };
+  });
+  assert.ok(kernel.messageSent(identity, "earlier-notice").ok);
+  assert.ok(kernel.acknowledgeMessage(identity, "earlier-notice").ok);
+  assert.ok(settle(1, "earlier-notice").ok);
+  assert.equal(record.attempt("attempt-1")?.outcome, null);
+  assert.ok(kernel.messageSent(identity, "message-1").ok);
+  assert.ok(settle(2, "earlier-notice").ok);
+  assert.equal(record.attempt("attempt-1")?.outcome, null);
+  assert.ok(kernel.acknowledgeMessage(identity, "message-1").ok);
+  assert.ok(settle(3, "message-1").ok);
+  assert.ok(settle(3, "message-1").ok);
+  assert.equal(record.attempt("attempt-1")?.outcome, "failed");
+  assert.equal(record.attempt("attempt-1")?.reported, null);
+  assert.equal(kernel.status().tasks[0].state, "failed");
+  assert.equal(kernel.status().tasks[0].failureReason, "stopped-without-report");
+  const notices = kernel.pendingEffects().filter(effect => effect.kind === "send-message" && effect.agentId === "chief");
+  assert.equal(notices.length, 1);
+  const [notice] = notices;
+  assert.ok(notice.kind === "send-message" && notice.message.kind === "notice");
+  assert.match(notice.message.text, /Agent stopped without reporting/);
+  const late = { attemptId: "attempt-1", result: "done", summary: "Too late" } as const;
+  assert.equal(kernel.applyReport(identity, { ...late, version: 1, kind: "report-outcome", sequence: 4 }).ok, false);
+  assert.equal(record.attempt("attempt-1")?.reported, null);
+  assert.equal(record.events().filter(event => event.kind === "attempt-failed").length, 1);
+  assert.ok(kernel.pendingEffects().some(effect => effect.kind === "stop-agent" && effect.agentId === identity.agentId));
+});
+
 test("a Specialist waits for its commit and latest answer before stopping and resumes a queued notice", t => {
   const { kernel, record } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1",
     "message-1", "effect-1", "copy-1", "delivery-1", "effect-2"]);
@@ -921,16 +963,18 @@ test("a Specialist waits for its commit and latest answer before stopping and re
     return kernel.pendingEffects().find(effect => effect.kind === "stop-agent");
   };
   deliver("message-1");
-  assert.ok(kernel.reportOutcome(identity, { attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
-  assert.ok(settle(1, "message-1").ok);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "report-outcome", sequence: 1,
+    attemptId: "attempt-1", result: "done", summary: "Changed it", commit: "2".repeat(40) }).ok);
+  assert.ok(settle(2, "message-1").ok);
   assert.equal(stop(), undefined);
   assert.equal(record.attempt("attempt-1")?.outcome, null);
   notice("notice-1");
   deliver("notice-1");
   assert.ok(kernel.copyCommitFinished("copy-1", acceptedCopy).ok);
-  assert.ok(settle(2, "message-1").ok); // An in-flight report from before the notice cannot stop this launch.
+  assert.equal(record.attempt("attempt-1")?.outcome, "done");
+  assert.ok(settle(3, "message-1").ok); // An in-flight report from before the notice cannot stop this launch.
   assert.equal(stop(), undefined);
-  assert.ok(settle(3, "notice-1").ok);
+  assert.ok(settle(4, "notice-1").ok);
   assert.equal(stop()?.blockClosed, 0);
   assert.ok(kernel.stopBlockClosed(identity).ok);
   assert.equal(stop()?.blockClosed, 1);
@@ -952,7 +996,7 @@ test("a Specialist waits for its commit and latest answer before stopping and re
   assert.deepEqual(deliveries(), ["notice-2"]);
   deliver("notice-2", resumed);
   assert.deepEqual(deliveries(), []);
-  assert.ok(kernel.applyReport(resumed, { ...identity, version: 1, kind: "agent-settled", sequence: 4,
+  assert.ok(kernel.applyReport(resumed, { ...identity, version: 1, kind: "agent-settled", sequence: 5,
     lastMessageId: "notice-2", error: false }).ok);
   assert.equal(stop(), undefined);
 });
@@ -1886,7 +1930,7 @@ test("dispatch assigns a ready Task to an idle Agent and records its message int
   assert.ok(kernel.dispatch(taskId, [launch.value.agentId]).ok);
   assert.equal(record.task(taskId)?.attemptId, "attempt-1");
   assert.deepEqual(record.attempt("attempt-1"), { id: "attempt-1", taskId, agentId: "agent-1",
-    reported: null, outcome: null });
+    reported: null, outcome: null, failureReason: null });
   assert.equal(record.agent("agent-1")?.state, "working");
   assert.deepEqual(record.pendingEffects(), [{ kind: "send-message", id: "message-1", agentId: "agent-1",
     message: { version: 1, kind: "task-message", id: "message-1", attemptId: "attempt-1", taskId,

@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
+  AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
   Notice, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
@@ -33,6 +33,7 @@ import { branchDeliveryFailures } from "./migrations/027-branch-delivery-failure
 import { workRepositories } from "./migrations/028-work-repositories.ts";
 import { agentStops } from "./migrations/029-agent-stops.ts";
 import { workDelivery } from "./migrations/030-work-delivery.ts";
+import { settledAttemptFailures } from "./migrations/031-settled-attempt-failures.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -70,7 +71,8 @@ export type CommitMetadata = { author: GitIdentity; committer: GitIdentity; mess
 export type CopyCommitResult = { status: "accepted"; commits: readonly CommitMetadata[] } |
   { status: Exclude<CopyRejection, "invalid-commit-identity" | "invalid-commit-message"> };
 type Assignment = { id: string; taskId: string; agentId: string };
-export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null };
+export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null;
+  failureReason: AttemptFailure | null };
 type AgentMessage = TaskMessage | Notice;
 export type ForgeMessageFiles = { failureId: string; logs: { name: string; jobId: number }[]; report?: { name: string; text: string } };
 export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage;
@@ -127,6 +129,7 @@ type Event = { at: number } & (
   | { kind: "branch-push-failed"; workRepositoryId: number; error: "remote-branch-changed" | "push-failed" }
   | { kind: "pull-request-failed" | "branch-delivery-failed"; workRepositoryId: number; error: string }
   | { kind: "task-launch-failed"; taskId: string; agentId: string; error: "model-login-failed" }
+  | { kind: "attempt-failed"; taskId: string; agentId: string; error: AttemptFailure }
   | { kind: "workspace-requested" | "workspace-created" | "task-assigned" | "task-sent-back" |
     "outcome-reported" | "outcome-accepted" | "outcome-rejected"; taskId: string; agentId: string }
   | { kind: "agent-block-closed" | "agent-retired" | "workspace-kept" | "workspace-removed"; goalId: string; agentId: string }
@@ -226,7 +229,8 @@ export function openRecord(path: string) {
     return row as Goal | undefined;
   }
   function attempt(id: string): Attempt | undefined {
-    const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome FROM attempts WHERE id = ?`)
+    const row = db.prepare(`SELECT id, task_id AS taskId, agent_id AS agentId, reported, outcome, failure_reason AS failureReason
+      FROM attempts WHERE id = ?`)
       .get(id) as (Omit<Attempt, "reported"> & { reported: string | null }) | undefined;
     if (row) return { ...row, reported: row.reported === null ? null : JSON.parse(row.reported) as OutcomeReport };
   }
@@ -281,12 +285,12 @@ export function openRecord(path: string) {
     setSettled(agentId: string, error: boolean | null) {
       db.prepare("UPDATE agents SET settled_error = ? WHERE id = ?").run(error === null ? null : Number(error), agentId);
     },
-    stopCandidates() {
+    stopCandidates(agentId?: string) {
       return db.prepare(`SELECT id AS agentId, launch_number AS launchNumber FROM agents
-        WHERE role_kind <> 'chief' AND state = 'idle' AND block_id IS NOT NULL AND settled_error IS NOT NULL
+        WHERE (? IS NULL OR id = ?) AND role_kind <> 'chief' AND state = 'idle' AND block_id IS NOT NULL AND settled_error IS NOT NULL
           AND stop_phase IS NULL AND NOT ${pendingMessages}
           AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.agent_id = agents.id AND a.outcome IS NULL)
-          AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all() as LaunchIdentity[];
+          AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all(agentId ?? null, agentId ?? null) as LaunchIdentity[];
     },
     setStopPhase(agentId: string, phase: StopPhase) {
       db.prepare(`UPDATE agents SET stop_phase = ?, block_id = CASE WHEN ? = 'stopped' THEN NULL ELSE block_id END
@@ -316,6 +320,13 @@ export function openRecord(path: string) {
       return db.prepare(`SELECT a.id, a.task_id AS taskId FROM attempts a JOIN tasks t ON t.attempt_id = a.id
         WHERE a.agent_id = ? AND t.state = 'assigned' AND a.reported IS NULL AND a.outcome IS NULL`).get(agentId) as
         Pick<Assignment, "id" | "taskId"> | undefined;
+    },
+    acknowledgedTaskMessage(agentId: string, attemptId: string) {
+      return !!db.prepare(`SELECT 1 FROM messages WHERE agent_id = ? AND acknowledged_at IS NOT NULL AND cancelled_at IS NULL
+        AND json_extract(message, '$.kind') = 'task-message' AND json_extract(message, '$.attemptId') = ?`).get(agentId, attemptId);
+    },
+    failUnreportedAttempt(attemptId: string, reason: AttemptFailure) {
+      db.prepare("UPDATE attempts SET outcome = 'failed', failure_reason = ? WHERE id = ?").run(reason, attemptId);
     },
     assignTask(attempt: Assignment) {
       db.prepare("INSERT INTO attempts (id, task_id, agent_id) VALUES (?, ?, ?)").run(attempt.id, attempt.taskId, attempt.agentId);
@@ -663,7 +674,9 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 29) {
         db.exec(workDelivery);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 30) throw new Error(`Unsupported Record schema: ${version}`);
+      }
+      if (typeof version === "number" && version >= 0 && version <= 30) db.exec(settledAttemptFailures);
+      else if (version !== 31) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -737,10 +750,12 @@ export function openRecord(path: string) {
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
       t.attempt_id AS attemptId, w.base_branch AS baseBranch, w.start_commit AS startCommit,
       w.result_commit AS resultCommit, e.error AS checkoutError,
-      json_extract(a.reported, '$.result') AS reportedResult, a.outcome FROM tasks t
+      json_extract(a.reported, '$.result') AS reportedResult, a.outcome, a.failure_reason AS failureReason FROM tasks t
       LEFT JOIN work_repositories w ON w.task_id = t.id LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
-      .map(({ checkoutError, ...row }) => checkoutError === null ? row : { ...row, resultCommit: null, checkoutError }) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
+      .map(({ checkoutError, failureReason, ...row }) => ({ ...row,
+        ...(checkoutError !== null && { resultCommit: null, checkoutError }), ...(failureReason !== null && { failureReason }),
+      })) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
         FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];

@@ -1,7 +1,9 @@
+import { attemptFailureText } from "../../protocol/index.ts";
 import type { JournalReport, LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
+import { requestChiefNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<JournalReport, { kind: "agent-settled" }>, options: KernelOptions) {
@@ -11,14 +13,25 @@ export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<
   if (report.agentId !== agentId || report.launchNumber > launchNumber) return reject("launch-mismatch");
   if (report.launchNumber === launchNumber && report.lastMessageId === last &&
     (last === null || tx.message(last)?.acknowledgedAt != null) && !tx.stopPhase(agentId)) {
+    const at = options.clock.now();
     tx.setSettled(agentId, report.error);
-    tx.appendEvent({ ...identity, kind: "agent-settled", at: options.clock.now() });
+    tx.appendEvent({ ...identity, kind: "agent-settled", at });
+    const attempt = last === null ? undefined : tx.unreportedAssignment(agentId);
+    if (attempt && tx.acknowledgedTaskMessage(agentId, attempt.id)) {
+      const reason = report.error ? (report.contextFull ? "context-full" : "run-error") : "stopped-without-report";
+      tx.failUnreportedAttempt(attempt.id, reason);
+      tx.finishTask(attempt.taskId, "failed");
+      tx.appendEvent({ kind: "attempt-failed", agentId, taskId: attempt.taskId, error: reason, at });
+      requestChiefNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
+      // Record the stop before dispatch can reuse this now-idle Agent.
+      requestIdleStops(tx, options, agentId);
+    }
   }
   return ok(undefined);
 }
 
-export function requestIdleStops(tx: Tx, options: KernelOptions) {
-  for (const identity of tx.stopCandidates()) {
+export function requestIdleStops(tx: Tx, options: KernelOptions, agentId?: string) {
+  for (const identity of tx.stopCandidates(agentId)) {
     tx.setStopPhase(identity.agentId, "closing");
     tx.appendEvent({ ...identity, kind: "agent-stop-requested", at: options.clock.now() });
   }

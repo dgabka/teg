@@ -18,7 +18,7 @@ type Pi = {
   on(event: "session_shutdown", handler: () => void): void;
   on(event: "session_before_compact", handler: () => { cancel: true }): void;
   on(event: "agent_start" | "agent_settled", handler: () => void): void;
-  on(event: "agent_end", handler: (event: { messages: { role: string; stopReason?: string }[] }) => void): void;
+  on(event: "agent_end", handler: (event: { messages: { role: string; stopReason?: string; errorMessage?: string }[] }) => void): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask | typeof rerunFailedCI;
@@ -242,16 +242,20 @@ export default async function teg(pi: Pi) {
       let lastMessageId: string | null = null;
       let settled = false;
       let runError = false;
+      let contextFull = false;
       // A fast turn can settle before the persistence poll sends its acknowledgement.
       function reportSettled() {
         if (!settled || awaitingAck !== 0 || roleKind === "chief") return;
         settled = false;
-        void submitReport({ ...identity, kind: "agent-settled", lastMessageId, error: runError })
+        void submitReport({ ...identity, kind: "agent-settled", lastMessageId, error: runError, ...(contextFull && { contextFull: true }) })
           .catch(error => { if (!signal.aborted) fail(error); });
       }
-      pi.on("agent_start", () => { settled = false; runError = false; });
+      pi.on("agent_start", () => { settled = false; runError = false; contextFull = false; });
       pi.on("agent_end", ({ messages }) => {
-        runError = messages.findLast(message => message.role === "assistant")?.stopReason === "error";
+        const last = messages.findLast(message => message.role === "assistant");
+        runError = last?.stopReason === "error";
+        // Forward the reason, not the provider's error body.
+        contextFull = runError && /context_length_exceeded|exceeds the context window|prompt token count of .* exceeds the limit/i.test(last?.errorMessage ?? "");
       });
       pi.on("agent_settled", () => { settled = true; reportSettled(); });
       async function readChannel() {

@@ -55,7 +55,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       const tasks = new Map(record.taskStatuses().map(task => [task.id, task]));
       for (const goal of record.goalStatuses()) {
         if (goal.state === "accepted") continue;
-        const task = tasks.get(goal.taskId)!;
+        const { failureReason: _, ...task } = tasks.get(goal.taskId)!;
         const summary = task.attemptId ? record.attempt(task.attemptId)?.reported?.summary ?? null : null;
         const push = record.pushStatus(task.id);
         const pullRequest = record.pullRequestStatus(task.id);

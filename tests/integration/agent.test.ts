@@ -306,7 +306,7 @@ test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at 
   fixtureGit(author, "remote", "add", "origin", source);
   const endpoint = await startScriptedModel([{ tool: "list_goals", args: {} }, { tool: "create_goal", args: {
     title: "Update file", role: "engineer", instructions: "Edit file.txt", repository: { address: author, branch: "fix/file" },
-  } }, "Created", "Working"]);
+  } }, "Created", "Working", "Noted"]);
   t.after(() => endpoint.close());
   const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
@@ -321,9 +321,8 @@ test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at 
     while (daemon.agent(chief.agentId)?.state !== "idle" && Date.now() < deadline) await delay(50);
     await rex.submitPrompt(session, daemon.agent(chief.agentId)!.blockId!, "Please update the file");
     while (!endpoint.requests[3]?.body && Date.now() < deadline) await delay(50);
-    assert.equal(endpoint.requests.length, 4);
     assert.match(endpoint.requests[0].body, /Please update the file/);
-    const inputs = endpoint.requests.map(request => JSON.parse(request.body).input);
+    const inputs = endpoint.requests.slice(0, 4).map(request => JSON.parse(request.body).input);
     const output = (index: number) => JSON.parse(inputs[index].filter((item: { type: string }) => item.type === "function_call_output").at(-1).output);
     assert.deepEqual(output(1).roles, ["engineer"]);
     const { goalId, taskId } = output(2);
@@ -335,6 +334,76 @@ test("a typed prompt in Chief's tab creates a Goal and starts its Specialist at 
     assert.equal(specialist.roleKind, "specialist");
     assert.equal(fixtureGit(specialist.spec.workspace!.path, "rev-parse", "HEAD"), first);
   } finally { await daemon.close(); }
+});
+
+for (const fullContext of [false, true]) test(`an Agent that settles ${fullContext ? "with a full context" : "without an outcome"} fails its attempt`, {
+  timeout: 25_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const firstInstructions = "Write an initial report";
+  const secondInstructions = "Report the outcome this time";
+  const prompt = "Send the Task back";
+  const unreported = "An answer with no outcome";
+  const reason = fullContext ? "Agent run ended in an error: model context is full" : "Agent stopped without reporting an outcome";
+  let taskId: string;
+  const answer = (body: string) => {
+    const { input } = JSON.parse(body) as { input: { role?: string; type?: string; content?: { text?: string }[] }[] };
+    if (input.at(-1)?.type === "function_call_output") return "Noted";
+    const text = input.at(-1)?.content?.map(part => part.text).join("\n") ?? "";
+    if (text === prompt) return { tool: "send_back_task", args: { taskId, instructions: secondInstructions } };
+    if (text.includes(secondInstructions)) return { tool: "report_task_outcome", args: {
+      attemptId: /^Attempt: (.+)$/m.exec(text)![1], result: "done", summary: "Reported on send-back",
+    } };
+    if (text.includes(firstInstructions)) return fullContext ? { error: "context_length_exceeded" as const } : unreported;
+    return "Noted";
+  };
+  const endpoint = await startScriptedModel(Array.from({ length: 10 }, () => answer));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  t.after(() => daemon.close());
+  const record = openRecord(paths.record);
+  t.after(() => record.close());
+  const [chief] = record.agentStatuses();
+  const created = await daemon.createGoal({ title: "Write a report", role: "engineer", instructions: firstInstructions });
+  assert.ok(created.ok);
+  taskId = created.value.taskId;
+  const deadline = Date.now() + 15_000;
+  async function waitFor(condition: () => boolean, message: string) {
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ task: daemon.task(taskId),
+        agents: record.agentStatuses(), modelRequests: endpoint.requests.length, probe: daemon.sandboxProbe()?.result })}`);
+      await delay(25);
+    }
+  }
+  await waitFor(() => daemon.task(taskId)?.state === "failed", "The attempt did not fail");
+  const failed = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.reported, null);
+  await waitFor(() => endpoint.requests.some(request => request.body.includes(reason)), "Chief did not receive the failure reason");
+  const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+  assert.ok(stdout.includes(reason), stdout);
+  await waitFor(() => daemon.agent(failed.agentId)?.state === "stopped", "Specialist did not stop");
+  const chiefBlock = daemon.agent(chief.agentId)!.blockId!;
+  assert.deepEqual((await rex.listBlocks(session)).map(block => block.block_id), [chiefBlock]);
+  if (!fullContext) {
+    const agent = daemon.agent(failed.agentId)!;
+    await rex.submitPrompt(session, chiefBlock, prompt);
+    await waitFor(() => daemon.task(taskId)?.state === "done", "Send-back did not complete");
+    const retry = daemon.attempt(daemon.task(taskId)!.attemptId!)!;
+    assert.notEqual(retry.id, failed.id);
+    assert.equal(retry.agentId, failed.agentId);
+    assert.equal(daemon.agent(retry.agentId)?.launchNumber, agent.launchNumber + 1);
+    const resumed = endpoint.requests.find(request => request.body.includes(`Attempt: ${retry.id}`));
+    assert.ok(resumed);
+    assert.ok(resumed.body.includes(secondInstructions));
+    assert.ok(resumed.body.includes(unreported), "The previous answer was not in the resumed Conversation");
+  }
 });
 
 test("Chief sends a Task back to a stopped Specialist and its Conversation delivers a second commit", {

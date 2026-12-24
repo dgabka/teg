@@ -25,12 +25,17 @@ for (const { tool, localSockets } of cases) {
     const { paths } = rex;
     t.after(() => rex.close());
     const p = await sandboxProbeFixture(t, rex);
-    const rexSession = await rex.createSession("teg");
+    await rex.createSession("teg");
     const input = join(paths.root, "probe.json");
     const args = tool === "bash" ? {
       command: `${quote(process.execPath)} ${quote(shellProbe)} ${quote(input)}`,
     } : { input };
-    const endpoint = await startScriptedModel(["Ready", { tool, args }, "Probe complete"]);
+    const prepared = Promise.withResolvers<void>();
+    // The setup needs the persisted Conversation; keep the Task turn open while preparing the probe.
+    const endpoint = await startScriptedModel([{ tool: "bash", args: { command: ":" } }, async () => {
+      await prepared.promise;
+      return { tool, args };
+    }, "Probe complete"]);
     t.after(() => endpoint.close());
     const env = { ...p.env, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1",
       HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
@@ -71,7 +76,7 @@ for (const { tool, localSockets } of cases) {
         repository: { address: p.checkout, startCommit: p.first, branch: "probe-result" } });
       assert.ok(task.ok);
       const attempt = daemon.attempt(daemon.task(task.value.taskId)!.attemptId!)!;
-      const { agentId, launchNumber, spec, blockId } = daemon.agent(attempt.agentId)!;
+      const { agentId, launchNumber, spec } = daemon.agent(attempt.agentId)!;
       const sessions = join(spec.agentDir, "sessions");
       const sessionFile = await waitFor("persisted Conversation", async () => {
         const files = await readdir(sessions, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
@@ -94,7 +99,7 @@ for (const { tool, localSockets } of cases) {
         for (const socket of Object.values(probe.sockets)) socket.allowed = true;
       }
       await writeFile(input, JSON.stringify(probe));
-      await rex.submitPrompt(rexSession, blockId!, "Run the probe");
+      prepared.resolve();
       const reply = JSON.parse(await waitFor("probe result at the model", () => endpoint.requests[2]?.body || undefined));
       const output = reply.input.find((item: { type: string; call_id: string }) =>
         item.type === "function_call_output" && item.call_id === "fixture_1")?.output;
@@ -102,6 +107,9 @@ for (const { tool, localSockets } of cases) {
       const report = JSON.parse(output);
       assert.deepEqual(report.map(({ name, status }: { name: string; status: string }) => [name, status]),
         expectedProbeChecks, JSON.stringify(report));
-    } finally { await daemon.close(); }
+    } finally {
+      prepared.resolve();
+      await daemon.close();
+    }
   });
 }

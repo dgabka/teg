@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { acceptGoalResponse, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
+import { acceptGoalResponse, attemptFailureText, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -30,6 +30,7 @@ function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
     const attempt = task.reportedResult || task.outcome
       ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
     console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
+    if (task.failureReason) console.log(`    Attempt failed: ${attemptFailureText[task.failureReason]}`);
     if (task.push) {
       const { branch, commit, state } = task.push;
       const detail = { pending: "pending", pushed: "pushed", retrying: "Git push failed; retry scheduled",

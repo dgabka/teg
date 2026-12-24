@@ -32,6 +32,13 @@ export const reportOutcome = Type.Object({
 const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit"),
   Type.Literal("no-default-branch"), Type.Literal("remote-branch-in-use"), Type.Literal("missing-git-identity")]);
 export type CheckoutError = Static<typeof checkoutError>;
+const attemptFailure = Type.Union([Type.Literal("stopped-without-report"), Type.Literal("run-error"), Type.Literal("context-full")]);
+export type AttemptFailure = Static<typeof attemptFailure>;
+export const attemptFailureText: Record<AttemptFailure, string> = {
+  "stopped-without-report": "Agent stopped without reporting an outcome",
+  "run-error": "Agent run ended in an error",
+  "context-full": "Agent run ended in an error: model context is full",
+};
 const taskState = Type.Union([Type.Literal("pending"), Type.Literal("ready"), Type.Literal("assigned"),
   Type.Literal("done"), Type.Literal("failed")]);
 export type TaskState = Static<typeof taskState>;
@@ -125,6 +132,7 @@ const baseMessages = {
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
       reportedResult: Type.Union([reportResult, Type.Null()]),
       outcome: Type.Union([reportResult, copyRejection, Type.Null()]),
+      failureReason: Type.Optional(attemptFailure),
       push: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
         state: Type.Union([Type.Literal("pending"), Type.Literal("pushed"), Type.Literal("retrying"), Type.Literal("stopped")]),
       }, exact)),
@@ -189,7 +197,7 @@ const baseMessages = {
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
   agentSettled: Type.Object({ ...launch("agent-settled"), sequence, lastMessageId: Type.Union([id, Type.Null()]),
-    error: Type.Boolean() }, exact),
+    error: Type.Boolean(), contextFull: Type.Optional(Type.Literal(true)) }, exact),
   reportReceipt: Type.Union([
     Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(goalIds) }, exact),
     Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
@@ -197,6 +205,7 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
+const { failureReason: _, ...chiefTaskStatus } = status.tasks.items.properties;
 // Leaves out errors and failing results, which could fill the frame.
 const chiefPullRequest = Type.Object({
   state: Type.Union([Type.Literal("pending"), Type.Literal("draft"), Type.Literal("ready"), Type.Literal("retrying"), Type.Literal("stopped")]),
@@ -213,7 +222,7 @@ export const messages = {
     operationDefinitions: Type.Optional(Type.Array(operationDefinitionSummary)),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
-      task: Type.Object({ ...status.tasks.items.properties, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),
+      task: Type.Object({ ...chiefTaskStatus, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),
     }, exact)),
   }, exact),
 };
