@@ -88,6 +88,44 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   } finally { await restarted.close(); }
 });
 
+test("Chief reads a configured verdict-only Operation definition without its instructions", async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
+  const model = { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" };
+  const definition = { name: "review", director: "lead", planner: "engineer", staffing: { engineer: 1 },
+    reviewCycleLimit: 2 };
+  const gate = { name: "review diff", kind: "verdict", role: "engineer" };
+  await writeFile(join(paths.config, "role.md"), "# Role\n");
+  await writeFile(join(paths.config, "review.md"), "é".repeat(32 * 1024)); // Exactly 64 KiB.
+  await writeFile(paths.configFile, JSON.stringify({ checkouts: [], roles: [
+    { name: "chief", kind: "chief", model, instructions: "role.md" },
+    { name: "lead", kind: "director", model, instructions: "role.md" },
+    { name: "engineer", kind: "specialist", model, instructions: "role.md" },
+  ], operationDefinitions: [{ ...definition, gates: [{ ...gate, instructions: "review.md" }] }] }));
+  const { roles: _roles, ...wiring } = options(paths);
+  const daemon = await startDaemon({ ...wiring, root, host: fakeHost().host });
+  const socket = createConnection(paths.launcherSocket);
+  try {
+    const record = openRecord(paths.record);
+    const { agentId, launchNumber } = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+    record.close();
+    const reader = lines(socket);
+    socket.write(encode({ version, kind: "launch-request", agentId, launchNumber }));
+    await receive(messages.launchSpec, reader);
+    socket.write(encode({ version, kind: "hello", agentId, launchNumber }));
+    await receive(messages.helloReply, reader);
+    socket.write(encode({ version, kind: "list-goals" }));
+    const legacy = { version, kind: "goals-reply", roles: ["engineer"], goals: [], truncated: false };
+    assert.deepEqual(await receive(messages.goalsReply, reader), legacy);
+    socket.write(encode({ version, kind: "list-goals", includeOperationDefinitions: true }));
+    assert.deepEqual(await receive(messages.goalsReply, reader), {
+      ...legacy, operationDefinitions: [{ ...definition, gates: [gate] }],
+    });
+  } finally { socket.destroy(); await daemon.close(); }
+});
+
 test("invalid configuration prevents startup and identifies the field", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -133,6 +171,59 @@ test("invalid configuration prevents startup and identifies the field", async t 
     for (const path of [paths.record, paths.userSocket, paths.launcherSocket]) {
       await assert.rejects(stat(path), { code: "ENOENT" });
     }
+  }
+});
+
+test("invalid Operation definitions prevent startup at the field at fault", async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.config, { recursive: true });
+  await writeFile(join(paths.config, "role.md"), "# Role\n");
+  await writeFile(join(paths.config, "empty.md"), "");
+  await writeFile(join(paths.config, "oversize.md"), "é".repeat(32 * 1024) + "x");
+  const role = { model: { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" }, instructions: "role.md" };
+  const config = { checkouts: [], roles: [
+    { ...role, name: "chief", kind: "chief" }, { ...role, name: "lead", kind: "director" },
+    { ...role, name: "planner", kind: "specialist" }, { ...role, name: "reviewer", kind: "specialist" },
+  ] };
+  const { roles: _roles, ...wiring } = options(paths);
+  const startup = { ...wiring, root, host: fakeHost().host };
+  const verdict = { name: "review", kind: "verdict", role: "reviewer", instructions: "role.md" };
+  const command = { name: "test", kind: "command", command: "npm test" };
+  const definition = { name: "review", director: "lead", planner: "planner", staffing: { planner: 1, reviewer: 2 },
+    gates: [verdict, command], reviewCycleLimit: 1 };
+  for (const [patch, field] of [
+    [{ director: "missing" }, "/director"],
+    [{ director: "reviewer" }, "/director"],
+    [{ planner: "lead" }, "/planner"],
+    [{ staffing: { reviewer: 1 } }, "/planner"],
+    [{ staffing: { planner: 1, lead: 1 } }, "/staffing/lead"],
+    [{ staffing: { planner: 1, "missing/role": 1 } }, "/staffing/missing~1role"],
+    [{ staffing: { planner: 1, reviewer: 0 } }, "/staffing/reviewer"],
+    [{ reviewCycleLimit: 0 }, "/reviewCycleLimit"],
+    [{ reviewCycleLimit: undefined }, "/reviewCycleLimit"],
+    [{ permissions: {} }, "/permissions"],
+    [{ gates: [verdict, { ...command, name: "review" }] }, "/gates/1/name"],
+    [{ gates: [{ ...verdict, role: "planner" }], staffing: { reviewer: 1 }, planner: "reviewer" }, "/gates/0/role"],
+    [{ gates: [{ ...verdict, role: "missing" }] }, "/gates/0/role"],
+    [{ gates: [{ ...verdict, role: "lead" }] }, "/gates/0/role"],
+    [{ gates: [{ ...verdict, kind: "forge" }] }, "/gates/0/kind"],
+    [{ gates: [{ ...command, command: "" }] }, "/gates/0/command"],
+    [{ gates: [{ ...command, command: " \t\n" }] }, "/gates/0/command"],
+    [{ gates: [{ ...command, instructions: "role.md" }] }, "/gates/0/instructions"],
+    [{ gates: [{ ...verdict, instructions: "missing.md" }] }, "/gates/0/instructions"],
+    [{ gates: [{ ...verdict, instructions: "empty.md" }] }, "/gates/0/instructions"],
+    [{ gates: [{ ...verdict, instructions: "oversize.md" }] }, "/gates/0/instructions"],
+    [{ gates: [{ ...verdict, instructions: "." }] }, "/gates/0/instructions"],
+  ] as const) {
+    await writeFile(paths.configFile, JSON.stringify({ ...config, operationDefinitions: [{ ...definition, ...patch }] }));
+    await assert.rejects(startDaemon(startup), new RegExp(`config\\.json.* /operationDefinitions/0${field}:`), JSON.stringify(patch));
+  }
+  await writeFile(paths.configFile, JSON.stringify({ ...config, operationDefinitions: [definition, definition] }));
+  await assert.rejects(startDaemon(startup), /config\.json.* \/operationDefinitions\/1\/name: Duplicate/);
+  for (const path of [paths.record, paths.userSocket, paths.launcherSocket]) {
+    await assert.rejects(stat(path), { code: "ENOENT" });
   }
 });
 

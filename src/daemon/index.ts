@@ -93,7 +93,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
       await connection.delivery;
       if (socket.destroyed) return;
       if (command.kind === "list-goals") {
-        const reply = kernel.listGoals(connection.identity);
+        const reply = kernel.listGoals(connection.identity, command.includeOperationDefinitions);
         if (!reply.ok) { reject(reply.reason); return; }
         socket.write(encode(reply.value));
       } else if (command.kind !== "message-ack") {
@@ -262,8 +262,8 @@ async function setPullRequestDraft(forge: Forge, request: {
 
 type DaemonOptions = Pick<KernelOptions, "home"> &
   Partial<Pick<KernelOptions, "clock" | "newId">> &
-  (Pick<KernelOptions, "roles" | "userCheckouts" | "forges" | "forgeGate"> |
-    { roles?: never; userCheckouts?: never; forges?: never; forgeGate?: never; root?: string }) & {
+  (Pick<KernelOptions, "roles" | "userCheckouts" | "forges" | "forgeGate" | "operationDefinitions"> |
+    { roles?: never; userCheckouts?: never; forges?: never; forgeGate?: never; operationDefinitions?: never; root?: string }) & {
   state: string;
   recordPath: string;
   launcherSocket: string;
@@ -285,14 +285,14 @@ export async function startDaemon(options: DaemonOptions) {
     return profile;
   }) : undefined;
   const agents = agentsDirectory(options.state);
-  const { roles, userCheckouts, forges, forgeGate } = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
+  const configuration = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
     piProfile ? [agents, piProfile] : [agents]);
   const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
   const forge = options.forge ?? githubForge();
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
   const record = openRecord(options.recordPath);
   const kernel = createKernel(record, {
-    ...options, roles, userCheckouts, forges, forgeGate, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
+    ...options, ...configuration, piProfile, clock: options.clock ?? { now: Date.now }, newId: options.newId ?? randomUUID,
     agentsDirectory: agents,
     agentDirectory: id => agentDirectory(options.state, id),
     workspaceDirectory: (repo, agent) => repositoryPaths(options.state, repo).workspace(agent),

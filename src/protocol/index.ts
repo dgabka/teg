@@ -15,7 +15,7 @@ const launch = <K extends "launch-request" | "hello" | "hello-reply" | "agent-se
   version: Type.Literal(version), kind: Type.Literal(kind), ...identitySchema.properties,
 });
 const exact = { additionalProperties: false };
-const roleKind = Type.Union([Type.Literal("chief"), Type.Literal("director"), Type.Literal("specialist")]);
+export const roleKind = Type.Union([Type.Literal("chief"), Type.Literal("director"), Type.Literal("specialist")]);
 const absolutePath = Type.String({ pattern: "^/[^\\u0000]+$" });
 const sequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const commitId = Type.String({ pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" });
@@ -61,6 +61,19 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
   ...repositoryFields, address: Type.String({ pattern: "^(?:/|[^/\\u0000]+:)[^\\u0000]+$" }),
   keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
+const nonblank = Type.String({ pattern: "\\S" });
+const positiveLimit = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+export const verdictGateSummary = Type.Object({ kind: Type.Literal("verdict"), name: nonblank, role: id }, exact);
+export const commandGate = Type.Object({ kind: Type.Literal("command"), name: nonblank,
+  command: Type.String({ pattern: "^(?=[^\\u0000]*\\S)[^\\u0000]+$" }),
+  repository: Type.Optional(repositoryFields.address),
+}, exact);
+export const operationDefinitionSummary = Type.Object({
+  name: nonblank, director: id, planner: id,
+  staffing: Type.Record(Type.String({ pattern: "^[\\s\\S]*$" }), positiveLimit, exact),
+  gates: Type.Array(Type.Union([verdictGateSummary, commandGate])),
+  reviewCycleLimit: positiveLimit,
+}, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const rerunFailedCI = Type.Object({ taskId: id }, exact);
 export const listGoals = Type.Object({}, exact);
@@ -193,9 +206,11 @@ const chiefPullRequest = Type.Object({
 }, exact);
 export const messages = {
   ...baseMessages,
-  listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals") }, exact),
+  listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals"),
+    includeOperationDefinitions: Type.Optional(Type.Boolean()) }, exact),
   goalsReply: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goals-reply"),
     roles: Type.Array(Type.String()), truncated: Type.Boolean(),
+    operationDefinitions: Type.Optional(Type.Array(operationDefinitionSummary)),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
       task: Type.Object({ ...status.tasks.items.properties, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),

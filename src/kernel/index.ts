@@ -16,6 +16,7 @@ import type { KernelOptions, Launch } from "./commands/launch.ts";
 import type { CIReadResult, Git } from "./ports.ts";
 
 export { parseConfiguration } from "./configuration.ts";
+export type { OperationDefinition } from "./configuration.ts";
 export { minimumValidityMs } from "./commands/model-token.ts";
 export { agentConfinement } from "./commands/launch.ts";
 export type { KernelOptions, Launch } from "./commands/launch.ts";
@@ -38,12 +39,14 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       }), agents: record.agentStatuses(),
       keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
     }),
-    listGoals({ agentId, launchNumber }: LaunchIdentity) {
+    listGoals({ agentId, launchNumber }: LaunchIdentity, includeOperationDefinitions = false) {
       const agent = record.agent(agentId);
       if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
       if (agent.roleKind !== "chief") return reject("invalid-message");
       const reply: GoalsReply = { version, kind: "goals-reply", roles: [], goals: [], truncated: false };
       const tooLarge = () => Buffer.byteLength(JSON.stringify(reply)) > maxFrameBytes;
+      // Previous-release extensions validate the reply without this field.
+      if (includeOperationDefinitions) reply.operationDefinitions = [];
       for (const [name, role] of options.roles) {
         if (role.kind && role.kind !== "specialist") continue;
         reply.roles.push(name);
@@ -61,6 +64,16 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
           ...(pullRequest && { pullRequest: { state: pullRequest.state, ...(url !== undefined && { url }),
             ...("forgeGate" in pullRequest && { forgeGate: pullRequest.forgeGate }) } }) } });
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
+      }
+      if (reply.operationDefinitions) {
+        for (const definition of options.operationDefinitions ?? []) {
+          reply.operationDefinitions.push({ ...definition, gates: definition.gates.map(gate => {
+            if (gate.kind === "command") return gate;
+            const { name, kind, role } = gate;
+            return { name, kind, role };
+          }) });
+          if (tooLarge()) { reply.operationDefinitions.pop(); reply.truncated = true; break; }
+        }
       }
       return ok(reply);
     },

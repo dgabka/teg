@@ -145,7 +145,8 @@ export default async function teg(pi: Pi) {
         },
       });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
-        description: "List open and ready Goals, their Tasks, results and delivery (branch push, pull request and forge Gate), and configured Specialist Roles.",
+        description: "List open and ready Goals, their Tasks, results and delivery, configured Specialist Roles and Operation definitions. " +
+          "If truncated is true, not all entries fit in the reply.",
         async execute(_id, input) {
           validate(listGoals, input);
           if (!query) throw new Error("No Teg Conversation is open");
@@ -187,7 +188,7 @@ export default async function teg(pi: Pi) {
         signal.addEventListener("abort", disconnected, { once: true });
         try {
           queries.push(response.resolve);
-          const [, reply] = await Promise.all([send({ version, kind: "list-goals" }), response.promise]);
+          const [, reply] = await Promise.all([send({ version, kind: "list-goals", includeOperationDefinitions: true }), response.promise]);
           return reply;
         } finally { signal.removeEventListener("abort", disconnected); }
       };

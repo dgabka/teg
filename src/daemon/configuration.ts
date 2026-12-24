@@ -1,15 +1,16 @@
-import { access, constants, readFile, realpath, stat } from "node:fs/promises";
+import { access, constants, open, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { parseConfiguration } from "../kernel/index.ts";
-import type { KernelOptions } from "../kernel/index.ts";
+import type { KernelOptions, OperationDefinition } from "../kernel/index.ts";
 import { within } from "../paths.ts";
 import { maxFrameBytes, maxLaunchFrameBytes } from "../protocol/index.ts";
 
 // Leave room in the launch frame for the kernel-generated fields (identity, Workspace, and Confinement).
 const configurationBudget = maxLaunchFrameBytes - maxFrameBytes;
+const maxGateInstructionsBytes = 64 * 1024;
 
 export async function loadConfiguration(file: string, protectedDirectories: readonly string[]):
-  Promise<Pick<KernelOptions, "roles" | "userCheckouts" | "forges" | "forgeGate">> {
+  Promise<Pick<KernelOptions, "roles" | "userCheckouts" | "forges" | "forgeGate" | "operationDefinitions">> {
   const directory = dirname(file);
   async function at<T>(field: string, operation: () => T | Promise<T>): Promise<T> {
     try { return await operation(); }
@@ -49,5 +50,31 @@ export async function loadConfiguration(file: string, protectedDirectories: read
     }
     return [name, configured] as const;
   })));
-  return { roles, userCheckouts, forges: config.forges, forgeGate: config.forgeGate };
+  const operationDefinitions: OperationDefinition[] = [];
+  for (const [i, definition] of (config.operationDefinitions ?? []).entries()) {
+    const gates: OperationDefinition["gates"] = [];
+    for (const [j, gate] of definition.gates.entries()) {
+      if (gate.kind === "command") { gates.push(gate); continue; }
+      const instructions = await at(` /operationDefinitions/${i}/gates/${j}/instructions`, async () => {
+        const source = await open(resolve(directory, gate.instructions), constants.O_RDONLY | constants.O_NONBLOCK);
+        try {
+          if (!(await source.stat()).isFile()) throw new Error("Expected a Gate instructions file");
+          const bytes = Buffer.alloc(maxGateInstructionsBytes + 1);
+          let size = 0;
+          while (size < bytes.length) {
+            const { bytesRead } = await source.read(bytes, size, bytes.length - size);
+            if (!bytesRead) break;
+            size += bytesRead;
+          }
+          if (size > maxGateInstructionsBytes) throw new Error("Gate instructions exceed 64 KiB");
+          const text = bytes.toString("utf8", 0, size);
+          if (!text.trim()) throw new Error("Gate instructions are empty");
+          return text;
+        } finally { await source.close(); }
+      });
+      gates.push({ ...gate, instructions });
+    }
+    operationDefinitions.push({ ...definition, gates });
+  }
+  return { roles, userCheckouts, forges: config.forges, forgeGate: config.forgeGate, operationDefinitions };
 }

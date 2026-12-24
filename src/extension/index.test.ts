@@ -57,9 +57,12 @@ test("Chief replays unconfirmed creation, journals CI reruns and reads Goals wit
   assert.deepEqual(journal.at(-1), { type: "custom", customType: "teg-report", data: rerun });
   channel.write(encode({ version: 1, kind: "report-receipt", sequence: 3, status: "applied" }));
   assert.equal((await output.next()).value, "CI rerun requested.");
-  await receive(messages.listGoals, reader);
+  assert.deepEqual(await receive(messages.listGoals, reader), { version: 1, kind: "list-goals", includeOperationDefinitions: true });
   const commit = "2".repeat(40);
-  const reply = { version: 1, kind: "goals-reply", roles: ["engineer"], truncated: false, goals: [{
+  const reply = { version: 1, kind: "goals-reply", roles: ["engineer"], truncated: true, operationDefinitions: [{
+    name: "review", director: "lead", planner: "engineer", staffing: { engineer: 1 },
+    gates: [{ kind: "verdict", name: "review diff", role: "engineer" }], reviewCycleLimit: 1,
+  }], goals: [{
     id: "g2", taskId: "t2", title: "Plan", state: "open", resultCommit: commit, delivery: null, summary: "Fixed it",
     task: { id: "t2", role: "engineer", state: "done", agentId: "a2", attemptId: "at2", baseBranch: "main", startCommit: "1".repeat(40),
       resultCommit: commit, reportedResult: "done", outcome: "done", push: { state: "pushed", branch: "fix/file", commit },

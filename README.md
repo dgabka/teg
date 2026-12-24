@@ -69,6 +69,30 @@ Teg pushes GitHub results using your Git credentials. It recognizes `github.com`
 
 To override the [forge Gate limits](docs/ARCHITECTURE.md#gates), set `forgeGate.firstResultTimeoutMs` or `forgeGate.completionTimeoutMs` in `config.json`. Both are positive whole milliseconds. The completion limit must be at least the first-result limit.
 
-### Development only
+## Declare Operation definitions
+
+Add a Role with `kind: "director"` and an optional top-level `operationDefinitions` array to `config.json`. For example, with `lead` as the Director Role and `engineer` and `reviewer` as Specialist Roles:
+
+```json
+{
+  "operationDefinitions": [{
+    "name": "reviewed-change",
+    "director": "lead",
+    "planner": "engineer",
+    "staffing": { "engineer": 2, "reviewer": 1 },
+    "gates": [
+      { "name": "test", "kind": "command", "command": "npm test" },
+      { "name": "review", "kind": "verdict", "role": "reviewer", "instructions": "review.md" }
+    ],
+    "reviewCycleLimit": 3
+  }]
+}
+```
+
+Staffing maxima and `reviewCycleLimit` are positive integers. Include the planner and every verdict Role in `staffing`. Definition names are unique in the file; Gate names are unique within each definition. A command Gate may name one `repository` address. A verdict Gate's Markdown file is resolved relative to `config.json` unless absolute, must not be empty, and is limited to 64 KiB.
+
+Chief's `list_goals` tool includes definitions without verdict instructions. `truncated: true` means not all entries fit in the reply.
+
+## Development only
 
 To bypass Chief with a scratch repository that has a commit and no remote, use `teg dev-create-task engineer "$repo" "$(git -C "$repo" rev-parse HEAD)" example/add-hello "Create and commit hello.txt"`. Set `repo` to the absolute Checkout path. The first line of the instructions becomes the Goal title.

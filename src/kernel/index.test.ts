@@ -88,6 +88,29 @@ test("Chief reads Specialist Roles and complete Goal/Task pairs within one frame
   assert.ok(Buffer.byteLength(JSON.stringify(reply.value)) <= 16384);
 });
 
+test("Chief gets complete Operation definitions and a truncation flag when the next one will not fit", t => {
+  const { record, roles, options } = setup(t, launchIds, false);
+  roles.set("lead", { kind: "chief", env: {} });
+  roles.set("director", { kind: "director", env: {} });
+  const definition = { name: "test change", director: "director", planner: "engineer", staffing: { engineer: 1 },
+    reviewCycleLimit: 1, gates: [
+      { kind: "command", name: "test", command: "npm test", repository: "/checkout" },
+      { kind: "command", name: "lint", command: "npm run lint" },
+    ] } as const;
+  const kernel = createKernel(record, { ...options, operationDefinitions: [
+    { ...definition, gates: [...definition.gates] },
+    { ...definition, name: "too large", gates: [{ ...definition.gates[0], command: "é".repeat(maxFrameBytes / 2) }] },
+  ] });
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const reply = kernel.listGoals(record.agent("agent-1")!, true);
+  assert.ok(reply.ok);
+  assert.deepEqual(reply.value.operationDefinitions, [definition]);
+  assert.deepEqual(reply.value.roles, ["engineer"]);
+  assert.equal(reply.value.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(reply.value)) <= maxFrameBytes);
+});
+
 test("startup keeps a connected Chief and replaces only a disconnected launch", t => {
   const { kernel, roles, record } = setup(t, [...launchIds, "probe-2", "probe-3", "effect-2"]);
   roles.set("lead", { kind: "chief", env: {} });
