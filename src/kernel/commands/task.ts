@@ -65,8 +65,10 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   const failure = repository && "error" in repository ? repository.error : undefined;
   const at = options.clock.now();
   tx.insertTask({ id: taskId, role, instructions, state: failure ? "failed" : source === null ? "ready" : "pending" });
-  if (source !== null) tx.insertWorkRepository(taskId, { repository: identity, source, startCommit, deliveryKind: delivery });
-  tx.insertGoal({ id: goalId, taskId, title, repository: identity, branch: repository?.branch ?? null });
+  tx.insertGoal({ id: goalId, taskId, title });
+  if (source !== null) tx.insertWorkRepository(taskId, {
+    goalId, repository: identity, source, branch: repository?.branch ?? null, startCommit, deliveryKind: delivery,
+  });
   tx.appendEvent({ kind: "goal-created", taskId, at });
   tx.appendEvent({ kind: "task-created", taskId, at });
   if (failure) recordCheckoutFailure(tx, taskId, failure, options);
@@ -86,7 +88,8 @@ export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, opt
   if (!agent || (agent.state === "stopped" && tx.stopPhase(agent.agentId) !== "stopped") || tx.retirement(attempt.agentId) ||
     Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2) return reject("invalid-message");
   tx.reopenTask(taskId, instructions);
-  tx.stopForgeGate(taskId);
+  const work = tx.workRepository(taskId);
+  if (work) tx.stopForgeGate(work.id);
   tx.appendEvent({ kind: "task-sent-back", taskId, agentId: attempt.agentId, at: options.clock.now() });
   return ok(undefined);
 }

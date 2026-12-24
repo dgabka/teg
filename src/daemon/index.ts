@@ -371,7 +371,7 @@ export async function startDaemon(options: DaemonOptions) {
               }
               const { repository, source } = identified;
               const { gitDir, kernelDir } = repositoryPaths(options.state, repository);
-              const branch = record.goalForTask(effect.taskId)?.branch ?? undefined;
+              const branch = work.branch ?? undefined;
               const fetched = await git.fetchCheckout({ repository, branch, gitDir, source, fetchFromAddress: !work.startCommit }, remoteOptions);
               if ("error" in fetched) {
                 result = kernel.checkoutFinished(effect.id, fetched);

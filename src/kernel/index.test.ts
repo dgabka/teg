@@ -555,14 +555,16 @@ test("Chief reads the forge Gate and the pull request's link and state", async t
 });
 
 test("the reply with 20 GitHub Goals fits one frame or is marked as truncated", async t => {
-  const { kernel, options } = await startForgeReads(t);
+  const { kernel, record, options } = await startForgeReads(t);
   options.newId = randomUUID;
   const repository = "https://github.com/owner/project.git";
   for (let i = 2; i <= 20; i++) {
     const created = kernel.createGoal({ ...goalInput, title: `Change ${i}`, repository: { ...start, repository, branch: `fix/change-${i}` } });
     assert.ok(created.ok);
     const { taskId } = created.value;
-    const effect = <Kind extends string>(kind: Kind) => kernel.pendingEffects().find(effect => effect.kind === kind && "taskId" in effect && effect.taskId === taskId)!;
+    const work = record.workRepository(taskId)!;
+    const effect = (kind: string) => kernel.pendingEffects().find(effect => effect.kind === kind &&
+      ("workRepositoryId" in effect ? effect.workRepositoryId === work.id : "taskId" in effect && effect.taskId === taskId))!;
     assert.ok(kernel.checkoutFinished(effect("fetch-checkout").id, { ...preparedCheckout, repository }).ok);
     const attempt = kernel.dispatch(taskId, []);
     assert.ok(attempt.ok);
@@ -1664,12 +1666,61 @@ test("a Specialist remains available until its other Goal has been accepted", t 
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "retire-agent"));
   assert.ok(kernel.reportOutcome(identity, { attemptId: second.value.id, result: "done", summary: "Followed up" }).ok);
   assert.ok(kernel.acceptGoal({ goalId: "goal-2" }).ok);
-  assert.equal(record.pendingEffects().filter(effect => effect.kind === "retire-agent").length, 1);
+  assert.equal(record.workRepository("task-2"), undefined);
+  assert.deepEqual(record.pendingEffects().filter(effect => effect.kind === "retire-agent"), [{ kind: "retire-agent",
+    id: identity.agentId, agentId: identity.agentId, goalId: "goal-2", blockClosed: 0, finished: 0 }]);
   assert.equal(kernel.launchSpec(identity).ok, false);
   assert.ok(kernel.agentBlockClosed(identity.agentId).ok);
   assert.ok(kernel.agentDisconnected(identity.agentId).ok);
   assert.equal(kernel.status().agents[0].state, "retired");
   assert.equal(kernel.launch({ agentId: identity.agentId }).ok, false);
+});
+
+test("a forge failure records evidence without a Task or attempt", t => {
+  const { kernel, record } = setup(t, ["logs-1"]);
+  const goalId = "goal-without-task";
+  const repository = "https://github.com/owner/project.git";
+  const pullRequest = { number: 1, nodeId: "pr-1", url: "https://github.com/owner/project/pull/1" };
+  const workRepositoryId = record.transaction(tx => {
+    tx.insertGoal({ id: goalId, taskId: null, title: "Update file" });
+    tx.insertWorkRepository(null, { goalId, repository, source: repository, branch: "fix/file", startCommit: commit, deliveryKind: "github" });
+    const { id } = tx.workRepositoryForGoal(goalId)!;
+    tx.requestGit({ kind: "push-branch", id: "push-1", workRepositoryId: id, repository, branch: "fix/file", commit,
+      lastPushed: null, after: null });
+    tx.finishGit("push-1", { status: "pushed" });
+    tx.requestPullRequest({ kind: "deliver-pull-request", id: "push-1", workRepositoryId: id, repository,
+      branch: "fix/file", baseBranch: "main", commit, title: "Update file", body: "Updated file" }, 42);
+    tx.finishPullRequest("push-1", pullRequest, 42);
+    tx.setForgeGate("push-1", { state: "waiting" }, "waiting", 42);
+    return { ok: true, id };
+  }).id;
+  assert.ok(kernel.ciReadFinished("push-1", 42, { commit, results: [{ status: "failed", name: "CI", url: pullRequest.url }] }).ok);
+  assert.deepEqual(record.events().at(-1), { kind: "forge-gate-failed", workRepositoryId, at: 42 });
+  const pending = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs");
+  assert.equal(pending?.workRepositoryId, workRepositoryId);
+  assert.ok(kernel.forgeLogsFetched("logs-1", {}).ok);
+  assert.deepEqual(record.forgeLogTails("logs-1"), {});
+});
+
+test("a recorded retirement can finish for a Goal with no Task or attempt", t => {
+  const { kernel, record } = setup(t, launchIds);
+  const launch = kernel.launch({ role: "engineer" });
+  assert.ok(launch.ok);
+  const { agentId } = launch.value;
+  const goalId = "goal-without-task";
+  assert.ok(record.transaction(tx => {
+    tx.insertGoal({ id: goalId, taskId: null, title: "Repository-free work" });
+    tx.acceptGoal(goalId);
+    tx.requestRetirement(agentId, goalId);
+    return { ok: true };
+  }).ok);
+
+  assert.ok(kernel.agentBlockClosed(agentId).ok);
+  assert.ok(kernel.agentDisconnected(agentId).ok);
+  assert.deepEqual(kernel.status().tasks, []);
+  assert.equal(kernel.status().agents[0].state, "retired");
+  assert.deepEqual(record.events().at(-1), { kind: "agent-retired", goalId, agentId, at: 42 });
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "remove-workspace" || effect.kind === "retire-agent"));
 });
 
 test("reporting the GitHub start commit produces a result but no delivery to accept", t => {
@@ -1756,8 +1807,10 @@ test("launch waits for the recorded Workspace and reuses it for the same Agent a
   assert.ok(kernel.createGoal(goalInput).ok);
   assert.deepEqual(record.task("task-1"), { id: "task-1", role: goalInput.role, instructions: goalInput.instructions,
     attemptId: null, state: "pending" });
-  assert.deepEqual(record.workRepository("task-1"), { repository: "/source", source: "/source", baseBranch: null,
-    startCommit: commit, resultCommit: commit, checkout: null, deliveryKind: "local" });
+  const { id, ...work } = record.workRepository("task-1")!;
+  assert.ok(id > 0);
+  assert.deepEqual(work, { repository: "/source", source: "/source", baseBranch: null, branch: "fix/change",
+    state: "pending", startCommit: commit, resultCommit: commit, checkout: null, deliveryKind: "local" });
   assert.deepEqual(record.pendingEffects(), [{ kind: "fetch-checkout", id: "fetch-1", taskId: "task-1", source: "/source", repository: "/source" }]);
   assert.equal(kernel.launch({ taskId: "task-1" }).ok, false);
   const checkout = { ...preparedCheckout, userCheckout: "/source" };

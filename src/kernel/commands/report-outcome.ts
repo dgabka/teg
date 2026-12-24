@@ -7,7 +7,7 @@ import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
-import { requestChiefNotice } from "./notice.ts";
+import { requestChiefNotice, requestSupervisorNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 
@@ -93,7 +93,10 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
   requestChiefNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
     : `Attempt reported ${result}: ${report.summary}`, options);
-  if (result === "done" && !commit && tx.goalForTask(task.id)) finishWithoutNewCommit(tx, task.id, options);
+  if (result === "done" && !commit) {
+    const goal = tx.goalForTask(task.id);
+    if (goal) finishWithoutNewCommit(tx, goal, work?.id, options);
+  }
   return ok(undefined);
 }
 
@@ -101,25 +104,33 @@ function referenceIds(tx: Tx, taskId: string, goalId: string | undefined) {
   return [taskId, ...(goalId ? [goalId] : []), ...tx.attemptAndAgentIds()];
 }
 
-function goalReady(tx: Tx, taskId: string, checkout: string | null, result: string, options: KernelOptions) {
-  tx.readyGoal(taskId, checkout);
-  tx.appendEvent({ kind: "goal-ready", taskId, at: options.clock.now() });
-  requestChiefNotice(tx, taskId, `Goal ready; ${result}`, options);
+type Goal = NonNullable<ReturnType<Tx["goalById"]>>;
+
+function goalReady(tx: Tx, goal: Goal, result: string, options: KernelOptions) {
+  tx.readyGoal(goal.id);
+  tx.appendEvent({ kind: "goal-ready", goalId: goal.id, at: options.clock.now() });
+  requestSupervisorNotice(tx, goal, `Goal ready; ${result}`, options);
+}
+
+function localBranchReady(tx: Tx, goal: Goal, { workRepositoryId, branch, gitDir }: BranchDelivery & { workRepositoryId: number },
+  options: KernelOptions) {
+  tx.setDeliveredCheckout(workRepositoryId, gitDir);
+  goalReady(tx, goal, `branch ${branch} in ${gitDir}.`, options);
 }
 
 /** The commit delivered before, if any, stays the result. An unfinished delivery makes the Goal ready when it completes. */
-function finishWithoutNewCommit(tx: Tx, taskId: string, options: KernelOptions) {
-  const branch = tx.latestBranchDelivery(taskId);
-  const push = tx.latestPush(taskId);
+function finishWithoutNewCommit(tx: Tx, goal: Goal, workRepositoryId: number | undefined, options: KernelOptions) {
+  const branch = workRepositoryId === undefined ? undefined : tx.latestBranchDelivery(workRepositoryId);
+  const push = workRepositoryId === undefined ? undefined : tx.latestPush(workRepositoryId);
   if (branch) {
-    if (branch.result) goalReady(tx, taskId, branch.request.gitDir, `branch ${branch.request.branch} in ${branch.request.gitDir}.`, options);
+    if (branch.result) localBranchReady(tx, goal, branch.request, options);
   } else if (push) {
     const { id } = push.request;
     if (!currentDelivery(tx, push.request)) return; // A newer commit was withheld because pushes have stopped.
     const pr = tx.pullRequestEffect(id);
-    if (pr?.stage === "ready" && pr.result && "url" in pr.result) goalReady(tx, taskId, null, `pull request ${pr.result.url}.`, options);
+    if (pr?.stage === "ready" && pr.result && "url" in pr.result) goalReady(tx, goal, `pull request ${pr.result.url}.`, options);
     else resumeForgeGate(tx, id, options);
-  } else goalReady(tx, taskId, null, "no branch delivered. See the Task report.", options);
+  } else goalReady(tx, goal, "no branch delivered. See the Task report.", options);
 }
 
 export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult, options: KernelOptions) {
@@ -159,22 +170,22 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
   if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
-  else if (goal?.branch) {
+  else if (goal && work.branch) {
+    const { id: workRepositoryId, branch } = work;
     const github = work.deliveryKind === "github";
-    if (commit === base && (github || tx.latestBranchDelivery(taskId))) finishWithoutNewCommit(tx, taskId, options);
+    if (commit === base && (github || tx.latestBranchDelivery(workRepositoryId))) finishWithoutNewCommit(tx, goal, workRepositoryId, options);
     else if (github) {
-      const previous = tx.latestPush(taskId);
+      const previous = tx.latestPush(workRepositoryId);
       if (previous?.result?.status !== "remote-branch-changed") {
         // A queued revision runs only after its predecessor has been recorded as pushed.
-        tx.requestGit({ kind: "push-branch", id: options.newId(), taskId, repository, branch: goal.branch, commit,
+        tx.requestGit({ kind: "push-branch", id: options.newId(), workRepositoryId, repository, branch, commit,
           lastPushed: previous?.request.commit ?? null, after: previous?.request.id ?? null });
-        tx.requestReturnToDraft(taskId);
+        tx.requestReturnToDraft(workRepositoryId);
       }
     } else {
       // A late retry of the previous commit would move the branch back.
-      tx.supersedeBranchDelivery(taskId);
-      tx.requestGit({ kind: "deliver-branch", id: options.newId(), taskId,
-        repository, gitDir, branch: goal.branch, commit });
+      tx.supersedeBranchDelivery(workRepositoryId);
+      tx.requestGit({ kind: "deliver-branch", id: options.newId(), workRepositoryId, repository, gitDir, branch, commit });
     }
   }
   return ok(undefined);
@@ -184,29 +195,29 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "push-branch") return reject("invalid-message");
   if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
-  const { taskId, after, repository, branch, commit } = effect.request;
+  const { workRepositoryId, after, repository, branch, commit } = effect.request;
   if (after && (!isDeepStrictEqual(tx.gitEffect(after)?.result, { status: "pushed" }) || tx.pushBlockedByDraft(id))) {
     return reject("invalid-message");
   }
   const at = options.clock.now();
   if (result.status === "pushed") {
     tx.finishGit(id, result);
-    tx.appendEvent({ kind: "branch-pushed", taskId, at });
-    const baseBranch = tx.workRepository(taskId)?.baseBranch;
-    const goal = tx.goalForTask(taskId);
-    const body = tx.acceptedSummary(taskId, commit);
-    if (!goal || !baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
-    const ids = referenceIds(tx, taskId, goal.id);
+    tx.appendEvent({ kind: "branch-pushed", workRepositoryId, at });
+    const baseBranch = tx.workRepositoryById(workRepositoryId)?.baseBranch;
+    const goal = tx.goalForRepository(workRepositoryId);
+    const body = tx.acceptedSummary(workRepositoryId, commit);
+    if (!goal?.taskId || !baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
+    const ids = referenceIds(tx, goal.taskId, goal.id);
     // A push requested before pull request delivery was introduced may carry an unchecked summary.
     const blocked = mentionsInternalReference(goal.title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
       ? { error: "Pull request title or summary contains an internal reference or invalid text" } : undefined;
-    tx.requestPullRequest({ kind: "deliver-pull-request", id, taskId, repository, branch, baseBranch,
+    tx.requestPullRequest({ kind: "deliver-pull-request", id, workRepositoryId, repository, branch, baseBranch,
       commit, title: goal.title, body }, at, blocked);
-    if (blocked) tx.appendEvent({ kind: "pull-request-failed", taskId, at, ...blocked });
+    if (blocked) tx.appendEvent({ kind: "pull-request-failed", workRepositoryId, at, ...blocked });
   } else {
-    if (result.status === "remote-branch-changed") tx.stopPushes(taskId, result);
+    if (result.status === "remote-branch-changed") tx.stopPushes(workRepositoryId, result);
     else tx.deferPush(id, at + 30_000);
-    tx.appendEvent({ kind: "branch-push-failed", taskId, at, error: result.status });
+    tx.appendEvent({ kind: "branch-push-failed", workRepositoryId, at, error: result.status });
   }
   return ok(undefined);
 }
@@ -216,19 +227,19 @@ export function pullRequestFinished(tx: Tx, id: string, result: PullRequestResul
   if (!effect) return reject("invalid-message");
   if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
   if (!effect.first) return reject("invalid-message");
-  const { taskId } = effect.request;
+  const { workRepositoryId } = effect.request;
   const at = options.clock.now();
-  if ("error" in result) deferPullRequest(tx, id, taskId, result.error, at);
+  if ("error" in result) deferPullRequest(tx, id, workRepositoryId, result.error, at);
   else {
     tx.finishPullRequest(id, result, at);
-    tx.appendEvent({ kind: "pull-request-delivered", taskId, at });
+    tx.appendEvent({ kind: "pull-request-delivered", workRepositoryId, at });
   }
   return ok(undefined);
 }
 
-function deferPullRequest(tx: Tx, id: string, taskId: string, error: string, at: number) {
+function deferPullRequest(tx: Tx, id: string, workRepositoryId: number, error: string, at: number) {
   tx.deferPullRequest(id, error, at + 30_000);
-  tx.appendEvent({ kind: "pull-request-failed", taskId, at, error });
+  tx.appendEvent({ kind: "pull-request-failed", workRepositoryId, at, error });
 }
 
 function runsCI(source: string | null) {
@@ -249,12 +260,12 @@ export function workflowsInspected(tx: Tx, id: string, workflows: readonly (stri
   const effect = tx.pullRequestEffect(id);
   if (!effect?.result || "error" in effect.result) return reject("invalid-message");
   if (effect.stage !== null) return ok(undefined);
-  const { taskId } = effect.request;
+  const { workRepositoryId } = effect.request;
   if (!currentDelivery(tx, effect.request)) tx.setPullRequestStage(id, "draft");
   else if (workflows.some(runsCI)) {
     const at = options.clock.now();
     tx.setForgeGate(id, { state: "waiting" }, "waiting", at);
-    tx.appendEvent({ kind: "forge-gate-waiting", taskId, at });
+    tx.appendEvent({ kind: "forge-gate-waiting", workRepositoryId, at });
   } else tx.setPullRequestStage(id, "mark-ready");
   return ok(undefined);
 }
@@ -263,22 +274,21 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
   const effect = tx.pullRequestEffect(id);
   if (!effect?.result || "error" in effect.result) return reject("invalid-message");
   if (effect.stage !== (draft ? "return-to-draft" : "mark-ready")) return reject("invalid-message");
-  const { taskId } = effect.request;
+  const { workRepositoryId } = effect.request;
   const at = options.clock.now();
-  if ("error" in result) deferPullRequest(tx, id, taskId, result.error, at);
+  if ("error" in result) deferPullRequest(tx, id, workRepositoryId, result.error, at);
   else {
     if (result.draft !== draft) return reject("invalid-message");
     if (draft) {
       tx.setPullRequestStage(id, "draft");
-      tx.appendEvent({ kind: "pull-request-drafted", taskId, at });
+      tx.appendEvent({ kind: "pull-request-drafted", workRepositoryId, at });
     } else {
-      const push = tx.latestPush(taskId);
+      const push = tx.latestPush(workRepositoryId);
       // Chief may have sent the Task back while the forge call was in flight.
       tx.setPullRequestStage(id, push && push.request.id !== id && !push.result ? "return-to-draft" : "ready");
-      tx.appendEvent({ kind: "pull-request-ready", taskId, at });
-      if (currentDelivery(tx, effect.request)) {
-        goalReady(tx, taskId, null, `pull request ${effect.result.url}.`, options);
-      }
+      tx.appendEvent({ kind: "pull-request-ready", workRepositoryId, at });
+      const goal = tx.goalForRepository(workRepositoryId);
+      if (goal && currentDelivery(tx, effect.request)) goalReady(tx, goal, `pull request ${effect.result.url}.`, options);
     }
   }
   return ok(undefined);
@@ -287,23 +297,23 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
 export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { error: string }, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "deliver-branch") return reject("invalid-message");
-  const { taskId, branch, gitDir, commit } = effect.request;
+  const { workRepositoryId, branch, gitDir, commit } = effect.request;
   if ("error" in result) {
     if (effect.result) return ok(undefined);
     const at = options.clock.now();
     tx.deferBranchDelivery(id, result.error, at + 30_000);
-    tx.appendEvent({ kind: "branch-delivery-failed", taskId, at, error: result.error });
+    tx.appendEvent({ kind: "branch-delivery-failed", workRepositoryId, at, error: result.error });
     return ok(undefined);
   }
   if (result.branch !== branch || result.gitDir !== gitDir || result.commit !== commit) return reject("invalid-message");
   if (effect.result) return ok(undefined);
-  const task = tx.task(taskId)!;
-  const latest = tx.attempt(task.attemptId!)!;
+  const work = tx.workRepositoryById(workRepositoryId);
   tx.finishGit(id, result);
   // Delivery may finish after Chief has already sent the Task back.
-  if (task.state !== "done" || latest.outcome !== "done") return ok(undefined);
+  if (work?.state !== "done") return ok(undefined);
   // Earlier kernels could make the Goal ready while its delivery was still being retried.
-  if (tx.workRepository(taskId)?.resultCommit !== commit || tx.goalForTask(taskId)?.state === "accepted") return reject("invalid-message");
-  goalReady(tx, taskId, gitDir, `branch ${branch} in ${gitDir}.`, options);
+  const goal = tx.goalForRepository(workRepositoryId);
+  if (work.resultCommit !== commit || !goal || goal.state === "accepted") return reject("invalid-message");
+  localBranchReady(tx, goal, effect.request, options);
   return ok(undefined);
 }

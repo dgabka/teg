@@ -1618,11 +1618,12 @@ for (const command of ["ls-remote", "clone", "push"] as const) {
       try { return read(record); } finally { record.close(); }
     };
 
+    let taskId: string | undefined;
     if (command === "push") {
       // A failed push leaves a retry that is due when the next kernel starts.
       await writeFile(config, `${reachable}[url "${join(paths.root, "absent")}/"]\npushInsteadOf = https://github.com/\n`);
       const daemon = await startDaemon(wiring);
-      try { await deliver(daemon); } finally { await daemon.close(); }
+      try { taskId = (await deliver(daemon)).taskId; } finally { await daemon.close(); }
       await writeFile(config, `${reachable}[url "http://${host}/"]\npushInsteadOf = https://github.com/\n`);
     } else if (command === "clone") {
       await mkdir(paths.state, { recursive: true });
@@ -1670,7 +1671,8 @@ for (const command of ["ls-remote", "clone", "push"] as const) {
       assert.equal(connections, seen + 1, "another command started");
     }
 
-    const { taskId } = before[0] as { taskId: string };
+    if (before[0]?.kind === "fetch-checkout") taskId = before[0].taskId;
+    assert.ok(taskId);
     await rm(join(bin, "git"));
     const pushes = join(source, "pushes");
     await writeFile(join(source, "hooks", "post-receive"), `#!/bin/sh\ncat >> '${pushes}'\n`, { mode: 0o700 });

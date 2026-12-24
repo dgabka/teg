@@ -15,8 +15,8 @@ export function acceptGoal(tx: Tx, { goalId, commit }: AcceptGoalRequest, option
     if (commit !== goal.commitId) return reject("commit-mismatch");
   }
   tx.acceptGoal(goalId);
-  tx.appendEvent({ kind: "goal-accepted", taskId: goal.taskId, at: options.clock.now() });
-  for (const { agentId } of tx.retirementCandidates(goal.taskId)) tx.requestRetirement(agentId, goal.taskId);
+  tx.appendEvent({ kind: "goal-accepted", goalId, at: options.clock.now() });
+  for (const { agentId } of tx.retirementCandidates(goalId)) tx.requestRetirement(agentId, goalId);
   return ok({ goalId });
 }
 
@@ -25,7 +25,7 @@ export function agentBlockClosed(tx: Tx, agentId: string, options: KernelOptions
   if (!retirement) return reject("invalid-message");
   if (!retirement.blockClosed) {
     tx.markBlockClosed(agentId);
-    tx.appendEvent({ kind: "agent-block-closed", taskId: retirement.taskId, agentId, at: options.clock.now() });
+    tx.appendEvent({ kind: "agent-block-closed", goalId: retirement.goalId, agentId, at: options.clock.now() });
   }
   return ok(undefined);
 }
@@ -36,10 +36,10 @@ export function agentDisconnected(tx: Tx, agentId: string, options: KernelOption
   if (retirement.finished) return ok(undefined);
   const at = options.clock.now();
   tx.finishRetirement(agentId, at);
-  const { taskId } = retirement;
-  tx.appendEvent({ kind: "agent-retired", taskId, agentId, at });
+  const { goalId } = retirement;
+  tx.appendEvent({ kind: "agent-retired", goalId, agentId, at });
   for (const workspace of tx.agentWorkspaces(agentId)) {
-    tx.requestGit({ ...workspace, kind: "remove-workspace", id: options.newId(), taskId, agentId });
+    tx.requestGit({ ...workspace, kind: "remove-workspace", id: options.newId(), goalId, agentId });
   }
   return ok(undefined);
 }
@@ -49,7 +49,7 @@ export function workspaceRemovalFinished(tx: Tx, id: string, result: WorkspaceRe
   if (effect?.request.kind !== "remove-workspace") return reject("invalid-message");
   if (effect.result) return ok(undefined);
   tx.finishGit(id, result);
-  const { taskId, agentId } = effect.request;
-  tx.appendEvent({ kind: result.removed ? "workspace-removed" : "workspace-kept", taskId, agentId, at: options.clock.now() });
+  const { goalId, agentId } = effect.request;
+  tx.appendEvent({ kind: result.removed ? "workspace-removed" : "workspace-kept", goalId, agentId, at: options.clock.now() });
   return ok(undefined);
 }

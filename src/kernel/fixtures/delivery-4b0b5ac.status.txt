@@ -1,0 +1,76 @@
+Goals:
+  00000000-0000-4000-8000-000000000005: ready | Title: Local branch ready | Task: 00000000-0000-4000-8000-000000000006 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/local-branch-ready | Teg checkout: /checkouts/local-branch-ready.git
+  00000000-0000-4000-8000-000000000018: open | Title: Local branch retry | Task: 00000000-0000-4000-8000-000000000019 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+    Branch delivery failed: "cannot lock ref" | retry scheduled
+  00000000-0000-4000-8000-000000000030: accepted | Title: Accepted Goal | Task: 00000000-0000-4000-8000-000000000031 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/accepted-goal | Teg checkout: /checkouts/accepted-goal.git
+  00000000-0000-4000-8000-000000000044: accepted | Title: Retirement unfinished | Task: 00000000-0000-4000-8000-000000000045 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/retirement-unfinished | Teg checkout: /checkouts/retirement-unfinished.git
+  00000000-0000-4000-8000-000000000057: accepted | Title: Workspace kept | Task: 00000000-0000-4000-8000-000000000058 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/workspace-kept | Teg checkout: /checkouts/workspace-kept.git
+  00000000-0000-4000-8000-000000000071: accepted | Title: Repository free retirement | Task: 00000000-0000-4000-8000-000000000072 | Result commit: — | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000080: open | Title: Push retry | Task: 00000000-0000-4000-8000-000000000081 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000092: open | Title: Push stopped | Task: 00000000-0000-4000-8000-000000000093 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000104: open | Title: Draft waiting | Task: 00000000-0000-4000-8000-000000000105 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000116: open | Title: Return to draft | Task: 00000000-0000-4000-8000-000000000117 | Result commit: 3333333333333333333333333333333333333333 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000134: open | Title: Forge Gate failed | Task: 00000000-0000-4000-8000-000000000135 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000148: open | Title: Rerun requested | Task: 00000000-0000-4000-8000-000000000149 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000163: open | Title: Logs pending | Task: 00000000-0000-4000-8000-000000000164 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000176: open | Title: Forge Gate waived | Task: 00000000-0000-4000-8000-000000000177 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+  00000000-0000-4000-8000-000000000190: open | Title: Rerun started | Task: 00000000-0000-4000-8000-000000000191 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
+Tasks:
+  00000000-0000-4000-8000-000000000006: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000008 | Attempt: 00000000-0000-4000-8000-000000000011 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000019: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000021 | Attempt: 00000000-0000-4000-8000-000000000024 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000031: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000033 | Attempt: 00000000-0000-4000-8000-000000000036 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000045: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000047 | Attempt: 00000000-0000-4000-8000-000000000050 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000058: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000060 | Attempt: 00000000-0000-4000-8000-000000000063 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+  00000000-0000-4000-8000-000000000072: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000073 | Attempt: 00000000-0000-4000-8000-000000000076 | Result commit: — | Reported: done | Outcome: done | Base branch: — | Start commit: —
+  00000000-0000-4000-8000-000000000081: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000083 | Attempt: 00000000-0000-4000-8000-000000000086 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/push-retry at 2222222222222222222222222222222222222222 | Git push failed; retry scheduled
+  00000000-0000-4000-8000-000000000093: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000095 | Attempt: 00000000-0000-4000-8000-000000000098 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/push-stopped at 2222222222222222222222222222222222222222 | stopped; the remote branch was changed or deleted outside Teg
+  00000000-0000-4000-8000-000000000105: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000107 | Attempt: 00000000-0000-4000-8000-000000000110 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/draft-waiting at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/draft-waiting/pull/1 | draft | forge Gate waiting
+  00000000-0000-4000-8000-000000000117: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000119 | Attempt: 00000000-0000-4000-8000-000000000129 | Result commit: 3333333333333333333333333333333333333333 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/return-to-draft at 3333333333333333333333333333333333333333 | pending
+    Pull request: https://github.com/fixture/return-to-draft/pull/1 | ready
+  00000000-0000-4000-8000-000000000135: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000137 | Attempt: 00000000-0000-4000-8000-000000000140 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/forge-gate-failed at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/forge-gate-failed/pull/1 | draft | forge Gate failed
+      "Checks": "https://github.com/fixture/example/actions/runs/50"
+  00000000-0000-4000-8000-000000000149: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000151 | Attempt: 00000000-0000-4000-8000-000000000154 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/rerun-requested at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/rerun-requested/pull/1 | draft | forge Gate failed
+      CI rerun requested
+      "Checks": "https://github.com/fixture/example/actions/runs/50"
+  00000000-0000-4000-8000-000000000164: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000166 | Attempt: 00000000-0000-4000-8000-000000000169 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/logs-pending at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/logs-pending/pull/1 | draft | forge Gate failed
+      "Checks": "https://github.com/fixture/example/actions/runs/50"
+  00000000-0000-4000-8000-000000000177: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000179 | Attempt: 00000000-0000-4000-8000-000000000182 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/forge-gate-waived at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/forge-gate-waived/pull/1 | draft | forge Gate waived
+      Waived by user at 1970-01-01T00:00:00.042Z for 2222222222222222222222222222222222222222
+  00000000-0000-4000-8000-000000000191: done | Role: engineer | Agent: 00000000-0000-4000-8000-000000000193 | Attempt: 00000000-0000-4000-8000-000000000196 | Result commit: 2222222222222222222222222222222222222222 | Reported: done | Outcome: done | Base branch: main | Start commit: 1111111111111111111111111111111111111111
+    GitHub delivery: fix/rerun-started at 2222222222222222222222222222222222222222 | pushed
+    Pull request: https://github.com/fixture/rerun-started/pull/1 | draft | forge Gate pending
+      CI rerun started
+Agents:
+  00000000-0000-4000-8000-000000000002: idle | Launch: 1 | Role kind: chief
+  00000000-0000-4000-8000-000000000008: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000021: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000033: retired | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000047: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000060: retired | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000073: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000083: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000095: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000107: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000119: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000137: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000151: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000166: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000179: idle | Launch: 1 | Role kind: specialist
+  00000000-0000-4000-8000-000000000193: idle | Launch: 1 | Role kind: specialist
+Kept Workspaces:
+  /workspaces/00000000-0000-4000-8000-000000000060 | Branch: teg/00000000-0000-4000-8000-000000000058/00000000-0000-4000-8000-000000000060 | Agent: 00000000-0000-4000-8000-000000000060
+    "?? draft.txt"
+Startup probe: passed (test-runtime)

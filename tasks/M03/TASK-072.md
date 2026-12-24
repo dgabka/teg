@@ -5,7 +5,7 @@ Dependencies: TASK-048
 
 ## Objective
 
-Branches, pushes, pull requests, forge Gate evidence, acceptance and retirement use the entry that TASK-048 made for each repository. Behaviour does not change.
+Branches, pushes, pull requests and forge Gate evidence use the entry that TASK-048 made for each repository. Acceptance consults those entries for delivered commits, if any. Retirement belongs to the Goal's work and does not depend on a repository entry, Task or attempt. Behaviour does not change.
 
 ## Context
 
@@ -24,7 +24,7 @@ Modules: `record`, `kernel`, `daemon`.
 ## Acceptance criteria
 
 - The unchanged expectations of TASK-048 hold here too.
-- These Records upgrade and continue, with the fixtures of TASK-048: a ready local branch, a branch delivery to retry, an accepted Goal, an unfinished retirement, a kept Workspace, a push to retry, a stopped push, a draft waiting for CI, a pull request to return to draft, a failed forge Gate, a requested rerun, logs not yet fetched, and a waiver.
+- These Records upgrade and continue, with the fixtures of TASK-048: a ready local branch, a branch delivery to retry, an accepted Goal, unfinished retirements with and without a repository, a kept Workspace, a push to retry, a stopped push, a draft waiting for CI, a pull request to return to draft, a failed forge Gate, a requested rerun, logs not yet fetched, and a waiver.
 - After the upgrade no push, pull request or rerun is repeated.
 - `teg status` prints the same for each before and after. Foreign keys are intact.
 
