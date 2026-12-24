@@ -3,8 +3,8 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, helloResponse, identitySchema, journalReport,
-  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, rerunFailedCI, sameLaunch, sendBackTask, validate, version,
+  agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse, identitySchema, journalReport,
+  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, rerunFailedCI, sameLaunch, sendBackTask, startOperation, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -21,7 +21,8 @@ type Pi = {
   on(event: "agent_end", handler: (event: { messages: { role: string; stopReason?: string; errorMessage?: string }[] }) => void): void;
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
-    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals | typeof sendBackTask | typeof rerunFailedCI;
+    name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
+      typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -124,7 +125,17 @@ export default async function teg(pi: Pi) {
         async execute(_id, input) {
           if (!submit) throw new Error("No Teg Conversation is open");
           const receipt = await submit({ kind: "create-goal", ...validate(chiefGoal, input) });
-          if (!receipt.result) throw new Error("Missing Goal and Task IDs");
+          if (!receipt.result || !("taskId" in receipt.result)) throw new Error("Missing Goal and Task IDs");
+          return { content: [{ type: "text", text: JSON.stringify(receipt.result) }] };
+        },
+      });
+      pi.registerTool({ name: "start_operation", label: "Start Operation", parameters: startOperation,
+        description: "Start an Operation from a configured definition. Give repository addresses or absolute Checkout paths, not branches. " +
+          "If nonApplicableGatesFile is returned, read it in your private directory for the complete list.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          const receipt = await submit({ kind: "start-operation", ...validate(startOperation, input) });
+          if (!receipt.result || !("operationId" in receipt.result)) throw new Error("Missing Operation result");
           return { content: [{ type: "text", text: JSON.stringify(receipt.result) }] };
         },
       });
@@ -145,7 +156,7 @@ export default async function teg(pi: Pi) {
         },
       });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
-        description: "List open and ready Goals, their Tasks, results and delivery, configured Specialist Roles and Operation definitions. " +
+        description: "List open and ready Goals, their Tasks or Operations, results and delivery, configured Specialist Roles and Operation definitions. " +
           "If truncated is true, not all entries fit in the reply.",
         async execute(_id, input) {
           validate(listGoals, input);
@@ -154,7 +165,15 @@ export default async function teg(pi: Pi) {
         },
       });
     }
-    if (reply.roleKind === "specialist") pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
+    if (roleKind === "director") pi.registerTool({ name: "escalate_operation", label: "Escalate Operation", parameters: escalateOperation,
+      description: "Escalate a question or blocker about your Operation to Chief.",
+      async execute(_id, input) {
+        if (!submit) throw new Error("No Teg Conversation is open");
+        await submit({ kind: "escalate-operation", ...validate(escalateOperation, input) });
+        return { content: [{ type: "text", text: "Escalation sent to Chief." }] };
+      },
+    });
+    if (roleKind === "specialist") pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
       description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done.",
       parameters: reportOutcome,
       async execute(_id, input) {
@@ -188,7 +207,7 @@ export default async function teg(pi: Pi) {
         signal.addEventListener("abort", disconnected, { once: true });
         try {
           queries.push(response.resolve);
-          const [, reply] = await Promise.all([send({ version, kind: "list-goals", includeOperationDefinitions: true }), response.promise]);
+          const [, reply] = await Promise.all([send({ version, kind: "list-goals", includeOperationDefinitions: true, includeOperations: true }), response.promise]);
           return reply;
         } finally { signal.removeEventListener("abort", disconnected); }
       };
@@ -196,7 +215,8 @@ export default async function teg(pi: Pi) {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
-          "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run" }[command.kind];
+          "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
+          "escalate-operation": "Operation escalation" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
@@ -277,12 +297,14 @@ export default async function teg(pi: Pi) {
           awaitingAck++;
           delivering = delivering.then(async () => {
             signal.throwIfAborted();
-            const { id, taskId } = message;
-            const customType = message.kind === "notice" ? noticeType : taskType;
+            const { id } = message;
+            const customType = message.kind === "task-message" ? taskType : message.kind === "operation-message" ? "teg-operation" : noticeType;
             if (!persisted.has(id)) {
               if (!await onDisk(sessionManager.getSessionFile(), customType, id)) {
-                const content = message.kind === "notice" ? `Goal: ${message.goalId}\nTask: ${taskId}\n\n${message.text}`
-                  : `Task: ${taskId}\nAttempt: ${message.attemptId}\nWorkspace: ${message.workspace ?? "none"}\n\n${message.instructions}`;
+                const content = "operationId" in message
+                  ? `Goal: ${message.goalId}\nOperation: ${message.operationId}\n\n${message.text}${message.file ? `\nAttachment in your private directory: ${message.file}` : ""}`
+                  : message.kind === "notice" ? `Goal: ${message.goalId}\nTask: ${message.taskId}\n\n${message.text}`
+                    : `Task: ${message.taskId}\nAttempt: ${message.attemptId}\nWorkspace: ${message.workspace ?? "none"}\n\n${message.instructions}`;
                 settled = false;
                 pi.sendMessage({ customType, content, display: true, details: { id } }, { deliverAs: "followUp", triggerTurn: true });
                 // Pi signals message_end before appending, and defers the first Conversation write.

@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
   AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
-  Notice, TaskMessage, TaskState,
+  Notice, OperationDefinition, OperationMessage, OperationStarted, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
@@ -34,6 +34,7 @@ import { workRepositories } from "./migrations/028-work-repositories.ts";
 import { agentStops } from "./migrations/029-agent-stops.ts";
 import { workDelivery } from "./migrations/030-work-delivery.ts";
 import { settledAttemptFailures } from "./migrations/031-settled-attempt-failures.ts";
+import { operations } from "./migrations/032-operations.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -73,12 +74,14 @@ export type CopyCommitResult = { status: "accepted"; commits: readonly CommitMet
 type Assignment = { id: string; taskId: string; agentId: string };
 export type Attempt = Assignment & { reported: OutcomeReport | null; outcome: OutcomeReport["result"] | CopyRejection | null;
   failureReason: AttemptFailure | null };
-type AgentMessage = TaskMessage | Notice;
+type AgentMessage = TaskMessage | Notice | OperationMessage;
+export type AgentFile = { name: string; text: string };
 export type ForgeMessageFiles = { failureId: string; logs: { name: string; jobId: number }[]; report?: { name: string; text: string } };
 export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage;
-  forgeFiles?: ForgeMessageFiles };
+  forgeFiles?: ForgeMessageFiles; attachment?: AgentFile };
 // Effects from Records predating Goals lack the resolved repository.
-export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string; taskId: string; source: string; repository?: string };
+export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string } & (
+  { taskId: string; source: string; repository?: string } | { workRepositoryId: number });
 export type CreateWorkspaceEffect = Workspace & {
   kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
   commit: string; launchNumber: number; identity?: GitIdentity;
@@ -118,12 +121,18 @@ type ForgeRerun = { state: "requested"; rerunId: string; runs: WorkflowRun[] } |
 type StopPhase = "closing" | "disconnecting" | "stopped";
 type Retirement = { agentId: string; goalId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string | null; title: string; state: Status["goals"][number]["state"] };
+type OperationStatus = NonNullable<Status["operations"]>[number];
+type Operation = Pick<OperationStatus, "id" | "goalId" | "directorId" | "state" | "nonApplicableGates"> & {
+  definition: OperationDefinition; instructions: string;
+};
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" |
     "agent-settled" | "agent-stop-requested" | "agent-stop-block-closed" | "agent-stopped" })
   | { kind: "task-created" | "goal-created" | "checkout-fetched"; taskId: string }
-  | { kind: "goal-ready" | "goal-accepted"; goalId: string }
-  | { kind: "checkout-failed"; taskId: string; error: CheckoutError }
+  | { kind: "goal-ready" | "goal-accepted" | "operation-started"; goalId: string }
+  | { kind: "operation-escalated"; goalId: string; agentId: string }
+  | { kind: "checkout-fetched"; workRepositoryId: number }
+  | ({ kind: "checkout-failed"; error: CheckoutError } & ({ taskId: string } | { workRepositoryId: number }))
   | { kind: "branch-pushed" | "pull-request-delivered" | "forge-gate-waiting" |
     "forge-gate-pending" | "forge-gate-passed" | "forge-gate-failed" | "forge-gate-waived" | "pull-request-ready" | "pull-request-drafted"; workRepositoryId: number }
   | { kind: "branch-push-failed"; workRepositoryId: number; error: "remote-branch-changed" | "push-failed" }
@@ -196,6 +205,30 @@ export function openRecord(path: string) {
   }
   const workRepository = (taskId: string) => readWorkRepository("task_id", taskId);
   const workRepositoryById = (id: number) => readWorkRepository("id", id);
+  function operation(id: string) {
+    const row = db.prepare(`SELECT id, goal_id AS goalId, director_id AS directorId, state, definition, instructions,
+      non_applicable_gates FROM operations WHERE id = ?`).get(id) as
+      (Omit<Operation, "definition" | "nonApplicableGates"> & { definition: string; non_applicable_gates: string }) | undefined;
+    if (row) {
+      const { definition, non_applicable_gates, ...data } = row;
+      return { ...data, definition: JSON.parse(definition) as OperationDefinition,
+        nonApplicableGates: JSON.parse(non_applicable_gates) as string[] };
+    }
+  }
+  function operationStatuses(): OperationStatus[] {
+    return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
+      json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates
+      FROM operations o JOIN goals g ON g.id = o.goal_id ORDER BY o.rowid`).all() as
+      (Omit<OperationStatus, "repositories" | "nonApplicableGates"> & { non_applicable_gates: string })[])
+      .map(({ non_applicable_gates, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
+        repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
+          w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
+          LEFT JOIN events e ON e.work_repository_id = w.id AND e.kind = 'checkout-failed'
+          WHERE w.goal_id = ? ORDER BY w.id`).all(row.goalId) as
+          (Omit<OperationStatus["repositories"][number], "checkoutError"> & { checkoutError: CheckoutError | null })[])
+          .map(({ checkoutError, ...repository }) => ({ ...repository, ...(checkoutError !== null && { checkoutError }) })),
+      }));
+  }
   function forgeFailureRow(row: { request: string; tails: string | null } | undefined) {
     if (row) return { request: JSON.parse(row.request) as FetchForgeLogs,
       tails: row.tails === null ? null : JSON.parse(row.tails) as ForgeLogTails };
@@ -276,7 +309,7 @@ export function openRecord(path: string) {
     return "error" in JSON.parse(row.result as string) ? "failed" : "ready";
   }
   const tx = {
-    agent, task, workRepository, workRepositoryById, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase,
     lastMessageSent({ agentId, launchNumber }: LaunchIdentity) {
       return db.prepare(`SELECT message_id FROM events WHERE agent_id = ? AND launch_number = ? AND kind = 'message-sent'
@@ -335,22 +368,23 @@ export function openRecord(path: string) {
     attemptAndAgentIds() {
       return db.prepare("SELECT id FROM attempts UNION SELECT id FROM agents").all().map(row => row.id as string);
     },
-    goalAndTaskIds() {
-      return db.prepare("SELECT id FROM goals UNION SELECT id FROM tasks").all().map(row => row.id as string);
+    goalWorkIds() {
+      return db.prepare("SELECT id FROM goals UNION SELECT id FROM tasks UNION SELECT id FROM operations").all().map(row => row.id as string);
     },
     lastAppliedReport(agentId: string) {
       return db.prepare("SELECT sequence FROM applied_reports WHERE agent_id = ? ORDER BY sequence DESC LIMIT 1")
         .get(agentId)?.sequence as number | undefined;
     },
     appliedReport(agentId: string, sequence: number) {
-      const row = db.prepare(`SELECT r.report, g.id AS goalId, g.task_id AS taskId FROM applied_reports r
+      const row = db.prepare(`SELECT r.report, g.id AS goalId, g.task_id AS taskId, r.operation_result FROM applied_reports r
         LEFT JOIN goals g ON g.id = r.goal_id WHERE r.agent_id = ? AND r.sequence = ?`).get(agentId, sequence);
       if (row) return { report: JSON.parse(row.report as string) as JournalReport,
-        result: row.goalId === null ? undefined : { goalId: row.goalId as string, taskId: row.taskId as string } };
+        result: row.operation_result !== null ? JSON.parse(row.operation_result as string) as OperationStarted
+          : row.goalId === null ? undefined : { goalId: row.goalId as string, taskId: row.taskId as string } };
     },
-    recordAppliedReport(agentId: string, report: JournalReport, goalId?: string) {
-      db.prepare("INSERT INTO applied_reports (agent_id, sequence, report, goal_id) VALUES (?, ?, ?, ?)")
-        .run(agentId, report.sequence, JSON.stringify(report), goalId ?? null);
+    recordAppliedReport(agentId: string, report: JournalReport, goalId?: string, operationResult?: OperationStarted) {
+      db.prepare("INSERT INTO applied_reports (agent_id, sequence, report, goal_id, operation_result) VALUES (?, ?, ?, ?, ?)")
+        .run(agentId, report.sequence, JSON.stringify(report), goalId ?? null, operationResult ? JSON.stringify(operationResult) : null);
     },
     setReported(attemptId: string, report: OutcomeReport) {
       db.prepare("UPDATE attempts SET reported = ? WHERE id = ?").run(JSON.stringify(report), attemptId);
@@ -367,9 +401,10 @@ export function openRecord(path: string) {
       if (commit !== undefined) db.prepare("UPDATE work_repositories SET result_commit = ? WHERE task_id = ?").run(commit, taskId);
       db.prepare("UPDATE tasks SET state = ? WHERE id = ?").run(state, taskId);
     },
-    requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles) {
-      db.prepare("INSERT INTO messages (id, agent_id, message, forge_files) VALUES (?, ?, ?, ?)")
-        .run(message.id, agentId, JSON.stringify(message), files ? JSON.stringify(files) : null);
+    requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles | AgentFile) {
+      db.prepare("INSERT INTO messages (id, agent_id, message, forge_files, attachment) VALUES (?, ?, ?, ?, ?)")
+        .run(message.id, agentId, JSON.stringify(message), files && "logs" in files ? JSON.stringify(files) : null,
+          files && "name" in files ? JSON.stringify(files) : null);
     },
     addressChiefNotices(agentId: string) {
       db.prepare("UPDATE messages SET agent_id = ? WHERE agent_id IS NULL").run(agentId);
@@ -420,7 +455,16 @@ export function openRecord(path: string) {
     insertGoal({ id, taskId, title }: Omit<Goal, "state">) {
       db.prepare("INSERT INTO goals (id, task_id, title) VALUES (?, ?, ?)").run(id, taskId, title);
     },
+    insertOperation({ id, goalId, directorId, definition, instructions, nonApplicableGates }: Omit<Operation, "state">) {
+      db.prepare(`INSERT INTO operations (id, goal_id, director_id, definition, instructions, non_applicable_gates) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates));
+    },
     goalForTask, goalById, goalForRepository,
+    operationRepositoryOwner(workRepositoryId: number) {
+      return db.prepare(`SELECT w.address, o.goal_id AS goalId, o.id AS operationId
+        FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id WHERE w.id = ?`).get(workRepositoryId) as
+        { address: string; goalId: string; operationId: string } | undefined;
+    },
     workRepositoryForGoal: (goalId: string) => readWorkRepository("goal_id", goalId),
     goalAcceptance(id: string) {
       return db.prepare(`SELECT g.state,
@@ -477,17 +521,18 @@ export function openRecord(path: string) {
     insertTask({ id, role, instructions, state }: Omit<Task, "attemptId">) {
       db.prepare("INSERT INTO tasks (id, role, instructions, state) VALUES (?, ?, ?, ?)").run(id, role, instructions, state);
     },
-    insertWorkRepository(taskId: string | null, { goalId, repository, source, branch, startCommit, deliveryKind }:
-      Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string }) {
-      db.prepare(`INSERT INTO work_repositories
-        (task_id, goal_id, repository, source, branch, branch_reserved, start_commit, result_commit, delivery_kind)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(taskId, goalId, repository, source, branch, Number(repository !== null && branch !== null), startCommit, startCommit, deliveryKind);
+    insertWorkRepository(taskId: string | null, { goalId, repository, source, branch, startCommit, deliveryKind, address }:
+      Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string; address?: string }) {
+      return Number(db.prepare(`INSERT INTO work_repositories
+        (task_id, goal_id, repository, source, branch, branch_reserved, start_commit, result_commit, delivery_kind, address)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(taskId, goalId, repository, source, branch, Number(repository !== null && branch !== null),
+          startCommit, startCommit, deliveryKind, address ?? null).lastInsertRowid);
     },
-    setCheckout(taskId: string, { repository, baseBranch, startCommit, ...checkout }: PreparedCheckout) {
-      db.prepare(`UPDATE work_repositories SET repository = ?, checkout = ?, base_branch = ?, start_commit = ?, result_commit = ? WHERE task_id = ?`)
-        .run(repository, JSON.stringify(checkout), baseBranch, startCommit, startCommit, taskId);
-      db.prepare("UPDATE tasks SET state = 'ready' WHERE id = ?").run(taskId);
+    setWorkCheckout(workRepositoryId: number, { repository, baseBranch, startCommit, ...checkout }: PreparedCheckout) {
+      const work = db.prepare(`UPDATE work_repositories SET repository = ?, checkout = ?, base_branch = ?, start_commit = ?, result_commit = ?
+        WHERE id = ? RETURNING task_id`).get(repository, JSON.stringify(checkout), baseBranch, startCommit, startCommit, workRepositoryId);
+      if (work?.task_id) db.prepare("UPDATE tasks SET state = 'ready' WHERE id = ?").run(work.task_id);
     },
     requestGit(effect: GitEffect) {
       db.prepare(`INSERT INTO git_effects (id, task_id, work_repository_id, goal_id, agent_id, repository, request)
@@ -676,7 +721,8 @@ export function openRecord(path: string) {
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
       }
       if (typeof version === "number" && version >= 0 && version <= 30) db.exec(settledAttemptFailures);
-      else if (version !== 31) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 31) db.exec(operations);
+      else if (version !== 32) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -685,7 +731,7 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, workRepository, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase,
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
@@ -812,10 +858,11 @@ export function openRecord(path: string) {
         }),
       ...db.prepare("SELECT request FROM forge_failures WHERE tails IS NULL ORDER BY rowid")
         .all().map(row => JSON.parse(row.request as string) as FetchForgeLogs),
-      ...db.prepare(`SELECT id, agent_id AS agentId, message, forge_files FROM messages
-        WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid`).all().map(({ id, agentId, message, forge_files }): SendMessageEffect => ({
+      ...db.prepare(`SELECT id, agent_id AS agentId, message, forge_files, attachment FROM messages
+        WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid`).all().map(({ id, agentId, message, forge_files, attachment }): SendMessageEffect => ({
         kind: "send-message", id: id as string, agentId: agentId as string | null, message: JSON.parse(message as string) as AgentMessage,
         ...(forge_files !== null && { forgeFiles: JSON.parse(forge_files as string) as ForgeMessageFiles }),
+        ...(attachment !== null && { attachment: JSON.parse(attachment as string) as AgentFile }),
       })),
     ],
     // Keep the existing event view for Chief-managed Tasks; task-free events expose their owner.

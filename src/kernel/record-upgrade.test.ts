@@ -38,7 +38,7 @@ test("a 4b0b5ac Record keeps its CLI status and resumes unfinished work after mi
   legacy.exec(baseline("sql"));
   const record = openRecord(path);
   using _closeRecord = { [Symbol.dispose]: record.close };
-  assert.equal(legacy.prepare("PRAGMA user_version").get()?.user_version, 31);
+  assert.equal(legacy.prepare("PRAGMA user_version").get()?.user_version, 32);
   assert.deepEqual(legacy.prepare("PRAGMA foreign_key_check").all(), []);
 
   let nextId: string | undefined;
@@ -52,7 +52,7 @@ test("a 4b0b5ac Record keeps its CLI status and resumes unfinished work after mi
   const taskId = (title: string) => kernel.status().goals.find(goal => goal.title === title)!.taskId;
   const status = (id: string) => kernel.status().tasks.find(task => task.id === id)!;
   const effects = kernel.pendingEffects();
-  const fetch = effects.find(effect => effect.kind === "fetch-checkout")!;
+  const fetch = effects.find(effect => effect.kind === "fetch-checkout" && "taskId" in effect)!;
   assert.equal(fetch.taskId, taskId("Checkout to fetch"));
   assert.equal(fetch.repository, "/origin/fetch");
   assert.equal(record.workRepository(fetch.taskId)?.source, fetch.source);

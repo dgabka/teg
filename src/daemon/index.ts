@@ -13,11 +13,11 @@ import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
-import type { DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
+import type { AgentFile, DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
 import {
   agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
-import type { CreateGoalRequest, Hello, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
+import type { CreateGoalRequest, Hello, JournalReport, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { loadConfiguration } from "./configuration.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
 
@@ -26,32 +26,35 @@ function crash(error: unknown): never {
   process.exit(1);
 }
 
-async function writeForgeFiles(directory: string, files: ForgeMessageFiles, tails: ForgeLogTails) {
-  if (!files.logs.length && !files.report) return;
+async function writeAgentFile(directory: string, { name, text }: AgentFile) {
+  // Replace, rather than follow, anything already at the destination in the Agent's writable directory.
+  const temporary = join(directory, `.attachment-${randomUUID()}.tmp`);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  async function write(name: string, text: string) {
-    // Replace, rather than follow, anything already at the destination in the Agent's writable directory.
-    const temporary = join(directory, `.forge-${randomUUID()}.tmp`);
-    try {
-      await writeFile(temporary, text, { flag: "wx", mode: 0o600 });
-      await rename(temporary, join(directory, name));
-    } catch (error) {
-      await unlink(temporary).catch(() => {});
-      throw error;
-    }
+  try {
+    await writeFile(temporary, text, { flag: "wx", mode: 0o600 });
+    await rename(temporary, join(directory, name));
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
   }
+}
+
+async function writeForgeFiles(directory: string, files: ForgeMessageFiles, tails: ForgeLogTails) {
   for (const { name, jobId } of files.logs) {
     const tail = tails[jobId];
     if (tail == null) throw new Error("Missing recorded job log tail");
-    await write(name, tail);
+    await writeAgentFile(directory, { name, text: tail });
   }
-  if (files.report) await write(files.report.name, files.report.text);
+  if (files.report) await writeAgentFile(directory, files.report);
 }
 
 type Connection = { identity: LaunchIdentity; socket: Socket; ready: boolean; delivery?: Promise<void> };
+type IdentifyOperation = (command: Extract<JournalReport, { kind: "start-operation" }>) => Promise<{
+  repositories: Awaited<ReturnType<typeof git.identify>>[]; gateRepositories: Record<string, string>;
+}>;
 
 async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>,
-  disconnected: (agentId: string) => void) {
+  disconnected: (agentId: string) => void, identifyOperation: IdentifyOperation) {
   const reader = lines(socket.iterator({ destroyOnReturn: false }));
   const reject = (reason: RejectionReason) => {
     if (socket.writable) socket.end(encode({ version, kind: "reject", reason }));
@@ -93,19 +96,27 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
       await connection.delivery;
       if (socket.destroyed) return;
       if (command.kind === "list-goals") {
-        const reply = kernel.listGoals(connection.identity, command.includeOperationDefinitions);
+        const reply = kernel.listGoals(connection.identity, command.includeOperationDefinitions, command.includeOperations);
         if (!reply.ok) { reject(reply.reason); return; }
         socket.write(encode(reply.value));
       } else if (command.kind !== "message-ack") {
-        const identified = result.value === "chief" && command.kind === "create-goal" && command.repository
-          ? await git.identify(command.repository.address) : undefined;
+        const identified = result.value === "chief" && command.kind === "start-operation" && kernel.needsOperationIdentification(hello, command)
+          ? await identifyOperation(command) : result.value === "chief" && command.kind === "create-goal" && command.repository
+            ? await git.identify(command.repository.address) : undefined;
         if (socket.destroyed) return;
         const applied = kernel.applyReport(connection.identity, command, identified);
         if (!applied.ok && applied.reason === "launch-mismatch") { reject(applied.reason); return; }
-        // Confirm the committed command, not its effects.
-        socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
+        // An attachment is part of the receipt delivery, not a prerequisite for committing the report.
+        // Its intent lives in the applied result, so replay can materialize it again without fetching or launching.
+        if (applied.ok && applied.value && "nonApplicableGatesFile" in applied.value) {
+          const launch = kernel.launchSpec(connection.identity);
+          if (!launch.ok) return;
+          await writeAgentFile(launch.value.agentDir, kernel.operationReceiptFile(applied.value));
+        }
+        if (!socket.destroyed) socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
           ...(applied.ok ? { status: "applied", result: applied.value } : { status: "rejected", reason: applied.reason }) }));
         if (applied.ok) requestEffects();
+        if (socket.destroyed) return;
       } else {
         const result = kernel.acknowledgeMessage(connection.identity, command.id);
         if (!result.ok) { reject(result.reason); return; }
@@ -174,9 +185,9 @@ async function listen(path: string, handleConnection: (socket: Socket) => Promis
 }
 
 async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>,
-  disconnected: (agentId: string) => void) {
+  disconnected: (agentId: string) => void, identifyOperation: IdentifyOperation) {
   const connected = new Map<string, Connection>();
-  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects, disconnected));
+  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects, disconnected, identifyOperation));
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
     running: () => [...connected.keys()],
@@ -287,6 +298,20 @@ export async function startDaemon(options: DaemonOptions) {
   const agents = agentsDirectory(options.state);
   const configuration = options.roles ? options : await loadConfiguration(tegPaths(options.root).configFile,
     piProfile ? [agents, piProfile] : [agents]);
+  const gateRepositories: Record<string, string> = Object.create(null);
+  for (const definition of configuration.operationDefinitions ?? []) {
+    for (const gate of definition.gates) {
+      if (gate.kind !== "command" || !gate.repository || Object.hasOwn(gateRepositories, gate.repository)) continue;
+      if (!isAbsolute(gate.repository) && !gate.repository.startsWith("file://") && /^[^/]+:/.test(gate.repository)) continue;
+      const identified = await git.identify(gate.repository);
+      gateRepositories[gate.repository] = "repository" in identified ? identified.repository : gate.repository;
+    }
+  }
+  const identifyOperation: IdentifyOperation = async ({ repositories }) => {
+    const identified = new Map<string, Awaited<ReturnType<typeof git.identify>>>();
+    for (const { address } of repositories) if (!identified.has(address)) identified.set(address, await git.identify(address));
+    return { repositories: repositories.map(({ address }) => identified.get(address)!), gateRepositories };
+  };
   const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
   const forge = options.forge ?? githubForge();
   await mkdir(dirname(options.recordPath), { recursive: true, mode: 0o700 });
@@ -360,7 +385,7 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "fetch-checkout": {
-              const work = record.workRepository(effect.taskId);
+              const work = "workRepositoryId" in effect ? record.workRepositoryById(effect.workRepositoryId) : record.workRepository(effect.taskId);
               if (!work) throw new Error("Checkout effect has no repository entry");
               // Only effects written before Goal creation moved identification into preflight need this lookup.
               const identified = work.repository === null ? await git.identify(work.source) :
@@ -381,7 +406,7 @@ export async function startDaemon(options: DaemonOptions) {
               // An unfinished effect can see a new default head after restart. Each seed copy pins its own commit.
               const id = work.startCommit ? effect.id : `${effect.id}:${startCommit}`;
               const copied = await git.copyCommit({ id, gitDir, kernelDir, commit: startCommit, base: startCommit });
-              if (copied.status !== "accepted" && copied.status !== "missing-commit") throw new Error("Could not seed the Task's start commit");
+              if (copied.status !== "accepted" && copied.status !== "missing-commit") throw new Error("Could not seed the repository's start commit");
               result = kernel.checkoutFinished(effect.id, copied.status === "missing-commit" ? { error: "missing-start-commit" }
                 : { repository, gitDir, startCommit, baseBranch: fetched.baseBranch, identity: fetched.identity,
                   ...(isAbsolute(source) ? { userCheckout: source } : {}) });
@@ -477,10 +502,14 @@ export async function startDaemon(options: DaemonOptions) {
               if (!connection) continue;
               const { socket, identity } = connection;
               connection.delivery = (async () => {
-                if (effect.forgeFiles) {
-                  const tails = record.forgeLogTails(effect.forgeFiles.failureId);
-                  if (!tails) throw new Error("Missing recorded forge Gate evidence");
-                  await writeForgeFiles(record.agent(agentId)!.spec.agentDir, effect.forgeFiles, tails);
+                if (effect.forgeFiles || effect.attachment) {
+                  const directory = record.agent(agentId)!.spec.agentDir;
+                  if (effect.forgeFiles) {
+                    const tails = record.forgeLogTails(effect.forgeFiles.failureId);
+                    if (!tails) throw new Error("Missing recorded forge Gate evidence");
+                    await writeForgeFiles(directory, effect.forgeFiles, tails);
+                  }
+                  if (effect.attachment) await writeAgentFile(directory, effect.attachment);
                   if (listener.deliveryChannel(agentId) !== connection || record.retirement(agentId) ||
                     record.message(effect.id)?.cancelledAt !== null) return;
                 }
@@ -509,7 +538,7 @@ export async function startDaemon(options: DaemonOptions) {
     kernel.recoverFailedLaunches();
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
       if (!stop.aborted && (record.retirement(agentId) || record.stopPhase(agentId))) void runEffects().catch(crash);
-    });
+    }, identifyOperation);
     let closeUser: (() => Promise<void>) | undefined;
     const closeSockets = () => Promise.all([listener.close(), closeUser?.()]);
     try {

@@ -88,6 +88,79 @@ test("Chief reads Specialist Roles and complete Goal/Task pairs within one frame
   assert.ok(Buffer.byteLength(JSON.stringify(reply.value)) <= 16384);
 });
 
+test("Chief starts one Operation and gets the same unmatched Gate names on replay", t => {
+  const { record, roles, options } = setup(t, [...chiefIds, "goal-1", "operation-1", ...launchIds,
+    "message-1", "fetch-1", "fetch-2"], false);
+  roles.set("lead", { kind: "chief", env: {} });
+  roles.set("director", { kind: "director", env: {} });
+  const definition = { name: "build", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
+    gates: [{ kind: "command" as const, name: "applies", command: "true", repository: "https://github.com/acme/one" },
+      { kind: "command" as const, name: "elsewhere", command: "true", repository: "https://github.com/acme/three" }] };
+  const kernel = createKernel(record, { ...options, operationDefinitions: [definition] });
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = { agentId: "chief", launchNumber: 1 };
+  const request = { version: 1 as const, kind: "start-operation" as const, sequence: 1, definition: "build", title: "Improve two libraries",
+    instructions: "Prepare the work", repositories: [{ address: "/checkout/one" }, { address: "https://github.com/acme/two" }] };
+  const identified = { repositories: [{ source: "/checkout/one", repository: "git@github.com:acme/one.git" },
+    { source: request.repositories[1].address, repository: request.repositories[1].address }], gateRepositories: {} };
+  const result = kernel.applyReport(chief, request, identified);
+  assert.deepEqual(result, { ok: true, value: { goalId: "goal-1", operationId: "operation-1", nonApplicableGates: ["elsewhere"] } });
+  assert.deepEqual(kernel.applyReport(chief, request), result);
+  const [operation] = kernel.status().operations!;
+  assert.equal(operation.state, "planning");
+  assert.deepEqual(operation.nonApplicableGates, ["elsewhere"]);
+  assert.equal(operation.directorId, "agent-1");
+  assert.equal(kernel.status().operations!.length, 1);
+  assert.equal(record.agent("agent-1")?.spec.workspace, undefined);
+  const restarted = createKernel(record, { ...options, operationDefinitions: [{ ...definition, gates: [], reviewCycleLimit: 9 }] });
+  assert.deepEqual(restarted.applyReport(chief, request), result);
+  assert.equal(record.operation("operation-1")?.definition.reviewCycleLimit, 2);
+});
+
+test("invalid Operation starts are atomic and only the Operation's Director can escalate", t => {
+  const { record, roles, options } = setup(t, [], false);
+  roles.set("lead", { kind: "chief", env: {} });
+  roles.set("director", { kind: "director", env: {} });
+  const definition = { name: "build", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2, gates: [] };
+  const kernel = createKernel(record, { ...options, newId: randomUUID, operationDefinitions: [definition] });
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = record.agentStatuses()[0];
+  const snapshots = () => ({ status: kernel.status(), events: record.events(), effects: kernel.pendingEffects() });
+  const before = snapshots();
+  const local = { address: "/checkout/one" };
+  const https = { address: "https://github.com/acme/one" };
+  const ssh = { address: "ssh://git@GitHub.com/acme/one.git" };
+  const request = { version: 1 as const, kind: "start-operation" as const, sequence: 1, definition: "build",
+    title: "Improve a library", instructions: "Prepare the work", repositories: [local] };
+  for (const patch of [{ definition: "missing" }, { title: "Publish Teg" }, { instructions: "x".repeat(8192) },
+    { repositories: [] }, ...[[local, https], [local, ssh], [https, ssh]].map(repositories => ({ repositories }))]) {
+    const invalid = { ...request, ...patch };
+    const repositories = invalid.repositories.map(({ address }) => ({ source: address,
+      repository: address === local.address ? "git@github.com:acme/one.git" : address }));
+    assert.equal(kernel.applyReport(chief, invalid, { repositories, gateRepositories: {} }).ok, false);
+    assert.deepEqual(snapshots(), before);
+  }
+  const started = kernel.applyReport(chief, request, { repositories: [{ source: local.address, repository: local.address }], gateRepositories: {} });
+  assert.ok(started.ok && started.value && "operationId" in started.value);
+  const { operationId } = started.value;
+  const director = record.agent(record.operation(operationId)!.directorId)!;
+  const otherDirector = kernel.launch({ role: "director" });
+  const specialist = kernel.launch({ role: "engineer" });
+  assert.ok(otherDirector.ok && specialist.ok);
+  const escalation = { version: 1 as const, kind: "escalate-operation" as const, sequence: 2, operationId, text: "Choose a target" };
+  for (const wrong of [chief, otherDirector.value, specialist.value]) {
+    assert.equal(kernel.applyReport(wrong, escalation).ok, false);
+  }
+  assert.equal(kernel.applyReport(director, { ...escalation, operationId: "unknown" }).ok, false);
+  assert.ok(kernel.applyReport(director, escalation).ok);
+  assert.ok(kernel.applyReport(director, escalation).ok);
+  const notices = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === chief.agentId &&
+    effect.message.kind === "operation-notice" ? [effect.message] : []);
+  assert.deepEqual(notices.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: escalation.text }]);
+});
+
 test("Chief gets complete Operation definitions and a truncation flag when the next one will not fit", t => {
   const { record, roles, options } = setup(t, launchIds, false);
   roles.set("lead", { kind: "chief", env: {} });

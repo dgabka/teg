@@ -8,20 +8,23 @@ import { recordSettled } from "./agent-stop.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestChiefNotice, requestSupervisorNotice } from "./notice.ts";
+import { escalateOperation, startOperation } from "./operation.ts";
+import type { OperationRepositories } from "./operation.ts";
 import { ok, reject } from "./result.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 
-function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "specialist" | "any") {
+function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "director" | "specialist" | "any") {
   const agent = tx.agent(agentId);
   if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
   return role === "any" || agent.roleKind === role ? ok(undefined) : reject("invalid-message");
 }
 
 export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions,
-  identified?: Awaited<ReturnType<Git["identify"]>>) {
+  identified?: Awaited<ReturnType<Git["identify"]>> | OperationRepositories, launchesAllowed = false) {
   try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
-  const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any" : input.kind === "report-outcome" ? "specialist" : "chief");
+  const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any" : input.kind === "report-outcome" ? "specialist"
+    : input.kind === "escalate-operation" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -30,11 +33,23 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   if (input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return reject("invalid-message");
   if (input.kind === "create-goal") {
     const { title, role, instructions, repository } = input;
-    if (repository && !identified) return reject("invalid-message");
-    const result = createGoal(tx, { title, role, instructions, repository: repository && identified && {
+    if (repository && (!identified || "repositories" in identified)) return reject("invalid-message");
+    const result = createGoal(tx, { title, role, instructions, repository: repository && identified && !("repositories" in identified) ? {
       source: repository.address, branch: repository.branch, keepLocal: repository.keepLocal, ...identified,
-    } }, options);
+    } : undefined }, options);
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId);
+    return result;
+  }
+  if (input.kind === "start-operation") {
+    if (!launchesAllowed) return reject("sandbox-probe-failed");
+    if (!identified || !("repositories" in identified)) return reject("invalid-message");
+    const result = startOperation(tx, input, identified, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId, result.value);
+    return result;
+  }
+  if (input.kind === "escalate-operation") {
+    const result = escalateOperation(tx, identity, input, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
   if (input.kind === "send-back-task" || input.kind === "rerun-failed-ci") {

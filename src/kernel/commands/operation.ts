@@ -1,0 +1,87 @@
+import { encode, maxFrameBytes, messages, validate, version } from "../../protocol/index.ts";
+import type { JournalReport, LaunchIdentity, OperationStarted } from "../../protocol/index.ts";
+import type { Tx } from "../../record/index.ts";
+import type { Git } from "../ports.ts";
+import { launch } from "./launch.ts";
+import type { KernelOptions } from "./launch.ts";
+import { requestOperationNotice } from "./notice.ts";
+import { ok, reject } from "./result.ts";
+import { deliveryKind, mentionsInternalReference } from "./task.ts";
+
+type StartOperation = Extract<JournalReport, { kind: "start-operation" }>;
+export type OperationRepositories = {
+  repositories: readonly Awaited<ReturnType<Git["identify"]>>[];
+  gateRepositories: Readonly<Record<string, string>>;
+};
+
+// Comparison only. Git and the Record still use the address returned by identification.
+function repositoryKey(address: string) {
+  const url = address.includes("://") ? URL.parse(address) : null;
+  const scp = !url && !address.startsWith("/") ? /^(?:[^/@:]+@)?(\[[^\]]+\]|[^/:]+):(.+)$/.exec(address) : null;
+  const host = url?.hostname || scp?.[1];
+  if (!host) return `local:${address}`;
+  const path = (url?.pathname ?? scp![2]).replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
+  return `remote:${host.toLowerCase().replace(/\.$/, "")}/${path}`;
+}
+
+export function startOperation(tx: Tx, input: StartOperation, preflight: OperationRepositories, options: KernelOptions) {
+  const { title, instructions, repositories, sequence } = input;
+  if (!title.trim() || title.includes("\0") || mentionsInternalReference(title, [...tx.goalWorkIds(), ...tx.attemptAndAgentIds()])) {
+    return reject("invalid-title");
+  }
+  if (Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2 || Buffer.byteLength(encode(input)) - 1 > maxFrameBytes ||
+    repositories.length !== preflight.repositories.length) return reject("invalid-message");
+  const definition = options.operationDefinitions?.find(candidate => candidate.name === input.definition);
+  if (!definition || options.roles.get(definition.director)?.kind !== "director") return reject("invalid-message");
+  const keys = new Set(repositories.map(({ address }, i) => {
+    const resolved = preflight.repositories[i];
+    return repositoryKey("repository" in resolved ? resolved.repository : address);
+  }));
+  if (keys.size !== repositories.length) return reject("invalid-message");
+  const nonApplicableGates = definition.gates.flatMap(gate => gate.kind === "command" && gate.repository !== undefined &&
+    !keys.has(repositoryKey(Object.hasOwn(preflight.gateRepositories, gate.repository)
+      ? preflight.gateRepositories[gate.repository] : gate.repository)) ? [gate.name] : []);
+  const goalId = options.newId();
+  const operationId = options.newId();
+  if (mentionsInternalReference(title, [goalId, operationId])) return reject("invalid-title");
+  const director = launch(tx, { role: definition.director }, options, false);
+  if (!director.ok) return director;
+  const directorId = director.value.agentId;
+  tx.insertGoal({ id: goalId, taskId: null, title });
+  tx.insertOperation({ id: operationId, goalId, directorId, instructions, definition, nonApplicableGates });
+  const at = options.clock.now();
+  tx.appendEvent({ kind: "operation-started", goalId, at });
+  const text = JSON.stringify({ title, instructions, repositories, definition }, null, 2);
+  const message = { version, kind: "operation-message", id: options.newId(), goalId, operationId, text } as const;
+  if (Buffer.byteLength(encode(message)) - 1 <= maxFrameBytes) {
+    tx.requestMessage(directorId, validate(messages.operationMessage, message));
+  } else {
+    const file = "operation-request.json";
+    tx.requestMessage(directorId, validate(messages.operationMessage, { ...message, file, text: "Read the attached Operation request." }),
+      { name: file, text });
+  }
+  repositories.forEach(({ address, keepLocal }, i) => {
+    const resolved = preflight.repositories[i];
+    const repository = "repository" in resolved ? resolved.repository : null;
+    const source = "source" in resolved ? resolved.source : address;
+    const workRepositoryId = tx.insertWorkRepository(null, { goalId, address, repository, source, branch: null, startCommit: null,
+      deliveryKind: deliveryKind(repository, keepLocal, options) });
+    if ("error" in resolved) {
+      tx.appendEvent({ kind: "checkout-failed", workRepositoryId, error: resolved.error, at });
+      requestOperationNotice(tx, { goalId, operationId }, `Checkout failed for ${JSON.stringify(address)}: ${resolved.error}.`, options);
+    } else tx.requestGit({ kind: "fetch-checkout", id: options.newId(), workRepositoryId });
+  });
+  let result: OperationStarted = { goalId, operationId, nonApplicableGates };
+  if (Buffer.byteLength(encode({ version, kind: "report-receipt", sequence, status: "applied", result })) - 1 > maxFrameBytes) {
+    result = { goalId, operationId, nonApplicableGateCount: nonApplicableGates.length, nonApplicableGatesFile: `operation-${sequence}-gates.json` };
+  }
+  return ok(result);
+}
+
+export function escalateOperation(tx: Tx, identity: LaunchIdentity, { operationId, text }: Extract<JournalReport, { kind: "escalate-operation" }>, options: KernelOptions) {
+  const operation = tx.operation(operationId);
+  if (operation?.directorId !== identity.agentId) return reject("invalid-message");
+  requestOperationNotice(tx, { goalId: operation.goalId, operationId }, text, options);
+  tx.appendEvent({ kind: "operation-escalated", goalId: operation.goalId, agentId: identity.agentId, at: options.clock.now() });
+  return ok(undefined);
+}

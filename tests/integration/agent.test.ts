@@ -406,6 +406,88 @@ for (const fullContext of [false, true]) test(`an Agent that settles ${fullConte
   }
 });
 
+test("Chief starts a two-repository Operation and its hidden Director escalates to Chief", {
+  timeout: 25_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const rexSession = await rex.createSession("teg");
+  const roots = [join(paths.home, "one"), join(paths.home, "two")];
+  const repositories = await Promise.all(roots.map(async root => {
+    await mkdir(root);
+    const repo = await bareRepository(root);
+    fixtureGit(repo.author, "remote", "add", "origin", repo.source);
+    return repo;
+  }));
+  const [one, two] = repositories;
+  const title = "Improve the libraries";
+  const instructions = "Review both libraries for flaky tests";
+  const prompt = "Start the library review";
+  const question = "Which library should take priority?";
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
+    gates: [{ kind: "command" as const, name: "Check the second library", command: "true", repository: two.author },
+      { kind: "command" as const, name: "Check a third library", command: "true", repository: join(paths.home, "three") }] };
+  const answer = (body: string) => {
+    const { input } = JSON.parse(body) as { input: { content?: { text?: string }[] }[] };
+    const text = input.at(-1)?.content?.map(part => part.text).join("\n") ?? "";
+    if (text === prompt) return { tool: "start_operation", args: { title, instructions, definition: definition.name,
+      repositories: [{ address: one.author }, { address: two.source, keepLocal: true }] } };
+    const operationId = /^Operation: (.+)$/m.exec(text)?.[1];
+    if (operationId && text.includes(instructions)) return { tool: "escalate_operation", args: { operationId, text: question } };
+    if (operationId && text.includes(question)) return { tool: "list_goals", args: {} };
+    return "Noted";
+  };
+  const endpoint = await startScriptedModel(Array.from({ length: 10 }, () => answer));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
+    ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  const record = openRecord(paths.record);
+  try {
+    const [chief] = record.agentStatuses();
+    const deadline = Date.now() + 15_000;
+    async function waitFor(condition: () => boolean, message: string) {
+      while (!condition()) {
+        assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ operations: record.operationStatuses(),
+          agents: record.agentStatuses(), requests: endpoint.requests.length })}`);
+        await delay(25);
+      }
+    }
+    await waitFor(() => daemon.agent(chief.agentId)?.state === "idle", "Chief did not connect");
+    const chiefBlock = daemon.agent(chief.agentId)!.blockId!;
+    await rex.submitPrompt(rexSession, chiefBlock, prompt);
+    await waitFor(() => endpoint.requests.some(request => request.body.includes(question) && request.body.includes("directorId")),
+      "Chief did not receive the escalation and read back the Operation");
+    const [operation] = record.operationStatuses();
+    const modelInputs = endpoint.requests.filter(request => request.body).flatMap(request => JSON.parse(request.body).input);
+    const toolResults = modelInputs.filter((item: { type: string }) => item.type === "function_call_output");
+    const receipt = toolResults.map((item: { output: string }) => { try { return JSON.parse(item.output); } catch { return undefined; } })
+      .find((item: { operationId?: string } | undefined) => item?.operationId === operation.id);
+    assert.deepEqual(receipt, { goalId: operation.goalId, operationId: operation.id, nonApplicableGates: ["Check a third library"] });
+    const directorRequest = endpoint.requests.find(request => request.body.includes(instructions) &&
+      request.body.includes(`Operation: ${operation.id}`) && !request.body.includes(prompt));
+    assert.ok(directorRequest?.body.includes(one.author) && directorRequest.body.includes(two.source));
+    assert.equal(daemon.agent(operation.directorId)?.roleKind, "director");
+    assert.equal(daemon.agent(operation.directorId)?.spec.workspace, undefined);
+    assert.equal(operation.state, "planning");
+    assert.deepEqual(operation.repositories.map(({ startCommit, baseBranch }) => [startCommit, baseBranch]),
+      repositories.map(({ first }) => [first, "main"]));
+    const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+    assert.ok(stdout.includes(`${operation.id}: planning`) && stdout.includes(operation.directorId));
+    assert.match(stdout, /Command Gate does not apply: "Check a third library"/);
+    assert.doesNotMatch(stdout, /Command Gate does not apply: "Check the second library"/);
+    await waitFor(() => daemon.agent(operation.directorId)?.state === "stopped", "Director did not settle");
+    assert.deepEqual((await rex.listBlocks(rexSession)).map(block => block.block_id), [chiefBlock]);
+  } finally {
+    record.close();
+    await daemon.close();
+  }
+});
+
 test("Chief sends a Task back to a stopped Specialist and its Conversation delivers a second commit", {
   timeout: 25_000, skip: linux,
 }, async t => {

@@ -126,6 +126,90 @@ test("Chief reads a configured verdict-only Operation definition without its ins
   } finally { socket.destroy(); await daemon.close(); }
 });
 
+test("an overflowing Operation receipt and Director request use complete, replayable attachments", { timeout: 15_000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const names = Array.from({ length: 100 }, (_, i) => `Unmatched ${i} ${"x".repeat(200)}`);
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
+    gates: [...names.map(name => ({ name, kind: "command" as const, command: "true", repository: "https://github.com/acme/other" })),
+      { name: "Inspect the diff", kind: "verdict" as const, role: "engineer", instructions: "é".repeat(32 * 1024) }] };
+  const repositories = Array.from({ length: 20 }, (_, i) => ({ address: join(root, `repository-${i}`), keepLocal: i === 0 }));
+  fixtureGit(root, "init", "--bare", repositories[0].address);
+  const request = { version, kind: "start-operation", sequence: 1, title: "Inspect the libraries", definition: definition.name,
+    instructions: "x".repeat(maxFrameBytes / 2 - 2), repositories };
+  repositories.at(-1)!.address += "x".repeat(maxFrameBytes - (Buffer.byteLength(encode(request)) - 1));
+  assert.equal(Buffer.byteLength(encode(request)) - 1, maxFrameBytes);
+  const { host, blocks } = fakeHost();
+  const wiring = { ...options(paths), host,
+    roles: new Map([["engineer", { kind: "specialist" as const, env: {} }], ["chief", { kind: "chief" as const, env: {} }],
+      ["director", { kind: "director" as const, env: {} }]]) };
+  async function connect({ agentId, launchNumber }: { agentId: string; launchNumber: number }) {
+    const identity = { agentId, launchNumber };
+    const socket = createConnection(paths.launcherSocket);
+    const reader = lines(socket);
+    socket.write(encode({ ...identity, version, kind: "launch-request" }));
+    const spec = await receive(messages.launchSpec, reader);
+    socket.write(encode({ ...identity, version, kind: "hello" }));
+    await receive(messages.helloReply, reader);
+    return { socket, reader, spec };
+  }
+  async function start(edited: boolean) {
+    const daemon = await startDaemon({ ...wiring, operationDefinitions: edited ? [{ ...definition, gates: [] }] : [definition] });
+    try {
+      const record = openRecord(paths.record);
+      try {
+        const chief = await connect(record.agentStatuses().find(agent => agent.roleKind === "chief")!);
+        chief.socket.write(encode(request));
+        let receipt;
+        let notice;
+        while (!receipt) {
+          const { value } = await chief.reader.next();
+          assert.ok(value);
+          const message = JSON.parse(value);
+          if (message.kind === "report-receipt") receipt = decode(messages.reportReceipt, value);
+          else notice = decode(messages.operationNotice, value);
+        }
+        assert.ok(receipt.status === "applied" && receipt.result && "nonApplicableGatesFile" in receipt.result);
+        assert.equal(receipt.result.nonApplicableGateCount, names.length);
+        const file = join(chief.spec.agentDir, receipt.result.nonApplicableGatesFile);
+        assert.deepEqual(JSON.parse(await readFile(file, "utf8")), names);
+        assert.equal((await stat(file)).mode & 0o777, 0o600);
+        const [operation, ...others] = record.operationStatuses();
+        assert.deepEqual(others, []);
+        assert.deepEqual(operation.nonApplicableGates, names);
+        if (!edited) {
+          await daemon.renewModelTokens();
+          const director = await connect(daemon.agent(operation.directorId)!);
+          assert.deepEqual([...blocks.values()].map(block => block.visible), [true, false]);
+          assert.equal(director.spec.workspace, undefined);
+          const message = await receive(messages.operationMessage, director.reader);
+          assert.ok(message.file);
+          assert.deepEqual(JSON.parse(await readFile(join(director.spec.agentDir, message.file), "utf8")), {
+            title: request.title, instructions: request.instructions, repositories, definition,
+          });
+          if (!notice) notice = await receive(messages.operationNotice, chief.reader);
+          assert.equal(notice.operationId, operation.id);
+          assert.match(notice.text, /Checkout failed for/);
+          const [failed] = record.operationStatuses()[0].repositories;
+          assert.equal(failed.checkoutError, "no-default-branch");
+          assert.deepEqual(record.readyTasks(), []);
+          const output = (await status(paths)).stdout;
+          assert.ok(output.includes(operation.id));
+          assert.deepEqual(output.split("\n").filter(line => line.includes("Command Gate does not apply:"))
+            .map(line => JSON.parse(line.slice(line.indexOf(":") + 2))), names);
+          // Simulate the receipt being lost and the file needing to be materialized again.
+          await rm(file);
+        }
+        return receipt;
+      } finally { record.close(); }
+    } finally { await daemon.close(); }
+  }
+  const receipt = await start(false);
+  assert.deepEqual(await start(true), receipt);
+});
+
 test("invalid configuration prevents startup and identifies the field", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1671,7 +1755,7 @@ for (const command of ["ls-remote", "clone", "push"] as const) {
       assert.equal(connections, seen + 1, "another command started");
     }
 
-    if (before[0]?.kind === "fetch-checkout") taskId = before[0].taskId;
+    if (before[0]?.kind === "fetch-checkout" && "taskId" in before[0]) taskId = before[0].taskId;
     assert.ok(taskId);
     await rm(join(bin, "git"));
     const pushes = join(source, "pushes");

@@ -1,11 +1,12 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
-import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
+import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
+import type { OperationRepositories } from "./commands/operation.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
@@ -31,15 +32,19 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       probe.result.failures.length === 0;
   }
   return {
-    status: (): Status => ({
-      goals: record.goalStatuses(), tasks: record.taskStatuses().map(task => {
-        const push = record.pushStatus(task.id);
-        const pullRequest = record.pullRequestStatus(task.id);
-        return { ...task, ...(push && { push }), ...(pullRequest && { pullRequest }) };
-      }), agents: record.agentStatuses(),
-      keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
-    }),
-    listGoals({ agentId, launchNumber }: LaunchIdentity, includeOperationDefinitions = false) {
+    status: (): Status => {
+      const operations = record.operationStatuses();
+      return {
+        ...(operations.length && { operations }),
+        goals: record.goalStatuses(), tasks: record.taskStatuses().map(task => {
+          const push = record.pushStatus(task.id);
+          const pullRequest = record.pullRequestStatus(task.id);
+          return { ...task, ...(push && { push }), ...(pullRequest && { pullRequest }) };
+        }), agents: record.agentStatuses(),
+        keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
+      };
+    },
+    listGoals({ agentId, launchNumber }: LaunchIdentity, includeOperationDefinitions = false, includeOperations = false) {
       const agent = record.agent(agentId);
       if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
       if (agent.roleKind !== "chief") return reject("invalid-message");
@@ -47,6 +52,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       const tooLarge = () => Buffer.byteLength(JSON.stringify(reply)) > maxFrameBytes;
       // Previous-release extensions validate the reply without this field.
       if (includeOperationDefinitions) reply.operationDefinitions = [];
+      if (includeOperations) reply.operations = [];
       for (const [name, role] of options.roles) {
         if (role.kind && role.kind !== "specialist") continue;
         reply.roles.push(name);
@@ -64,6 +70,12 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
           ...(pullRequest && { pullRequest: { state: pullRequest.state, ...(url !== undefined && { url }),
             ...("forgeGate" in pullRequest && { forgeGate: pullRequest.forgeGate }) } }) } });
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
+      }
+      if (reply.operations) {
+        for (const { nonApplicableGates: _, ...operation } of record.operationStatuses()) {
+          reply.operations.push(operation);
+          if (tooLarge()) { reply.operations.pop(); reply.truncated = true; break; }
+        }
       }
       if (reply.operationDefinitions) {
         for (const definition of options.operationDefinitions ?? []) {
@@ -101,8 +113,17 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     checkoutFinished: (id: string, result: CheckoutResult) => record.transaction(tx => checkoutFinished(tx, id, result, options)),
     reportOutcome: (identity: LaunchIdentity, input: ReportOutcome) =>
       record.transaction(tx => reportOutcome(tx, identity, input, options)),
-    applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: Awaited<ReturnType<Git["identify"]>>) =>
-      record.transaction(tx => applyReport(tx, identity, input, options, identified)),
+    needsOperationIdentification: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "start-operation" }>) =>
+      record.transaction(tx => ok(launchesAllowed() && tx.agent(agentId)?.launchNumber === launchNumber &&
+        input.sequence > (tx.lastAppliedReport(agentId) ?? 0) &&
+        (options.operationDefinitions?.some(definition => definition.name === input.definition) ?? false))).value,
+    applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: Awaited<ReturnType<Git["identify"]>> | OperationRepositories) =>
+      record.transaction(tx => applyReport(tx, identity, input, options, identified, launchesAllowed())),
+    operationReceiptFile(result: Extract<OperationStarted, { nonApplicableGatesFile: string }>) {
+      const operation = record.operation(result.operationId);
+      if (!operation || operation.goalId !== result.goalId) throw new Error("Operation receipt missing its recorded Gate names");
+      return { name: result.nonApplicableGatesFile, text: JSON.stringify(operation.nonApplicableGates, null, 2) };
+    },
     copyCommitFinished: (id: string, result: CopyCommitResult) =>
       record.transaction(tx => copyCommitFinished(tx, id, result, options)),
     branchDelivered: (id: string, result: BranchDelivery | { error: string }) =>

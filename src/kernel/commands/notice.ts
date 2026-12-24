@@ -1,4 +1,4 @@
-import { messages, validate, version } from "../../protocol/index.ts";
+import { encode, maxFrameBytes, messages, validate, version } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 
@@ -27,4 +27,16 @@ export function requestSupervisorNotice(tx: Tx, goal: { id: string; taskId: stri
   tx.requestMessage(supervisor?.agentId ?? null, validate(messages.notice, {
     version, kind: "notice", id: options.newId(), goalId: goal.id, taskId: goal.taskId, text,
   }));
+}
+
+export function requestOperationNotice(tx: Tx, work: { goalId: string; operationId: string }, text: string, options: KernelOptions) {
+  const chief = tx.chief();
+  const message = { version, kind: "operation-notice", id: options.newId(), ...work, text } as const;
+  if (Buffer.byteLength(encode(message)) - 1 <= maxFrameBytes) {
+    tx.requestMessage(chief?.agentId ?? null, validate(messages.operationNotice, message));
+  } else {
+    const file = `operation-notice-${message.id}.txt`;
+    tx.requestMessage(chief?.agentId ?? null, validate(messages.operationNotice, { ...message, file, text: "Read the attached Operation notice." }),
+      { name: file, text });
+  }
 }

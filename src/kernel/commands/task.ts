@@ -4,7 +4,7 @@ import type { CheckoutError, CreateGoalRequest, SendBackTask } from "../../proto
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
-import { requestChiefNotice } from "./notice.ts";
+import { requestChiefNotice, requestOperationNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
@@ -28,7 +28,7 @@ function validBranch(branch: string) {
     branch.split("/").every(part => part && !part.startsWith(".") && !part.endsWith(".lock"));
 }
 
-function deliveryKind(repository: string | null, keepLocal: boolean | undefined, options: KernelOptions) {
+export function deliveryKind(repository: string | null, keepLocal: boolean | undefined, options: KernelOptions) {
   if (!repository || keepLocal) return "local";
   const host = (/^(?:https?|ssh|git):\/\//i.test(repository) ? URL.parse(repository)?.hostname
     : /^(?:[^/@:\s]+@)?([\w.-]+):(?!(?:\/\/|:))/.exec(repository)?.[1])?.toLowerCase().replace(/\.$/, "");
@@ -58,7 +58,7 @@ export function createGoal(tx: Tx, input: CreateGoal, options: KernelOptions) {
   const taskId = options.newId();
   const delivery = deliveryKind(identity, repository?.keepLocal, options);
   if (repository && delivery === "github") {
-    const ids = [goalId, taskId, ...tx.goalAndTaskIds(), ...tx.attemptAndAgentIds()];
+    const ids = [goalId, taskId, ...tx.goalWorkIds(), ...tx.attemptAndAgentIds()];
     if (mentionsInternalReference(title, ids)) return reject("invalid-title");
     if (mentionsInternalReference(repository.branch, ids)) return reject("invalid-branch");
   }
@@ -99,9 +99,37 @@ function recordCheckoutFailure(tx: Tx, taskId: string, error: CheckoutError, opt
   requestChiefNotice(tx, taskId, `Task failed before starting: ${error}.`, options);
 }
 
+function validCheckout(work: { repository: string | null; startCommit: string | null }, result: Exclude<CheckoutResult, { error: CheckoutError }>) {
+  return !!result.repository && (work.repository === null || work.repository === result.repository) &&
+    result.gitDir.startsWith("/") && !!result.baseBranch && exactCommit.test(result.startCommit) &&
+    (work.startCommit === null || work.startCommit === result.startCommit) &&
+    (result.userCheckout === undefined || result.userCheckout.startsWith("/"));
+}
+
+function operationCheckoutFinished(tx: Tx, id: string, workRepositoryId: number, result: CheckoutResult,
+  previous: unknown, options: KernelOptions) {
+  if (previous !== null) return isDeepStrictEqual(previous, result) ? ok(undefined) : reject("invalid-message");
+  const work = tx.workRepositoryById(workRepositoryId);
+  const owner = tx.operationRepositoryOwner(workRepositoryId);
+  if (!work || !owner) return reject("invalid-message");
+  const at = options.clock.now();
+  if ("error" in result) {
+    tx.appendEvent({ kind: "checkout-failed", workRepositoryId, error: result.error, at });
+    const { address, ...operation } = owner;
+    requestOperationNotice(tx, operation, `Checkout failed for ${JSON.stringify(address)}: ${result.error}.`, options);
+  } else {
+    if (!validCheckout(work, result)) return reject("invalid-message");
+    tx.setWorkCheckout(workRepositoryId, result);
+    tx.appendEvent({ kind: "checkout-fetched", workRepositoryId, at });
+  }
+  tx.finishGit(id, result);
+  return ok(undefined);
+}
+
 export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "fetch-checkout") return reject("invalid-message");
+  if ("workRepositoryId" in effect.request) return operationCheckoutFinished(tx, id, effect.request.workRepositoryId, result, effect.result, options);
   const { taskId } = effect.request;
   const previous = effect.result;
   const task = tx.task(taskId);
@@ -113,16 +141,13 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
     tx.finishTask(taskId, "failed");
     recordCheckoutFailure(tx, taskId, result.error, options);
   } else {
-    if (!result.repository || (work.repository !== null && result.repository !== work.repository) ||
-      !result.gitDir.startsWith("/") || !result.baseBranch || !exactCommit.test(result.startCommit) ||
-      (work.startCommit !== null && work.startCommit !== result.startCommit) ||
-      (result.userCheckout !== undefined && !result.userCheckout.startsWith("/"))) return reject("invalid-message");
+    if (!validCheckout(work, result)) return reject("invalid-message");
     if (previous) return "repository" in previous && previous.repository === result.repository &&
       previous.gitDir === result.gitDir && previous.userCheckout === result.userCheckout &&
       previous.baseBranch === result.baseBranch && previous.startCommit === result.startCommit &&
       isDeepStrictEqual(previous.identity, result.identity) ? ok(undefined) : reject("invalid-message");
     tx.finishGit(id, result);
-    tx.setCheckout(taskId, result);
+    tx.setWorkCheckout(work.id, result);
     tx.appendEvent({ kind: "checkout-fetched", taskId, at: options.clock.now() });
   }
   return ok(undefined);

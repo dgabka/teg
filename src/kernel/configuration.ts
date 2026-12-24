@@ -1,7 +1,8 @@
 import { Type } from "@sinclair/typebox";
 import type { Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
-import { commandGate, messages, modelCombination, operationDefinitionSummary, roleKind, verdictGateSummary } from "../protocol/index.ts";
+import { messages, modelCombination, operationDefinition, roleKind } from "../protocol/index.ts";
+export type { OperationDefinition } from "../protocol/index.ts";
 
 const exact = { additionalProperties: false };
 const { extensions, mcpServers, confinement } = messages.launchSpec.properties;
@@ -13,10 +14,7 @@ const forge = Type.Object({
 }, exact);
 export const forgeGateDefaults = { firstResultTimeoutMs: 600_000, completionTimeoutMs: 7_200_000 };
 const timeout = Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
-const verdictGate = Type.Object({ ...verdictGateSummary.properties, instructions: path }, exact);
-const gate = Type.Union([verdictGate, commandGate]);
-const operationDefinition = Type.Object({ ...operationDefinitionSummary.properties, gates: Type.Array(gate) }, exact);
-export type OperationDefinition = Static<typeof operationDefinition>;
+const gate = operationDefinition.properties.gates.items;
 
 const configuration = Type.Object({
   checkouts: Type.Array(path),

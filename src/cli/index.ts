@@ -18,11 +18,23 @@ async function request<T extends TSchema>(command: object, schema: T, limit?: nu
   } finally { socket.destroy(); }
 }
 
-function printStatus({ goals, tasks, agents, keptWorkspaces, probe }: Status) {
+function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }: Status) {
   console.log("Goals:");
   for (const goal of goals) {
     console.log(`  ${goal.id}: ${goal.state} | Title: ${goal.title} | Task: ${goal.taskId} | Result commit: ${goal.resultCommit ?? "—"} | Branch: ${goal.delivery?.branch ?? "—"} | Teg checkout: ${goal.delivery?.checkout ?? "—"}`);
     if (goal.deliveryError !== undefined) console.log(`    Branch delivery failed: ${JSON.stringify(goal.deliveryError)} | retry scheduled`);
+  }
+  if (operations?.length) {
+    console.log("Operations:");
+    for (const operation of operations) {
+      console.log(`  ${operation.id}: ${operation.state} | Goal: ${operation.goalId} | Title: ${operation.title} | Definition: ${operation.definition} | Director: ${operation.directorId}`);
+      for (const repository of operation.repositories) {
+        const checkout = repository.checkoutError ? `Checkout failed: ${repository.checkoutError}`
+          : repository.startCommit ? `${repository.baseBranch} at ${repository.startCommit}` : "Checkout pending";
+        console.log(`    Repository: ${JSON.stringify(repository.address)} | ${repository.deliveryKind} | ${checkout}`);
+      }
+      for (const gate of operation.nonApplicableGates) console.log(`    Command Gate does not apply: ${JSON.stringify(gate)}`);
+    }
   }
   console.log("Tasks:");
   for (const task of tasks) {

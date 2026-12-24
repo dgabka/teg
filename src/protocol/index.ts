@@ -64,8 +64,9 @@ const receipt = { version: Type.Literal(version), kind: Type.Literal("report-rec
 const goalIds = Type.Object({ goalId: id, taskId: id }, exact);
 const goalFields = { title: Type.String(), role: id, instructions: Type.String() };
 const repositoryFields = { address: Type.String({ pattern: "^[^\\u0000]+$" }), branch: Type.String() };
+const chiefRepositoryAddress = Type.String({ pattern: "^(?:/|[^/\\u0000]+:)[^\\u0000]+$" });
 export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(Type.Object({
-  ...repositoryFields, address: Type.String({ pattern: "^(?:/|[^/\\u0000]+:)[^\\u0000]+$" }),
+  ...repositoryFields, address: chiefRepositoryAddress,
   keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
 const nonblank = Type.String({ pattern: "\\S" });
@@ -80,6 +81,26 @@ export const operationDefinitionSummary = Type.Object({
   staffing: Type.Record(Type.String({ pattern: "^[\\s\\S]*$" }), positiveLimit, exact),
   gates: Type.Array(Type.Union([verdictGateSummary, commandGate])),
   reviewCycleLimit: positiveLimit,
+}, exact);
+export const operationDefinition = Type.Object({ ...operationDefinitionSummary.properties,
+  gates: Type.Array(Type.Union([Type.Object({ ...verdictGateSummary.properties, instructions: repositoryFields.address }, exact), commandGate])),
+}, exact);
+export type OperationDefinition = Static<typeof operationDefinition>;
+export const startOperation = Type.Object({ title: Type.String(), instructions: Type.String(), definition: nonblank,
+  repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact), { minItems: 1 }),
+}, exact);
+export const escalateOperation = Type.Object({ operationId: id, text: nonblank }, exact);
+const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
+const operationStarted = Type.Union([
+  Type.Object({ goalId: id, operationId: id, nonApplicableGates: Type.Array(nonblank) }, exact),
+  Type.Object({ goalId: id, operationId: id, nonApplicableGateCount: positiveLimit, nonApplicableGatesFile: attachmentName }, exact),
+]);
+export type OperationStarted = Static<typeof operationStarted>;
+const operationOverview = Type.Object({
+  id, goalId: id, title: Type.String(), definition: nonblank, directorId: id, state: Type.Literal("planning"),
+  repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, baseBranch: Type.Union([Type.String(), Type.Null()]),
+    startCommit: Type.Union([commitId, Type.Null()]), deliveryKind: Type.Union([Type.Literal("local"), Type.Literal("github")]),
+    checkoutError: Type.Optional(checkoutError) }, exact)),
 }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const rerunFailedCI = Type.Object({ taskId: id }, exact);
@@ -107,6 +128,10 @@ const baseMessages = {
   chiefCreateGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
     sequence, ...chiefGoal.properties,
   }, exact),
+  chiefStartOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("start-operation"),
+    sequence, ...startOperation.properties }, exact),
+  directorEscalateOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("escalate-operation"),
+    sequence, ...escalateOperation.properties }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
     sequence, ...sendBackTask.properties }, exact),
   chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
@@ -125,6 +150,7 @@ const baseMessages = {
       delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
       deliveryError: Type.Optional(Type.String()),
     }, exact)),
+    operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank) }, exact))),
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState,
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
@@ -193,13 +219,17 @@ const baseMessages = {
     version: Type.Literal(version), kind: Type.Literal("notice"), id, ...goalIds.properties,
     text: Type.String({ minLength: 1, maxLength: maxFrameBytes }),
   }, exact),
+  operationMessage: Type.Object({ version: Type.Literal(version), kind: Type.Literal("operation-message"), id, goalId: id,
+    operationId: id, text: nonblank, file: Type.Optional(attachmentName) }, exact),
+  operationNotice: Type.Object({ version: Type.Literal(version), kind: Type.Literal("operation-notice"), id, goalId: id,
+    operationId: id, text: nonblank, file: Type.Optional(attachmentName) }, exact),
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
   agentSettled: Type.Object({ ...launch("agent-settled"), sequence, lastMessageId: Type.Union([id, Type.Null()]),
     error: Type.Boolean(), contextFull: Type.Optional(Type.Literal(true)) }, exact),
   reportReceipt: Type.Union([
-    Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(goalIds) }, exact),
+    Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(Type.Union([goalIds, operationStarted])) }, exact),
     Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
   ]),
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
@@ -216,10 +246,11 @@ const chiefPullRequest = Type.Object({
 export const messages = {
   ...baseMessages,
   listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals"),
-    includeOperationDefinitions: Type.Optional(Type.Boolean()) }, exact),
+    includeOperationDefinitions: Type.Optional(Type.Boolean()), includeOperations: Type.Optional(Type.Boolean()) }, exact),
   goalsReply: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goals-reply"),
     roles: Type.Array(Type.String()), truncated: Type.Boolean(),
     operationDefinitions: Type.Optional(Type.Array(operationDefinitionSummary)),
+    operations: Type.Optional(Type.Array(operationOverview)),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
       task: Type.Object({ ...chiefTaskStatus, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),
@@ -238,10 +269,11 @@ export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" 
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
 export const agentDelivery = Type.Union([
-  messages.taskMessage, messages.notice, messages.reportReceipt, messages.goalsReply, messages.rejection,
+  messages.taskMessage, messages.notice, messages.operationMessage, messages.operationNotice, messages.reportReceipt, messages.goalsReply, messages.rejection,
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
+  messages.chiefStartOperation, messages.directorEscalateOperation,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
@@ -251,6 +283,7 @@ export type JournalReport = Static<typeof journalReport>;
 export type ReportReceipt = Static<typeof messages.reportReceipt>;
 export type TaskMessage = Static<typeof messages.taskMessage>;
 export type Notice = Static<typeof messages.notice>;
+export type OperationMessage = Static<typeof messages.operationMessage> | Static<typeof messages.operationNotice>;
 export type LaunchSpec = Omit<Static<typeof messages.launchSpec>, "kind" | "version">;
 export type Hello = Static<typeof messages.hello>;
 export type RejectionReason = Static<typeof messages.rejection>["reason"];
