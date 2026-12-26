@@ -73,14 +73,17 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
 const nonblank = Type.String({ pattern: "\\S" });
 const positiveLimit = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 export const verdictGateSummary = Type.Object({ kind: Type.Literal("verdict"), name: nonblank, role: id }, exact);
-export const commandGate = Type.Object({ kind: Type.Literal("command"), name: nonblank,
+const commandGateSummary = Type.Object({ kind: Type.Literal("command"), name: nonblank,
   command: Type.String({ pattern: "^(?=[^\\u0000]*\\S)[^\\u0000]+$" }),
   repository: Type.Optional(repositoryFields.address),
+}, exact);
+export const commandGate = Type.Object({ ...commandGateSummary.properties,
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 2_147_483_647 })),
 }, exact);
 export const operationDefinitionSummary = Type.Object({
   name: nonblank, director: id, planner: id,
   staffing: Type.Record(Type.String({ pattern: "^[\\s\\S]*$" }), positiveLimit, exact),
-  gates: Type.Array(Type.Union([verdictGateSummary, commandGate])),
+  gates: Type.Array(Type.Union([verdictGateSummary, commandGateSummary])),
   reviewCycleLimit: positiveLimit,
 }, exact);
 export const operationDefinition = Type.Object({ ...operationDefinitionSummary.properties,
@@ -120,6 +123,21 @@ const operationOverview = Type.Object({
   repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, baseBranch: Type.Union([Type.String(), Type.Null()]),
     startCommit: Type.Union([commitId, Type.Null()]), deliveryKind: Type.Union([Type.Literal("local"), Type.Literal("github")]),
     checkoutError: Type.Optional(checkoutError) }, exact)),
+}, exact);
+const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
+  state: Type.Union([Type.Literal("pending"), Type.Literal("reached"), Type.Literal("passed")]),
+  bases: Type.Optional(Type.Array(Type.Object({ repository: repositoryFields.address, base: commitId }, exact))),
+  round: Type.Optional(Type.Object({ number: positiveLimit,
+    state: Type.Union([Type.Literal("running"), Type.Literal("passed"), Type.Literal("failed")]),
+    heads: Type.Array(Type.Object({ repository: repositoryFields.address, commit: commitId }, exact)),
+    waitingForVerdicts: Type.Array(nonblank),
+    unresolvedRepositories: Type.Array(nonblank),
+    runs: Type.Array(Type.Object({ gate: nonblank, repository: repositoryFields.address, commit: commitId,
+      evidence: Type.Optional(Type.Object({ at: Type.Integer(), result: Type.Union([
+        Type.Object({ exitCode: Type.Integer() }, exact), Type.Object({ timedOut: Type.Literal(true) }, exact),
+      ]) }, exact)),
+    }, exact)),
+  }, exact)),
 }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const rerunFailedCI = Type.Object({ taskId: id }, exact);
@@ -173,7 +191,8 @@ const baseMessages = {
       deliveryError: Type.Optional(Type.String()),
     }, exact)),
     operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank),
-      milestones: Type.Optional(Type.Array(Type.Object({ position: positiveLimit, name: nonblank }, exact))),
+      state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering")]),
+      milestones: Type.Optional(Type.Array(milestoneStatus)),
     }, exact))),
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState, operationId: Type.Optional(id),

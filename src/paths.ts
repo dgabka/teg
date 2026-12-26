@@ -60,6 +60,8 @@ export const extensionRuntimePaths = [
   join(tegInstallation, "node_modules/@sinclair/typebox"),
 ];
 
+export const gateCopyPrefix = () => join(tmpdir(), "teg-gate-copy-");
+
 export const startupProbePrefix = () => join(tmpdir(), "teg-probe-");
 
 export function startupProbePaths(root: string) {

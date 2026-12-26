@@ -1,8 +1,9 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CheckoutResult, CommandGateResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
+import { commandGateFinished } from "./commands/command-gate.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
@@ -74,21 +75,26 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
       }
       if (reply.operations) {
-        for (const { nonApplicableGates: _, milestones: _milestones, ...operation } of record.operationStatuses()) {
+        for (const { nonApplicableGates: _, milestones: _milestones, state, ...operation } of record.operationStatuses()) {
+          // Older extensions only understand the planning/running projection.
+          const legacyState = state === "planning" ? "planning" : "running";
           const taskCounts = { pending: 0, ready: 0, assigned: 0, done: 0, failed: 0 };
-          if (operation.state === "running") {
+          if (legacyState === "running") {
             for (const task of tasks.values()) {
               if (task.operationId === operation.id && task.planTask && task.state !== "cancelled") taskCounts[task.state]++;
             }
           }
-          reply.operations.push({ ...operation, ...(operation.state === "running" && { taskCounts }) });
+          reply.operations.push({ ...operation, state: legacyState, ...(legacyState === "running" && { taskCounts }) });
           if (tooLarge()) { reply.operations.pop(); reply.truncated = true; break; }
         }
       }
       if (reply.operationDefinitions) {
         for (const definition of options.operationDefinitions ?? []) {
           reply.operationDefinitions.push({ ...definition, gates: definition.gates.map(gate => {
-            if (gate.kind === "command") return gate;
+            if (gate.kind === "command") {
+              const { timeoutMs: _, ...summary } = gate;
+              return summary;
+            }
             const { name, kind, role } = gate;
             return { name, kind, role };
           }) });
@@ -132,6 +138,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       if (!operation || operation.goalId !== result.goalId) throw new Error("Operation receipt missing its recorded Gate names");
       return { name: result.nonApplicableGatesFile, text: JSON.stringify(operation.nonApplicableGates, null, 2) };
     },
+    commandGateFinished: (id: string, commit: string, result: CommandGateResult) =>
+      record.transaction(tx => commandGateFinished(tx, id, commit, result, options)),
     copyCommitFinished: (id: string, result: CopyCommitResult) =>
       record.transaction(tx => copyCommitFinished(tx, id, result, options)),
     branchDelivered: (id: string, result: BranchDelivery | { error: string }) =>

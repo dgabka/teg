@@ -9,7 +9,7 @@ export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalRepo
   const operation = tx.operation(operationId);
   if (operation?.directorId !== directorId) return reject("invalid-message");
   const current = tx.currentMilestone(operationId);
-  if (operation.state !== "running" || !current) return reject("invalid-plan", "The Operation has no open segment.");
+  if ((operation.state !== "running" && operation.state !== "verifying") || !current) return reject("invalid-plan", "The Operation has no open segment.");
   const accepted = tx.latestPlan(operationId)!;
   if (accepted.version !== planVersion) return reject("plan-version-mismatch");
   const { segments } = accepted.plan;

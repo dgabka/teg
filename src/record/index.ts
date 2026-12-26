@@ -40,6 +40,7 @@ import { plans } from "./migrations/034-plans.ts";
 import { acceptPlans } from "./migrations/035-accept-plans.ts";
 import { planExecution } from "./migrations/036-plan-execution.ts";
 import { planAmendments } from "./migrations/037-plan-amendments.ts";
+import { commandGates } from "./migrations/038-command-gates.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -86,7 +87,7 @@ type AgentMessage = TaskMessage | Notice | OperationMessage;
 export type AgentFile = { name: string; text: string };
 export type ForgeMessageFiles = { failureId: string; logs: { name: string; jobId: number }[]; report?: { name: string; text: string } };
 export type SendMessageEffect = { kind: "send-message"; id: string; agentId: string | null; message: AgentMessage;
-  forgeFiles?: ForgeMessageFiles; attachment?: AgentFile };
+  forgeFiles?: ForgeMessageFiles; attachment?: AgentFile; attachments?: AgentFile[] };
 // Effects from Records predating Goals lack the resolved repository.
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string } & (
   { taskId: string; source: string; repository?: string } | { workRepositoryId: number });
@@ -134,14 +135,20 @@ type StopPhase = "closing" | "disconnecting" | "stopped";
 type Retirement = { agentId: string; goalId: string; blockClosed: 0 | 1; finished: 0 | 1 };
 type Goal = { id: string; taskId: string | null; title: string; state: Status["goals"][number]["state"] };
 type OperationStatus = NonNullable<Status["operations"]>[number];
+type Milestone = NonNullable<OperationStatus["milestones"]>[number];
+type GateRound = NonNullable<Milestone["round"]>;
+export type CommandGateEffect = { kind: "run-command-gate"; id: string; operationId: string; position: number; round: number;
+  gate: string; repository: string; commit: string; command: string; timeoutMs: number };
+export type CommandGateResult = ({ exitCode: number } | { timedOut: true }) & { tail: string };
+type CommandGateEvidence = { at: number; result: CommandGateResult };
 type Operation = Pick<OperationStatus, "id" | "goalId" | "directorId" | "state" | "nonApplicableGates"> & {
-  definition: OperationDefinition; instructions: string;
+  definition: OperationDefinition; instructions: string; gateRepositories: Record<string, string>;
 };
 type Event = { at: number } & (
   | (LaunchIdentity & { kind: "agent-launch" | "block-created" | "agent-idle" | "agent-working" |
     "agent-settled" | "agent-stop-requested" | "agent-stop-block-closed" | "agent-stopped" })
   | { kind: "task-created" | "goal-created" | "checkout-fetched"; taskId: string }
-  | { kind: "goal-ready" | "goal-accepted" | "operation-started"; goalId: string }
+  | { kind: "goal-ready" | "goal-accepted" | "operation-started" | "gate-round-started" | "command-gate-finished" | "gate-round-finished"; goalId: string }
   | { kind: "operation-escalated" | "plan-amended"; goalId: string; agentId: string }
   | { kind: "checkout-fetched"; workRepositoryId: number }
   | ({ kind: "checkout-failed"; error: CheckoutError } & ({ taskId: string } | { workRepositoryId: number }))
@@ -228,14 +235,19 @@ export function openRecord(path: string) {
   const workRepositoryById = (id: number) => readWorkRepository("id", id);
   const taskWorkRepository = (task: Task) => task.workRepositoryId === undefined
     ? workRepository(task.id) : workRepositoryById(task.workRepositoryId);
-  function operation(id: string) {
-    const row = db.prepare(`SELECT id, goal_id AS goalId, director_id AS directorId, state, definition, instructions,
-      non_applicable_gates FROM operations WHERE id = ?`).get(id) as
-      (Omit<Operation, "definition" | "nonApplicableGates"> & { definition: string; non_applicable_gates: string }) | undefined;
+  // Verification and delivery are derived from the accepted Plan's first unpassed Milestone.
+  const operationState = `CASE WHEN o.state = 'planning' THEN 'planning' ELSE COALESCE(
+    (SELECT CASE m.state WHEN 'reached' THEN 'verifying' ELSE 'running' END FROM milestones m
+     WHERE m.operation_id = o.id AND m.state <> 'passed' ORDER BY m.position LIMIT 1), 'delivering') END`;
+  function operation(id: string): Operation | undefined {
+    const row = db.prepare(`SELECT id, goal_id AS goalId, director_id AS directorId, ${operationState} AS state, definition, instructions,
+      non_applicable_gates, gate_repositories FROM operations o WHERE id = ?`).get(id) as
+      (Omit<Operation, "definition" | "nonApplicableGates" | "gateRepositories"> &
+        { definition: string; non_applicable_gates: string; gate_repositories: string }) | undefined;
     if (row) {
-      const { definition, non_applicable_gates, ...data } = row;
+      const { definition, non_applicable_gates, gate_repositories, ...data } = row;
       return { ...data, definition: JSON.parse(definition) as OperationDefinition,
-        nonApplicableGates: JSON.parse(non_applicable_gates) as string[] };
+        nonApplicableGates: JSON.parse(non_applicable_gates) as string[], gateRepositories: JSON.parse(gate_repositories) as Record<string, string> };
     }
   }
   function operationWorkRepositories(operationId: string) {
@@ -250,16 +262,43 @@ export function openRecord(path: string) {
     if (row) return { ...row, plan: JSON.parse(row.plan) as Plan };
   }
   const latestPlan = (operationId: string) => planVersion(operationId);
+  function gateEffectRow(row: { request: string; evidence: string | null }) {
+    return { request: JSON.parse(row.request) as CommandGateEffect,
+      evidence: row.evidence === null ? null : JSON.parse(row.evidence) as CommandGateEvidence };
+  }
+  function gateRuns(operationId: string, position: number, number: number) {
+    return (db.prepare(`SELECT request, evidence FROM command_gate_effects WHERE operation_id = ? AND position = ? AND round = ? ORDER BY rowid`)
+      .all(operationId, position, number) as { request: string; evidence: string | null }[]).map(gateEffectRow);
+  }
+  function latestGateRound(operationId: string, position: number) {
+    const row = db.prepare(`SELECT number, state, heads, waiting_for_verdicts, unresolved_repositories FROM gate_rounds WHERE operation_id = ? AND position = ?
+      ORDER BY number DESC LIMIT 1`).get(operationId, position) as
+      { number: number; state: GateRound["state"]; heads: string; waiting_for_verdicts: string; unresolved_repositories: string } | undefined;
+    if (row) return { number: row.number, state: row.state, heads: JSON.parse(row.heads) as GateRound["heads"],
+      waitingForVerdicts: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[] };
+  }
+  function milestoneRow({ bases, ...row }: { position: number; name: string; state: Milestone["state"]; bases: string | null }) {
+    return { ...row, ...(bases !== null && { bases: JSON.parse(bases) as NonNullable<Milestone["bases"]> }) };
+  }
   function operationStatuses(): OperationStatus[] {
-    return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
+    return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, ${operationState} AS state,
       json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
       FROM operations o JOIN goals g ON g.id = o.goal_id ORDER BY o.rowid`).all() as
       (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones"> &
         { non_applicable_gates: string; planVersion: number | null })[])
       .map(({ non_applicable_gates, planVersion, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
         ...(planVersion !== null && { planVersion, milestones: (db.prepare(
-          "SELECT position, name FROM milestones WHERE operation_id = ? ORDER BY position").all(row.id) as { position: number; name: string }[])
-          .map(({ position, name }) => ({ position, name })) }),
+          "SELECT position, name, state, bases FROM milestones WHERE operation_id = ? ORDER BY position")
+          .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(milestone => {
+          const round = latestGateRound(row.id, milestone.position);
+          if (!round) return milestone;
+          const runs = gateRuns(row.id, milestone.position, round.number).map(({ request: { gate, repository, commit }, evidence }) => {
+            if (!evidence) return { gate, repository, commit };
+            const { tail: _, ...result } = evidence.result;
+            return { gate, repository, commit, evidence: { at: evidence.at, result } };
+          });
+          return { ...milestone, round: { ...round, runs } };
+        }) }),
         repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
           w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
           LEFT JOIN events e ON e.work_repository_id = w.id AND e.kind = 'checkout-failed'
@@ -455,10 +494,10 @@ export function openRecord(path: string) {
     setResultCommit(workRepositoryId: number, commit: string) {
       db.prepare("UPDATE work_repositories SET result_commit = ? WHERE id = ?").run(commit, workRepositoryId);
     },
-    requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles | AgentFile) {
+    requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles | AgentFile | AgentFile[]) {
       db.prepare("INSERT INTO messages (id, agent_id, message, forge_files, attachment) VALUES (?, ?, ?, ?, ?)")
         .run(message.id, agentId, JSON.stringify(message), files && "logs" in files ? JSON.stringify(files) : null,
-          files && "name" in files ? JSON.stringify(files) : null);
+          files && !("logs" in files) ? JSON.stringify(files) : null);
     },
     addressChiefNotices(agentId: string) {
       db.prepare("UPDATE messages SET agent_id = ? WHERE agent_id IS NULL").run(agentId);
@@ -509,9 +548,10 @@ export function openRecord(path: string) {
     insertGoal({ id, taskId, title }: Omit<Goal, "state">) {
       db.prepare("INSERT INTO goals (id, task_id, title) VALUES (?, ?, ?)").run(id, taskId, title);
     },
-    insertOperation({ id, goalId, directorId, definition, instructions, nonApplicableGates }: Omit<Operation, "state">) {
-      db.prepare(`INSERT INTO operations (id, goal_id, director_id, definition, instructions, non_applicable_gates) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates));
+    insertOperation({ id, goalId, directorId, definition, instructions, nonApplicableGates, gateRepositories }: Omit<Operation, "state">) {
+      db.prepare(`INSERT INTO operations (id, goal_id, director_id, definition, instructions, non_applicable_gates, gate_repositories)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates), JSON.stringify(gateRepositories));
     },
     goalForTask, goalById, goalForRepository,
     insertPlan(operationId: string, attemptId: string | null, plan: Plan) {
@@ -529,12 +569,52 @@ export function openRecord(path: string) {
       return db.prepare("SELECT id FROM operations WHERE state = 'running' ORDER BY rowid").all().map(row => row.id as string);
     },
     currentMilestone(operationId: string) {
-      return db.prepare("SELECT position, name, state FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1")
-        .get(operationId) as { position: number; name: string; state: "pending" | "reached" } | undefined;
+      const row = db.prepare("SELECT position, name, state, bases FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1")
+        .get(operationId) as Parameters<typeof milestoneRow>[0] | undefined;
+      if (row) return milestoneRow(row);
     },
     reachMilestone(operationId: string, position: number, passed: boolean) {
       db.prepare("UPDATE milestones SET state = ? WHERE operation_id = ? AND position = ? AND state = 'pending'")
         .run(passed ? "passed" : "reached", operationId, position);
+    },
+    milestoneBases(operationId: string, position: number) {
+      // An upgraded segment may already have accepted commits: the first accepted copy supplies its original base.
+      return db.prepare(`SELECT w.repository, COALESCE((SELECT json_extract(e.request, '$.base') FROM git_effects e
+        JOIN tasks t ON e.task_id = t.id WHERE t.operation_id = o.id AND t.milestone_position = ? AND t.work_repository_id = w.id
+          AND json_extract(e.request, '$.kind') = 'copy-commit' AND json_extract(e.result, '$.status') = 'accepted'
+        ORDER BY e.rowid LIMIT 1), w.result_commit) AS base
+        FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id WHERE o.id = ? ORDER BY w.id`)
+        .all(position, operationId) as NonNullable<Milestone["bases"]>;
+    },
+    recordMilestoneBases(operationId: string, position: number, bases: NonNullable<Milestone["bases"]>) {
+      db.prepare("UPDATE milestones SET bases = ? WHERE operation_id = ? AND position = ? AND bases IS NULL")
+        .run(JSON.stringify(bases), operationId, position);
+    },
+    latestGateRound, gateRuns,
+    startGateRound(operationId: string, position: number, heads: GateRound["heads"], verdicts: string[], unresolved: string[]) {
+      return db.prepare(`INSERT INTO gate_rounds (operation_id, position, number, heads, waiting_for_verdicts, unresolved_repositories)
+        SELECT ?, ?, COALESCE(MAX(number), 0) + 1, ?, ?, ? FROM gate_rounds WHERE operation_id = ? AND position = ? RETURNING number`)
+        .get(operationId, position, JSON.stringify(heads), JSON.stringify(verdicts), JSON.stringify(unresolved), operationId, position)!.number as number;
+    },
+    requestCommandGate(effect: CommandGateEffect) {
+      db.prepare("INSERT INTO command_gate_effects (id, operation_id, position, round, request) VALUES (?, ?, ?, ?, ?)")
+        .run(effect.id, effect.operationId, effect.position, effect.round, JSON.stringify(effect));
+    },
+    commandGateEffect(id: string) {
+      const row = db.prepare("SELECT request, evidence FROM command_gate_effects WHERE id = ?")
+        .get(id) as Parameters<typeof gateEffectRow>[0] | undefined;
+      if (row) return gateEffectRow(row);
+    },
+    finishCommandGate(id: string, evidence: CommandGateEvidence) {
+      db.prepare("UPDATE command_gate_effects SET evidence = ? WHERE id = ?").run(JSON.stringify(evidence), id);
+    },
+    finishGateRound(operationId: string, position: number, number: number, passed: boolean) {
+      db.prepare("UPDATE gate_rounds SET state = ? WHERE operation_id = ? AND position = ? AND number = ?")
+        .run(passed ? "passed" : "failed", operationId, position, number);
+    },
+    passVerifiedMilestone(operationId: string, position: number) {
+      db.prepare("UPDATE milestones SET state = 'passed' WHERE operation_id = ? AND position = ? AND state = 'reached'")
+        .run(operationId, position);
     },
     planTasks(operationId: string) {
       return db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND plan_key IS NOT NULL ORDER BY rowid")
@@ -847,7 +927,12 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 36) {
         db.exec(planAmendments);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 37) throw new Error(`Unsupported Record schema: ${version}`);
+      }
+      if (typeof version === "number" && version >= 0 && version <= 37) {
+        db.exec(commandGates);
+        if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
+      }
+      else if (version !== 38) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -858,6 +943,8 @@ export function openRecord(path: string) {
   return {
     agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase, latestPlan, planVersion,
+    repositorySources: () => (db.prepare("SELECT DISTINCT source FROM work_repositories ORDER BY source").all() as { source: string }[])
+      .map(row => row.source),
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as
@@ -989,12 +1076,17 @@ export function openRecord(path: string) {
         }),
       ...db.prepare("SELECT request FROM forge_failures WHERE tails IS NULL ORDER BY rowid")
         .all().map(row => JSON.parse(row.request as string) as FetchForgeLogs),
+      ...db.prepare("SELECT request FROM command_gate_effects WHERE evidence IS NULL ORDER BY rowid")
+        .all().map(row => JSON.parse(row.request as string) as CommandGateEffect),
       ...db.prepare(`SELECT id, agent_id AS agentId, message, forge_files, attachment FROM messages
-        WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid`).all().map(({ id, agentId, message, forge_files, attachment }): SendMessageEffect => ({
-        kind: "send-message", id: id as string, agentId: agentId as string | null, message: JSON.parse(message as string) as AgentMessage,
-        ...(forge_files !== null && { forgeFiles: JSON.parse(forge_files as string) as ForgeMessageFiles }),
-        ...(attachment !== null && { attachment: JSON.parse(attachment as string) as AgentFile }),
-      })),
+        WHERE requested = 1 AND cancelled_at IS NULL ORDER BY rowid`).all().map(({ id, agentId, message, forge_files, attachment }): SendMessageEffect => {
+        const files = attachment === null ? null : JSON.parse(attachment as string) as AgentFile | AgentFile[];
+        return {
+          kind: "send-message", id: id as string, agentId: agentId as string | null, message: JSON.parse(message as string) as AgentMessage,
+          ...(forge_files !== null && { forgeFiles: JSON.parse(forge_files as string) as ForgeMessageFiles }),
+          ...(files && (Array.isArray(files) ? { attachments: files } : { attachment: files })),
+        };
+      }),
     ],
     // Keep the existing event view for Chief-managed Tasks; task-free events expose their owner.
     events: () => db.prepare(`SELECT e.kind, e.agent_id AS agentId, COALESCE(e.task_id, w.task_id, g.task_id) AS taskId,

@@ -40,6 +40,20 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
       for (const milestone of operation.milestones ?? []) {
         console.log(`    Milestone ${milestone.position}: ${JSON.stringify(milestone.name)}`);
         for (const task of operationTasks) if (task.planTask?.milestone === milestone.position) printTask(task, "    ");
+        console.log(`      State: ${milestone.state}`);
+        for (const { repository, base } of milestone.bases ?? []) console.log(`      Base: ${JSON.stringify(repository)} at ${base}`);
+        const { round } = milestone;
+        if (!round) continue;
+        console.log(`      Round ${round.number}: ${round.state}`);
+        for (const { repository, commit } of round.heads) console.log(`        Head: ${JSON.stringify(repository)} at ${commit}`);
+        for (const gate of round.waitingForVerdicts) console.log(`        Verdict Gate ${JSON.stringify(gate)}: waiting`);
+        for (const gate of round.unresolvedRepositories) console.log(`        Command Gate ${JSON.stringify(gate)}: repository identity unavailable`);
+        for (const { gate, repository, commit, evidence } of round.runs) {
+          const result = evidence?.result;
+          const outcome = !result ? "pending" : "timedOut" in result ? "failed (time limit reached)"
+            : result.exitCode === 0 ? "passed" : `failed (exit code ${result.exitCode})`;
+          console.log(`        Command Gate ${JSON.stringify(gate)}: ${outcome} | ${JSON.stringify(repository)} at ${commit}`);
+        }
       }
     }
   }

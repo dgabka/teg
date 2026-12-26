@@ -602,7 +602,7 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
 
 for (const scenario of ["clean", "dirty", "blocked"]) test(scenario === "dirty" ? "an Engineer that leaves an untracked file is not reused" :
   scenario === "blocked" ? "the Director amends a blocked Task and the same Conversation completes it" :
-    "one Engineer completes a two-repository Plan in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
+    "one Engineer completes a two-repository Plan across command Gates in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
   const dirty = scenario === "dirty";
   const rex = await startPrivateRex();
   t.after(() => rex.close());
@@ -614,7 +614,9 @@ for (const scenario of ["clean", "dirty", "blocked"]) test(scenario === "dirty" 
     return bareRepository(root);
   }));
   const [library, consumer] = repositories;
-  const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2, gates: [] };
+  const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2,
+    gates: scenario === "clean" ? [{ kind: "command" as const, name: "Shared API", repository: library.source,
+      command: `IFS= read -r line < api.txt && test "$line" = 'shared API' && test ! -e .git`, timeoutMs: 8_000 }] : [] };
   const segments = [{ milestone: "Library", tasks: [{ key: "library", role: "engineer", repository: library.source,
     instructions: "Write the shared API", dependencies: [] }] }, { tasks: [{ key: "consumer", role: "engineer", repository: consumer.source,
     instructions: "Use the shared API", dependencies: ["library"] }] }];
@@ -697,6 +699,17 @@ for (const scenario of ["clean", "dirty", "blocked"]) test(scenario === "dirty" 
     assert.notEqual(first.attemptId, second.attemptId);
     assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" ? 3 : 2);
     assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" ? 2 : 1);
+    if (scenario === "clean") {
+      await waitFor(() => record.operationStatuses()[0].state === "delivering", "Command Gates did not pass");
+      const milestones = record.operationStatuses()[0].milestones!;
+      assert.deepEqual(milestones.map(milestone => milestone.round?.state), ["passed", "passed"]);
+      assert.deepEqual(milestones.map(milestone => milestone.bases?.find(base => base.repository === library.source)?.base),
+        [library.first, first.resultCommit]);
+      assert.deepEqual(milestones.map(milestone => milestone.round?.runs.map(run => run.commit)), [[first.resultCommit], [first.resultCommit]]);
+      const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+      assert.match(stdout, /Round 1: passed/);
+      assert.match(stdout, /Command Gate "Shared API": passed/);
+    }
     const kept = record.keptWorkspaces();
     if (dirty) {
       assert.equal(kept.length, 1);

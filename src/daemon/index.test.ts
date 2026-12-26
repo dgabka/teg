@@ -210,6 +210,126 @@ test("an overflowing Operation receipt and Director request use complete, replay
   assert.deepEqual(await start(true), receipt);
 });
 
+test("a command Gate leaves the queue free, ignores Workspace refs, and retries unfinished work on restart", { timeout: 15_000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const { source, author, first, push } = await bareRepository(root);
+  const moved = await push("moved");
+  const remote = "git@example.test:owner/project.git";
+  fixtureGit(author, "remote", "add", "origin", remote);
+  const identified = await git.identify(author);
+  assert.deepEqual(identified, { source: author, repository: remote });
+  const { gitDir, kernelDir, workspace } = repositoryPaths(paths.state, remote);
+  const fetched = await git.fetchCheckout({ source, repository: source, gitDir });
+  assert.ok(!("error" in fetched));
+  assert.equal((await git.copyCommit({ id: "seed", gitDir, kernelDir, commit: first, base: first })).status, "accepted");
+  const branch = "teg/test/engineer";
+  await git.createWorkspace({ gitDir, path: workspace("engineer"), branch, commit: first });
+
+  const roles = new Map([["chief", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }],
+    ["engineer", { kind: "specialist" as const, env: {} }]]);
+  const https = "https://example.test/owner/project";
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
+    gates: [{ kind: "command" as const, name: "Exact head", command: "first", repository: https },
+      { kind: "command" as const, name: "Slow check", command: "second", repository: https, timeoutMs: 200 },
+      { kind: "command" as const, name: "Other repository", command: "false", repository: `${https}-other` }] };
+  const clock = fakeClock();
+  const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 600_000 }));
+  const settings = { ...options(paths), roles, clock, operationDefinitions: [definition], modelLogin, host: fakeHost().host };
+  const record = openRecord(paths.record);
+  const kernel = createKernel(record, { ...settings, newId: randomUUID,
+    workspaceDirectory: (_repo, agent) => workspace(agent), agentDirectory: id => join(settings.agentsDirectory, id) });
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const [chief] = record.agentStatuses();
+  const started = kernel.applyReport(chief, { version, kind: "start-operation", sequence: 1, title: "Check the project", instructions: "Prepare a Plan",
+    definition: definition.name, repositories: [{ address: author, keepLocal: true }] }, { repositories: [identified], gateRepositories: {} });
+  assert.ok(started.ok && started.value && "operationId" in started.value);
+  const { operationId } = started.value;
+  const checkout = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
+  assert.ok(kernel.checkoutFinished(checkout.id, { ...fetched, repository: remote, gitDir, startCommit: first, userCheckout: author }).ok);
+  assert.ok(kernel.preparePlanningTasks().ok);
+  const planner = kernel.dispatch(record.readyTasks()[0], []);
+  assert.ok(planner.ok);
+  assert.ok(kernel.applyReport({ agentId: planner.value.agentId, launchNumber: 1 }, { version, kind: "submit-plan", sequence: 1,
+    attemptId: planner.value.id, segments: [{ tasks: [{ key: "review", role: "engineer", instructions: "Review", dependencies: [] }] }] }).ok);
+  const director = record.agent(record.operation(operationId)!.directorId)!;
+  assert.ok(kernel.applyReport(director, { version, kind: "accept-plan", sequence: 1, operationId, planVersion: 1 }).ok);
+  assert.ok(kernel.applyReport(director, { version, kind: "amend-plan", sequence: 2, operationId, planVersion: 1,
+    changes: [{ kind: "cancel-task", key: "review" }] }).ok);
+  record.close();
+
+  const entered = Promise.withResolvers<string>();
+  let aborted = false;
+  const received: string[] = [];
+  const daemon = await startDaemon({ ...settings, sandbox: fakeSandbox(undefined, async ({ path, command, signal }) => {
+    received.push(command);
+    entered.resolve(path);
+    try { await delay(30_000, undefined, { signal }); }
+    catch { aborted = signal.aborted; signal.throwIfAborted(); }
+    finally { await rm(path, { recursive: true, force: true }); }
+    return { exitCode: 0, tail: "" };
+  }) });
+  const socket = createConnection(paths.launcherSocket);
+  try {
+    const path = await entered.promise;
+    fixtureGit(gitDir, "update-ref", `refs/heads/${branch}`, moved);
+    assert.equal(await readFile(join(path, "file.txt"), "utf8"), "first");
+    assert.deepEqual(received, ["first"]);
+    const reader = lines(socket);
+    const { agentId, launchNumber } = daemon.agent(director.agentId)!;
+    socket.write(encode({ agentId, launchNumber, kind: "launch-request", version }));
+    await receive(messages.launchSpec, reader);
+    socket.write(encode({ agentId, launchNumber, kind: "hello", version }));
+    await receive(messages.helloReply, reader);
+    await receive(messages.operationMessage, reader);
+    const before = requests.length;
+    clock.advance(240_000);
+    await daemon.renewModelTokens();
+    assert.equal(requests.length, before + 1);
+    assert.match((await status(paths)).stdout, /Command Gate "Exact head": pending/);
+  } finally { socket.destroy(); await daemon.close(); }
+  assert.equal(aborted, true);
+
+  const retried: { command: string; timeoutMs: number; contents: string }[] = [];
+  const restarted = await startDaemon({ ...settings, sandbox: fakeSandbox(undefined, async ({ path, command, timeoutMs }) => {
+    try { retried.push({ command, timeoutMs, contents: await readFile(join(path, "file.txt"), "utf8") }); }
+    finally { await rm(path, { recursive: true, force: true }); }
+    return command === "first" ? { exitCode: 0, tail: "" } : { timedOut: true, tail: "partial output\n" };
+  }) });
+  const resumed = createConnection(paths.launcherSocket);
+  try {
+    const reader = lines(resumed);
+    const { agentId, launchNumber } = restarted.agent(director.agentId)!;
+    resumed.write(encode({ agentId, launchNumber, kind: "launch-request", version }));
+    const spec = await receive(messages.launchSpec, reader);
+    resumed.write(encode({ agentId, launchNumber, kind: "hello", version }));
+    await receive(messages.helloReply, reader);
+    let notice;
+    while (!notice) {
+      const { value } = await reader.next();
+      assert.ok(value);
+      if (JSON.parse(value).kind === "operation-notice") {
+        const candidate = decode(messages.operationNotice, value);
+        if (candidate.text.startsWith("Command Gate verification failed")) notice = candidate;
+      }
+    }
+    assert.ok(notice.file);
+    const report = await readFile(join(spec.agentDir, notice.file), "utf8");
+    assert.match(report, /"Slow check".*time limit reached/);
+    const output = /Output: (\S+)/.exec(report)![1];
+    assert.equal(await readFile(join(spec.agentDir, output), "utf8"), "partial output\n");
+    assert.deepEqual(retried, [{ command: "first", timeoutMs: 1_800_000, contents: "first" },
+      { command: "second", timeoutMs: 200, contents: "first" }]);
+    const { stdout } = await status(paths);
+    assert.match(stdout, /Command Gate "Exact head": passed/);
+    assert.match(stdout, /Command Gate "Slow check": failed \(time limit reached\)/);
+    assert.match(stdout, /Command Gate does not apply: "Other repository"/);
+  } finally { resumed.destroy(); await restarted.close(); }
+});
+
 test("invalid configuration prevents startup and identifies the field", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -295,6 +415,8 @@ test("invalid Operation definitions prevent startup at the field at fault", asyn
     [{ gates: [{ ...verdict, kind: "forge" }] }, "/gates/0/kind"],
     [{ gates: [{ ...command, command: "" }] }, "/gates/0/command"],
     [{ gates: [{ ...command, command: " \t\n" }] }, "/gates/0/command"],
+    [{ gates: [{ ...command, timeoutMs: 0 }] }, "/gates/0/timeoutMs"],
+    [{ gates: [{ ...command, timeoutMs: 2_147_483_648 }] }, "/gates/0/timeoutMs"],
     [{ gates: [{ ...command, instructions: "role.md" }] }, "/gates/0/instructions"],
     [{ gates: [{ ...verdict, instructions: "missing.md" }] }, "/gates/0/instructions"],
     [{ gates: [{ ...verdict, instructions: "empty.md" }] }, "/gates/0/instructions"],

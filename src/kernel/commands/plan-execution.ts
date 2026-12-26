@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Task, Tx, WorkspaceMove } from "../../record/index.ts";
+import { recordMilestoneBases, verifyMilestone } from "./command-gate.ts";
 import { dispatch } from "./dispatch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -16,12 +17,18 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       const retry = retryAgent(tx, task);
       return retry ? [retry] : [];
     }));
-    for (let milestone = tx.currentMilestone(operationId); milestone?.state === "pending"; milestone = tx.currentMilestone(operationId)) {
+    for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
+      if (milestone.state === "reached") {
+        verifyMilestone(tx, operationId, milestone, options);
+        if (tx.currentMilestone(operationId)?.position === milestone.position) break;
+        continue;
+      }
       const segment = plan.segments[milestone.position - 1].tasks.map(({ key }) => byKey.get(key)!);
       if (segment.every(task => task.state === "done" || task.state === "cancelled")) {
         finishPlanSegment(tx, segment[0], options);
         continue;
       }
+      recordMilestoneBases(tx, operationId, milestone);
       if (segment.some(task => task.state === "assigned" || task.state === "failed")) break;
       const next = segment.find(task => (task.state === "pending" || task.state === "ready") &&
         task.planTask!.dependencies.every(key => byKey.get(key)?.state === "done"));
@@ -103,8 +110,11 @@ export function finishPlanSegment(tx: Tx, task: Task, options: KernelOptions) {
   if (milestone?.state !== "pending" || milestone.position !== task.planTask.milestone ||
     tx.planTasks(task.operationId).some(candidate => candidate.planTask!.milestone === milestone.position &&
       candidate.state !== "done" && candidate.state !== "cancelled")) return;
-  const passed = tx.operation(task.operationId)!.definition.gates.length === 0;
-  tx.reachMilestone(task.operationId, milestone.position, passed);
+  const needsRound = tx.operation(task.operationId)!.definition.gates.length > 0;
+  if (!needsRound) recordMilestoneBases(tx, task.operationId, milestone);
+  tx.reachMilestone(task.operationId, milestone.position, !needsRound);
+  if (needsRound) verifyMilestone(tx, task.operationId, milestone, options);
+  const passed = tx.currentMilestone(task.operationId)?.position !== milestone.position;
   const cancelled = tx.planTasks(task.operationId).some(candidate => candidate.planTask!.milestone === milestone.position && candidate.state === "cancelled");
   requestTaskNotice(tx, task.id, `Milestone ${JSON.stringify(milestone.name)}: all Tasks ${cancelled ? "done or cancelled" : "done"}; ${passed ? "passed" : "waiting for Gates"}.`, options);
 }

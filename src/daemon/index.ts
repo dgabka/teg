@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import type { Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
@@ -11,9 +11,9 @@ import { piModelLogin } from "../adapters/model-login/index.ts";
 import { sandbox } from "../adapters/sandbox/index.ts";
 import { createKernel, minimumValidityMs } from "../kernel/index.ts";
 import type { Forge, Host, Kernel, KernelOptions, Launch, ModelLogin, Sandbox } from "../kernel/index.ts";
-import { agentDirectory, agentsDirectory, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
+import { agentDirectory, agentsDirectory, gateCopyPrefix, piProfileDirectory, programs, repositoryPaths, tegPaths } from "../paths.ts";
 import { openRecord } from "../record/index.ts";
-import type { AgentFile, DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
+import type { AgentFile, CommandGateEffect, DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
 import {
   decodeAgentCommand, encode, lines, maxFrameBytes, maxLaunchFrameBytes, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
@@ -335,6 +335,24 @@ export async function startDaemon(options: DaemonOptions) {
     return kernel.createGoal({ ...input, repository: { branch, startCommit,
       ...("error" in identified ? { source: address, ...identified } : identified) } });
   }
+  let activeGate: Promise<void> | undefined;
+  async function runCommandGate(effect: CommandGateEffect) {
+    const path = await mkdtemp(gateCopyPrefix());
+    try {
+      stop.throwIfAborted();
+      const { kernelDir } = repositoryPaths(options.state, effect.repository);
+      await git.exportCommit({ kernelDir, commit: effect.commit, path });
+    } catch (error) {
+      await rm(path, { recursive: true, force: true });
+      throw error;
+    }
+    const hidden = [options.home, options.state, options.recordPath, ...(configuration.userCheckouts ?? []),
+      ...record.repositorySources().filter(isAbsolute), ...(piProfile ? [piProfile] : [])];
+    const result = await (options.sandbox ?? sandbox).run({ path, hidden, command: effect.command, timeoutMs: effect.timeoutMs, signal: stop });
+    if (stop.aborted) return;
+    const recorded = kernel.commandGateFinished(effect.id, effect.commit, result);
+    if (!recorded.ok) throw new Error(`Command Gate result rejected: ${recorded.reason}`);
+  }
   function runEffects(): Promise<void> {
     if (stop.aborted) return effects;
     effects = effects.then(async () => {
@@ -351,7 +369,20 @@ export async function startDaemon(options: DaemonOptions) {
         }
         kernel.requestIdleStops();
         // Leave launch effects pending if the probe failed, and deliveries pending without a channel.
-        const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
+        const requested = kernel.pendingEffects();
+        if (!activeGate && kernel.launchesAllowed()) {
+          const gate = requested.find(effect => effect.kind === "run-command-gate");
+          if (gate) {
+            // A command must not occupy the ordinary effect queue or overlap another sandbox policy.
+            activeGate = runCommandGate(gate).catch(error => {
+              if (!stop.aborted || error !== stop.reason) crash(error);
+            }).finally(() => {
+              activeGate = undefined;
+              if (!stop.aborted) void runEffects().catch(crash);
+            });
+          }
+        }
+        const pending = requested.filter(effect => effect.kind !== "run-command-gate").filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
           effect.kind === "read-ci" || effect.kind === "rerun-failed-ci" || effect.kind === "fetch-forge-logs" ||
@@ -512,7 +543,7 @@ export async function startDaemon(options: DaemonOptions) {
               if (!connection) continue;
               const { socket, identity } = connection;
               connection.delivery = (async () => {
-                if (effect.forgeFiles || effect.attachment) {
+                if (effect.forgeFiles || effect.attachment || effect.attachments) {
                   const directory = record.agent(agentId)!.spec.agentDir;
                   if (effect.forgeFiles) {
                     const tails = record.forgeLogTails(effect.forgeFiles.failureId);
@@ -520,6 +551,7 @@ export async function startDaemon(options: DaemonOptions) {
                     await writeForgeFiles(directory, effect.forgeFiles, tails);
                   }
                   if (effect.attachment) await writeAgentFile(directory, effect.attachment);
+                  for (const file of effect.attachments ?? []) await writeAgentFile(directory, file);
                   if (listener.deliveryChannel(agentId) !== connection || record.retirement(agentId) ||
                     record.message(effect.id)?.cancelledAt !== null) return;
                 }
@@ -559,6 +591,8 @@ export async function startDaemon(options: DaemonOptions) {
       if (kernel.launchesAllowed() && !kernel.ensureChief(listener.running()).ok) throw new Error("Chief launch rejected");
       await runEffects();
     } catch (error) {
+      stopping.abort();
+      await activeGate;
       await closeSockets();
       throw error;
     }
@@ -603,7 +637,7 @@ export async function startDaemon(options: DaemonOptions) {
         stopping.abort();
         clearInterval(timer);
         try {
-          await effects;
+          await Promise.all([effects, activeGate]);
         } finally {
           try { await closeSockets(); } finally { record.close(); }
         }

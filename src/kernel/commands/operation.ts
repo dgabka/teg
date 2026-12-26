@@ -15,7 +15,7 @@ export type OperationRepositories = {
 };
 
 // Comparison only. Git and the Record still use the address returned by identification.
-function repositoryKey(address: string) {
+export function repositoryKey(address: string) {
   const url = address.includes("://") ? URL.parse(address) : null;
   const scp = !url && !address.startsWith("/") ? /^(?:[^/@:]+@)?(\[[^\]]+\]|[^/:]+):(.+)$/.exec(address) : null;
   const host = url?.hostname || scp?.[1];
@@ -48,7 +48,9 @@ export function startOperation(tx: Tx, input: StartOperation, preflight: Operati
   if (!director.ok) return director;
   const directorId = director.value.agentId;
   tx.insertGoal({ id: goalId, taskId: null, title });
-  tx.insertOperation({ id: operationId, goalId, directorId, instructions, definition, nonApplicableGates });
+  const gateRepositories = Object.fromEntries(definition.gates.flatMap(gate => gate.kind === "command" && gate.repository !== undefined &&
+    Object.hasOwn(preflight.gateRepositories, gate.repository) ? [[gate.repository, preflight.gateRepositories[gate.repository]]] : []));
+  tx.insertOperation({ id: operationId, goalId, directorId, instructions, definition, nonApplicableGates, gateRepositories });
   const at = options.clock.now();
   tx.appendEvent({ kind: "operation-started", goalId, at });
   const text = JSON.stringify({ title, instructions, repositories, definition }, null, 2);
