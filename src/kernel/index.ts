@@ -1,12 +1,13 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
-import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CheckoutResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { preparePlanningTasks } from "./commands/operation.ts";
+import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
 import type { OperationRepositories } from "./commands/operation.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -148,6 +149,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     pullRequestDraftFinished: (id: string, draft: boolean, result: DraftResult) =>
       record.transaction(tx => pullRequestDraftFinished(tx, id, draft, result, options)),
     preparePlanningTasks: () => record.transaction(tx => preparePlanningTasks(tx, options)),
+    dispatchPlanTasks: () => record.transaction(tx => launchesAllowed()
+      ? dispatchPlanTasks(tx, options) : reject("sandbox-probe-failed")),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()
       ? dispatch(tx, taskId, connected, options) : reject("sandbox-probe-failed")),
     messageSent: (identity: LaunchIdentity, id: string) => record.transaction(tx => messageSent(tx, identity, id, options.clock)),
@@ -158,6 +161,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       return task ? requestWorkspace(tx, task, agentId) : reject("invalid-message");
     }),
     workspaceCreated: (id: string, workspace: Workspace) => record.transaction(tx => workspaceCreated(tx, id, workspace, options)),
+    workspaceMoved: (id: string, result: WorkspaceMove) => record.transaction(tx => workspaceMoved(tx, id, result)),
     ensureChief: (connected: readonly string[]) => record.transaction(tx => launchesAllowed()
       ? ensureChief(tx, connected, options) : reject("sandbox-probe-failed")),
     launch: (input: Launch, launcherConnected = false) => record.transaction(tx => launchesAllowed()

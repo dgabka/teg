@@ -38,6 +38,7 @@ import { operations } from "./migrations/032-operations.ts";
 import { planningTasks } from "./migrations/033-planning-tasks.ts";
 import { plans } from "./migrations/034-plans.ts";
 import { acceptPlans } from "./migrations/035-accept-plans.ts";
+import { planExecution } from "./migrations/036-plan-execution.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -100,11 +101,15 @@ export type BranchDelivery = { branch: string; gitDir: string; commit: string };
 type DeliverBranchEffect = BranchDelivery & { kind: "deliver-branch"; id: string; workRepositoryId: number; repository: string };
 type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string; goalId: string; agentId: string };
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
+export type WorkspaceMove = { moved: true } | { moved: false; changes: string[] };
+type MoveWorkspaceEffect = Workspace & LaunchIdentity & {
+  kind: "move-workspace"; id: string; taskId: string; repository: string; commit: string;
+};
 export type PushBranch = { repository: string; branch: string; commit: string; lastPushed: string | null };
 export type PushResult = { status: "pushed" | "remote-branch-changed" | "push-failed" };
 type PushEffect = PushBranch & { kind: "push-branch"; id: string; workRepositoryId: number; after: string | null };
-type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
-type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | { superseded: true } | WorkspaceRemoval | PushResult;
+type GitEffect = FetchCheckoutEffect | CreateWorkspaceEffect | MoveWorkspaceEffect | CopyCommitEffect | DeliverBranchEffect | PushEffect | RemoveWorkspaceEffect;
+type GitResult = Workspace | CheckoutResult | { status: "accepted" | CopyRejection } | BranchDelivery | { superseded: true } | WorkspaceRemoval | WorkspaceMove | PushResult;
 export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; workRepositoryId: number; repository: string;
   branch: string; baseBranch: string; commit: string; title: string; body: string;
   /** The pull request number, once an earlier delivery has recorded it. */
@@ -313,7 +318,8 @@ export function openRecord(path: string) {
     if (row) return row.result === null ? null : JSON.parse(row.result) as Workspace;
   }
   function waitingForWorkspace(agentId: string) {
-    return !!db.prepare("SELECT 1 FROM git_effects WHERE agent_id = ? AND result IS NULL").get(agentId);
+    return !!db.prepare(`SELECT 1 FROM git_effects WHERE result IS NULL AND (agent_id = ? OR
+      (json_extract(request, '$.kind') = 'move-workspace' AND json_extract(request, '$.agentId') = ?))`).get(agentId, agentId);
   }
   function sandboxProbe() {
     const row = db.prepare("SELECT id, result FROM sandbox_probes ORDER BY rowid DESC LIMIT 1").get() as
@@ -365,8 +371,9 @@ export function openRecord(path: string) {
         WHERE id = ?`).run(phase, phase, agentId);
     },
     stoppedAgentsWithMessages() {
-      return db.prepare(`SELECT id AS agentId FROM agents WHERE stop_phase = 'stopped' AND ${pendingMessages}
+      const stopped = db.prepare(`SELECT id AS agentId FROM agents WHERE stop_phase = 'stopped' AND ${pendingMessages}
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all() as { agentId: string }[];
+      return stopped.filter(({ agentId }) => !waitingForWorkspace(agentId));
     },
     chief() {
       const row = db.prepare("SELECT id FROM agents WHERE role_kind = 'chief'").get();
@@ -404,6 +411,9 @@ export function openRecord(path: string) {
     attemptAndAgentIds() {
       return db.prepare("SELECT id FROM attempts UNION SELECT id FROM agents").all().map(row => row.id as string);
     },
+    operationIds() {
+      return db.prepare("SELECT id FROM operations").all().map(row => row.id as string);
+    },
     goalWorkIds() {
       return db.prepare("SELECT id FROM goals UNION SELECT id FROM tasks UNION SELECT id FROM operations").all().map(row => row.id as string);
     },
@@ -436,9 +446,11 @@ export function openRecord(path: string) {
     clearTaskAssignment(taskId: string) {
       db.prepare("UPDATE tasks SET attempt_id = NULL WHERE id = ?").run(taskId);
     },
-    finishTask(taskId: string, state: "done" | "failed", commit?: string) {
-      if (commit !== undefined) db.prepare("UPDATE work_repositories SET result_commit = ? WHERE task_id = ?").run(commit, taskId);
+    finishTask(taskId: string, state: "done" | "failed") {
       db.prepare("UPDATE tasks SET state = ? WHERE id = ?").run(state, taskId);
+    },
+    setResultCommit(workRepositoryId: number, commit: string) {
+      db.prepare("UPDATE work_repositories SET result_commit = ? WHERE id = ?").run(commit, workRepositoryId);
     },
     requestMessage(agentId: string | null, message: AgentMessage, files?: ForgeMessageFiles | AgentFile) {
       db.prepare("INSERT INTO messages (id, agent_id, message, forge_files, attachment) VALUES (?, ?, ?, ?, ?)")
@@ -509,6 +521,34 @@ export function openRecord(path: string) {
     },
     insertMilestone(operationId: string, position: number, name: string) {
       db.prepare("INSERT INTO milestones (operation_id, position, name) VALUES (?, ?, ?)").run(operationId, position, name);
+    },
+    runningOperations() {
+      return db.prepare("SELECT id FROM operations WHERE state = 'running' ORDER BY rowid").all().map(row => row.id as string);
+    },
+    currentMilestone(operationId: string) {
+      return db.prepare("SELECT position, name, state FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1")
+        .get(operationId) as { position: number; name: string; state: "pending" | "reached" } | undefined;
+    },
+    reachMilestone(operationId: string, position: number, passed: boolean) {
+      db.prepare("UPDATE milestones SET state = ? WHERE operation_id = ? AND position = ? AND state = 'pending'")
+        .run(passed ? "passed" : "reached", operationId, position);
+    },
+    planTasks(operationId: string) {
+      return db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND plan_key IS NOT NULL ORDER BY rowid")
+        .all(operationId).map(row => task(row.id as string)!);
+    },
+    planAgents(operationId: string, role: string) {
+      return db.prepare(`SELECT id FROM agents WHERE operation_id = ? AND role = ? AND role_kind = 'specialist'
+        AND NOT EXISTS (SELECT 1 FROM retirements WHERE agent_id = agents.id) ORDER BY rowid DESC`)
+        .all(operationId, role).map(row => agent(row.id as string)!);
+    },
+    workspaceMoves(taskId: string) {
+      return db.prepare(`SELECT request, result FROM git_effects WHERE task_id = ? AND json_extract(request, '$.kind') = 'move-workspace'
+        ORDER BY rowid`).all(taskId).map(row => ({ request: JSON.parse(row.request as string) as MoveWorkspaceEffect,
+        result: row.result === null ? null : JSON.parse(row.result as string) as WorkspaceMove }));
+    },
+    readyPlanTask(taskId: string) {
+      db.prepare("UPDATE tasks SET state = 'ready' WHERE id = ? AND state = 'pending' AND plan_key IS NOT NULL").run(taskId);
     },
     operationsReadyForPlanning() {
       return db.prepare(`SELECT o.id AS operationId FROM operations o
@@ -788,7 +828,9 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 34) {
         db.exec(acceptPlans);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
-      } else if (version !== 35) throw new Error(`Unsupported Record schema: ${version}`);
+      }
+      if (typeof version === "number" && version >= 0 && version <= 35) db.exec(planExecution);
+      else if (version !== 36) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -803,9 +845,12 @@ export function openRecord(path: string) {
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as
       { id: string; sessionLabel: string; blockId: string | null }[],
-    keptWorkspaces: (): Status["keptWorkspaces"] => db.prepare(`SELECT request, result FROM git_effects
-      WHERE json_extract(result, '$.removed') = 0 ORDER BY rowid`).all().map(row => {
-      const { agentId, path, branch } = JSON.parse(row.request as string) as RemoveWorkspaceEffect;
+    keptWorkspaces: (): Status["keptWorkspaces"] => db.prepare(`SELECT e.request, e.result FROM git_effects e
+      WHERE (json_extract(e.result, '$.removed') = 0 OR json_extract(e.result, '$.moved') = 0)
+        AND NOT EXISTS (SELECT 1 FROM git_effects later WHERE later.rowid > e.rowid AND later.result IS NOT NULL
+          AND json_extract(later.request, '$.kind') IN ('move-workspace', 'remove-workspace')
+          AND json_extract(later.request, '$.path') = json_extract(e.request, '$.path')) ORDER BY e.rowid`).all().map(row => {
+      const { agentId, path, branch } = JSON.parse(row.request as string) as RemoveWorkspaceEffect | MoveWorkspaceEffect;
       return { agentId, path, branch, changes: JSON.parse(row.result as string).changes as string[] };
     }),
     goalStatuses: (): Status["goals"] => (db.prepare(`SELECT g.id, g.title, g.state, g.task_id AS taskId,
@@ -882,7 +927,7 @@ export function openRecord(path: string) {
           ...(renewalError === null ? {} : { renewalError }) };
       });
     },
-    readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' ORDER BY rowid")
+    readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' AND plan_key IS NULL ORDER BY rowid")
       .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     ciReadPending: (id: string, readAt: number) => db.prepare(`SELECT 1 FROM pull_request_effects

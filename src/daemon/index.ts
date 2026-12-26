@@ -342,6 +342,8 @@ export async function startDaemon(options: DaemonOptions) {
         if (stop.aborted) return;
         if (kernel.launchesAllowed()) {
           kernel.preparePlanningTasks();
+          const dispatched = kernel.dispatchPlanTasks();
+          if (!dispatched.ok) throw new Error(`Plan dispatch rejected: ${dispatched.reason}`);
           const connected = listener.running().filter(id => listener.deliveryChannel(id));
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
           const resumed = kernel.resumeWaitingAgents(listener.running());
@@ -416,6 +418,13 @@ export async function startDaemon(options: DaemonOptions) {
             case "create-workspace":
               result = kernel.workspaceCreated(effect.id, await git.createWorkspace(effect));
               break;
+            case "move-workspace": {
+              if (record.stopPhase(effect.agentId) !== "stopped" || record.agent(effect.agentId)?.launchNumber !== effect.launchNumber ||
+                listener.hasLauncher(effect.agentId)) throw new Error("Workspace move requires a stopped Agent");
+              const { kernelDir } = repositoryPaths(options.state, effect.repository);
+              result = kernel.workspaceMoved(effect.id, await git.moveWorkspace({ ...effect, kernelDir }));
+              break;
+            }
             case "copy-commit": {
               const { kernelDir } = repositoryPaths(options.state, effect.repository);
               result = kernel.copyCommitFinished(effect.id, await git.copyCommit({ ...effect, kernelDir }));

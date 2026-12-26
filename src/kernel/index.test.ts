@@ -33,7 +33,210 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
   return { record, roles, kernel, options };
 }
 
-test("Chief replays a Goal after relaunch with the original IDs and no second creation", t => {
+function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalReport, { kind: "submit-plan" }>["segments"],
+  gates: NonNullable<KernelOptions["operationDefinitions"]>[number]["gates"] = [], path?: string,
+  library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout) {
+  const { record, roles, options } = setup(t, [], false, undefined, undefined, path);
+  roles.set("lead", { kind: "chief", env: {} });
+  roles.set("director", { kind: "director", env: {} });
+  roles.set("planner", { kind: "specialist", env: {} });
+  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2, gates };
+  const settings = { ...options, newId: randomUUID, operationDefinitions: [definition],
+    workspaceDirectory: (repo: string, agentId: string) => `/workspaces${repo}/${agentId}` };
+  const kernel = createKernel(record, settings);
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const [chief] = record.agentStatuses();
+  const addresses = ["/source", "/another"];
+  const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
+    title: "Improve source", instructions: "Prepare a Plan", repositories: addresses.map(address => ({ address })) },
+    { gateRepositories: {}, repositories: addresses.map(address => ({ source: address, repository: address })) });
+  assert.ok(started.ok && started.value && "operationId" in started.value);
+  const { operationId } = started.value;
+  for (const effect of kernel.pendingEffects()) {
+    if (effect.kind !== "fetch-checkout") continue;
+    assert.ok("workRepositoryId" in effect);
+    const repository = record.workRepositoryById(effect.workRepositoryId)!.source;
+    const checkout = repository === "/source" ? library : { gitDir: "/checkouts/another.git", startCommit: "2".repeat(40) };
+    assert.ok(kernel.checkoutFinished(effect.id, { ...preparedCheckout, ...checkout, repository }).ok);
+  }
+  assert.ok(kernel.preparePlanningTasks().ok);
+  const planner = kernel.dispatch(record.readyTasks()[0], []);
+  assert.ok(planner.ok);
+  assert.ok(kernel.applyReport({ agentId: planner.value.agentId, launchNumber: 1 }, { version: 1, kind: "submit-plan", sequence: 1,
+    attemptId: planner.value.id, segments }).ok);
+  const director = record.agent(record.operation(operationId)!.directorId)!;
+  assert.ok(kernel.applyReport(director, { version: 1, kind: "accept-plan", sequence: 1, operationId, planVersion: 1 }).ok);
+  const tasks = () => kernel.status().tasks.filter(task => task.planTask);
+  const notices = () => kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === director.agentId &&
+    effect.message.kind === "notice" ? [effect.message.text] : []);
+  return { record, settings, kernel, operationId, directorId: director.agentId, tasks, notices };
+}
+
+const planTask = (key: string, dependencies: string[] = [], repository?: string) => ({
+  key, role: "engineer", instructions: `Work on ${key}`, dependencies, ...(repository && { repository }),
+});
+
+test("an accepted Plan dispatches one dependency-ready Task in Plan order and stops for a blocker", t => {
+  const { kernel, tasks, notices } = acceptedPlan(t, [{ milestone: "First", tasks: [planTask("dependent", ["base"]),
+    planTask("base"), planTask("independent")] }, { tasks: [planTask("later")] }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [dependent, base, independent, later] = tasks();
+  assert.deepEqual([dependent.state, base.state, independent.state, later.state], ["pending", "assigned", "pending", "pending"]);
+  assert.ok(kernel.reportOutcome({ agentId: base.agentId!, launchNumber: 1 }, { attemptId: base.attemptId!, result: "blocked", summary: "Need input" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(tasks().map(task => task.attemptId), [null, base.attemptId, null, null]);
+  assert.equal(kernel.pendingEffects().some(effect => effect.kind === "move-workspace"), false);
+  assert.deepEqual(notices(), ["Attempt reported blocked: Need input"]);
+});
+
+function startAssignedAgent(kernel: ReturnType<typeof createKernel>, agentId: string, launchNumber = 1) {
+  const identity = { agentId, launchNumber };
+  for (const effect of kernel.pendingEffects()) {
+    if (effect.kind === "create-workspace" && effect.agentId === agentId) {
+      assert.ok(kernel.workspaceCreated(effect.id, { path: effect.path, gitDir: effect.gitDir, branch: effect.branch }).ok);
+    }
+  }
+  const token = kernel.pendingEffects().find(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === agentId))!;
+  assert.ok(kernel.modelTokenFinished(token.id, { expires: 600_000 }).ok);
+  const pending = kernel.pendingEffects();
+  const block = pending.find(effect => effect.kind === "create-block" && effect.agentId === agentId)!;
+  assert.ok(kernel.blockCreated(block.id, `block-${launchNumber}`).ok);
+  assert.ok(kernel.hello(identity).ok);
+  const message = pending.find(effect => effect.kind === "send-message" && effect.agentId === agentId && effect.message.kind === "task-message")!;
+  assert.ok(kernel.messageSent(identity, message.id).ok);
+  assert.ok(kernel.acknowledgeMessage(identity, message.id).ok);
+  return { identity, messageId: message.id };
+}
+
+for (const refused of [false, true]) test(`Plan dispatch ${refused ? "keeps a refused Workspace and launches another Agent" : "reuses a stopped Agent only after all Workspaces move"}`, t => {
+  const { kernel, record, tasks, notices } = acceptedPlan(t, [{ milestone: "First", tasks: [planTask("first", [], "/source")] },
+    { tasks: [planTask("second", ["first"], "/another")] }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first, second] = tasks();
+  assert.equal(first.state, "assigned");
+  assert.equal(second.state, "pending");
+  const { identity, messageId } = startAssignedAgent(kernel, first.agentId!);
+  const spec = record.agent(identity.agentId)!.spec;
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].attemptId, null);
+  assert.equal(kernel.pendingEffects().some(effect => effect.kind === "move-workspace"), false);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
+  assert.ok(kernel.requestIdleStops().ok);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(kernel.pendingEffects().some(effect => effect.kind === "move-workspace"), false);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const moves = kernel.pendingEffects().filter(effect => effect.kind === "move-workspace");
+  assert.deepEqual(moves.map(({ repository, agentId, commit }) => [repository, agentId, commit]), [
+    ["/source", identity.agentId, preparedCheckout.startCommit], ["/another", identity.agentId, "2".repeat(40)],
+  ]);
+  const result = refused ? { moved: false as const, changes: ["?? untracked.txt"] } : { moved: true as const };
+  assert.ok(kernel.workspaceMoved(moves[0].id, result).ok);
+  assert.ok(kernel.workspaceMoved(moves[0].id, result).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].attemptId, null);
+  assert.ok(kernel.workspaceMoved(moves[1].id, { moved: true }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const next = tasks()[1];
+  assert.equal(next.state, "assigned");
+  assert.equal(next.agentId === identity.agentId, !refused);
+  const nextAgent = record.agent(next.agentId!)!;
+  assert.equal(nextAgent.launchNumber, refused ? 1 : 2);
+  assert.equal(nextAgent.spec.sessionId === spec.sessionId, !refused);
+  const delivery = kernel.pendingEffects().find(effect => effect.kind === "send-message" && effect.agentId === next.agentId);
+  assert.ok(delivery?.kind === "send-message" && delivery.message.kind === "task-message");
+  assert.match(delivery.message.instructions, /Repository this Task changes: "\/another"/);
+  assert.equal(delivery.message.workspace, `/workspaces/another/${next.agentId}`);
+  assert.deepEqual(kernel.status().keptWorkspaces, refused ? [{ agentId: identity.agentId, path: moves[0].path, branch: moves[0].branch,
+    changes: ["?? untracked.txt"] }] : []);
+  assert.deepEqual(notices(), ['Milestone "First": all Tasks done; passed.']);
+});
+
+test("a recorded copy resumes once, advances only its repository, and releases the next segment", async t => {
+  const root = mkdtempSync(testRootPrefix());
+  let closeOriginal: (() => void) | undefined;
+  t.after(() => { closeOriginal?.(); rmSync(root, { recursive: true }); });
+  const path = join(root, "record.sqlite");
+  const { source: repository, author: source, first: startCommit, push } = await bareRepository(root);
+  const newCommit = await push("Update library");
+  const gitDir = join(root, "checkout.git"), kernelDir = join(root, "kernel.git");
+  const fetched = await git.fetchCheckout({ source, repository, gitDir });
+  assert.ok(!("error" in fetched));
+  const { kernel, record, settings, tasks, directorId } = acceptedPlan({ after: close => { closeOriginal = close; } },
+    [{ milestone: "First", tasks: [planTask("first", [], "/source")] }, { tasks: [planTask("second", ["first"], "/another")] }], [], path,
+    { gitDir, startCommit });
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first, second] = tasks();
+  const { identity } = startAssignedAgent(kernel, first.agentId!);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done", commit: newCommit }).ok);
+  const [effect] = kernel.pendingEffects().filter(effect => effect.kind === "copy-commit");
+  assert.equal(effect.repository, "/source");
+  assert.equal(effect.base, startCommit);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(record.task(second.id)?.state, "pending");
+  // Stop after Git has copied the commit, before the kernel records acceptance.
+  const copied = await git.copyCommit({ ...effect, kernelDir });
+  assert.equal(copied.status, "accepted");
+  closeOriginal!();
+  closeOriginal = undefined;
+  const reopened = openRecord(path);
+  try {
+    const resumed = createKernel(reopened, settings);
+    passStartupProbe(resumed);
+    assert.deepEqual(resumed.pendingEffects().find(pending => pending.id === effect.id), effect);
+    const replayed = await git.copyCommit({ ...effect, kernelDir });
+    assert.deepEqual(replayed, copied);
+    for (let i = 0; i < 2; i++) assert.ok(resumed.copyCommitFinished(effect.id, replayed).ok);
+    const [library, consumer] = resumed.status().tasks.filter(task => task.planTask);
+    assert.deepEqual([library.state, library.resultCommit, consumer.resultCommit], ["done", newCommit, "2".repeat(40)]);
+    assert.equal(reopened.events().filter(event => event.kind === "outcome-accepted" && event.taskId === first.id).length, 1);
+    const notices = resumed.pendingEffects().filter(pending => pending.kind === "send-message" && pending.agentId === directorId && pending.message.kind === "notice");
+    assert.equal(notices.length, 1);
+    // The second Task may become ready but cannot take the Agent until it stops.
+    assert.ok(resumed.dispatchPlanTasks().ok);
+    assert.equal(reopened.task(second.id)?.state, "ready");
+    assert.equal(reopened.task(second.id)?.attemptId, null);
+  } finally { reopened.close(); }
+});
+
+test("a Plan commit containing an Operation ID is refused and holds independent work", t => {
+  const { kernel, operationId, tasks, notices } = acceptedPlan(t, [{ tasks: [planTask("first", [], "/source"), planTask("independent")] }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first] = tasks();
+  const { identity } = startAssignedAgent(kernel, first.agentId!);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done", commit: "3".repeat(40) }).ok);
+  const [effect] = kernel.pendingEffects().filter(effect => effect.kind === "copy-commit");
+  assert.ok(kernel.copyCommitFinished(effect.id, { status: "accepted", commits: [
+    { author: gitIdentity, committer: gitIdentity, message: `Update library (${operationId})` },
+  ] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [rejected, independent] = tasks();
+  assert.equal(rejected.outcome, "invalid-commit-message");
+  assert.equal(rejected.resultCommit, preparedCheckout.startCommit);
+  assert.equal(independent.state, "pending");
+  assert.deepEqual(notices(), [`Commit ${effect.commit} rejected: invalid-commit-message.`]);
+});
+
+test("Plan Tasks cannot report a commit without a repository and later segments wait for Gates", t => {
+  const { kernel, tasks, notices } = acceptedPlan(t, [{ milestone: "First", tasks: [planTask("work")] }, { tasks: [planTask("later")] }],
+    [{ kind: "command", name: "Tests", command: "true" }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first] = tasks();
+  const { identity } = startAssignedAgent(kernel, first.agentId!);
+  const outcome = { attemptId: first.attemptId!, result: "done" as const, summary: "Done" };
+  assert.equal(kernel.reportOutcome(identity, { ...outcome, commit: "3".repeat(40) }).ok, false);
+  assert.ok(kernel.reportOutcome(identity, outcome).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].state, "pending");
+  assert.deepEqual(notices(), ['Milestone "First": all Tasks done; waiting for Gates.']);
+});
+
+test("Chief replays a Goal after relaunch with the original IDs and no second creation",  t => {
   const { kernel, roles, record } = setup(t, [...launchIds, "task-1", "probe-2", "effect-2"]);
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);

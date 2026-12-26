@@ -9,9 +9,9 @@ import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 import { planWorkspace, workspaceSources } from "./task.ts";
 
-export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions) {
+export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions, plan?: { stoppedAgentId?: string }) {
   const task = tx.task(taskId);
-  if (task?.state !== "ready") return reject("invalid-message");
+  if (task?.state !== "ready" || !!task.planTask !== !!plan) return reject("invalid-message");
   const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
   const original = previous && tx.agent(previous.agentId);
   const failure = standingForgeFailure(tx, taskId);
@@ -28,14 +28,15 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
     });
   };
   const replacePlanner = !!(task.planning && original && !coversWorkspaces(original));
-  const idle = !replacePlanner && tx.idleAgents(task.role, task.operationId).find(agent =>
+  const idle = !plan && !replacePlanner && tx.idleAgents(task.role, task.operationId).find(agent =>
     agent.roleKind === "specialist" && connected.includes(agent.agentId) &&
     (original ? agent.agentId === original.agentId : coversWorkspaces(agent)));
   if (original && !idle && tx.stopPhase(original.agentId) !== "stopped" &&
     !(task.planning && tx.launchModelStatus(original) === "failed")) return reject("invalid-message");
   if (replacePlanner) tx.clearTaskAssignment(taskId);
-  const selected = idle ? ok(idle) : original && !replacePlanner
-    ? launch(tx, { agentId: original.agentId }, options, connected.includes(original.agentId))
+  const resumeId = plan?.stoppedAgentId ?? (replacePlanner ? undefined : original?.agentId);
+  const selected = idle ? ok(idle) : resumeId
+    ? launch(tx, { agentId: resumeId }, options, connected.includes(resumeId))
     : launch(tx, { taskId }, options, false);
   if (!selected.ok) return selected;
   const { agentId } = selected.value;
@@ -47,12 +48,17 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const workspaceBrief = (locations ? `\n\nRepositories and Workspaces:\n${locations}` : "") +
     (spec.workspaces ? "\nBefore starting the Task, read AGENTS.md in each Workspace where it exists." : "");
   const returnedPlan = replacePlanner ? tx.latestPlan(task.operationId!) : undefined;
+  const target = task.planTask && tx.taskWorkRepository(task)?.checkout;
+  const repositoryBrief = !plan ? "" : target ? `\n\nRepository this Task changes: ${JSON.stringify(target.repository)}. Commit only in its Workspace.`
+    : "\n\nThis Task changes no repository. Do not commit.";
   const instructions = (task.planning
     ? `${task.instructions}\n\nPrepare the Operation's Plan and submit it with submit_plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in any Workspace.`
-    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`) + workspaceBrief +
+    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, ${plan ? "Operation, " : ""}Task, attempt, or Agent ID in commit messages.`) + repositoryBrief + workspaceBrief +
+    (plan ? "\nLeave nothing uncommitted or untracked in any Workspace." : "") +
     (returnedPlan ? `\n\nReturned Plan version ${returnedPlan.version}:\n${JSON.stringify(returnedPlan.plan, null, 2)}` : "");
   const base = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
-    attemptId: attempt.id, workspace: spec.workspace?.path ?? null, instructions });
+    attemptId: attempt.id, workspace: plan ? (target ? workspaces.find(workspace => workspace.repository === target.repository)!.path : null)
+      : spec.workspace?.path ?? null, instructions });
   const { message, files } = failure?.tails ? withForgeFailure(base, spec.agentDir, failure.request, failure.tails) : { message: base };
   const oversized = Buffer.byteLength(encode(message)) - 1 > maxFrameBytes;
   if (oversized && !task.operationId) return reject("invalid-message");

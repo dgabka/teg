@@ -524,6 +524,9 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
     const brief = input.findLast(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
     if (brief) {
       const attemptId = /^Attempt: (.+)$/m.exec(text(brief))![1];
+      if (last === brief && text(brief).includes("Repository this Task changes:")) {
+        return { tool: "report_task_outcome", args: { attemptId, result: "blocked", summary: "Need the target interface" } };
+      }
       if (last === brief && text(brief).includes(revision)) {
         try {
           assert.ok(input.some(entry => entry.output === "Plan submitted to the Director."), "The previous Plan submission is in the Conversation");
@@ -576,20 +579,120 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
     await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
     await waitFor(() => {
       if (modelAssertion) throw modelAssertion;
-      return record.operationStatuses()[0]?.state === "running";
-    }, "The Director did not accept the revised Plan");
+      return record.taskStatuses().some(task => task.planTask?.key === "review-0" && task.outcome === "blocked");
+    }, "The Director did not accept and start the revised Plan");
     const [operation] = record.operationStatuses();
     assert.equal(record.operationStatuses().length, 1);
     const [planning, ...accepted] = record.taskStatuses();
     assert.equal(planning.outcome, "done");
     assert.equal(accepted.length, 100);
-    assert.ok(accepted.every(task => task.state === "pending" && task.agentId === null));
+    assert.equal(accepted[0].agentId, planning.agentId);
+    assert.ok(accepted.slice(1).every(task => task.state === "pending" && task.agentId === null));
     assert.deepEqual(record.latestPlan(operation.id), { version: 2, attemptId: planning.attemptId, plan: revised });
     assert.deepEqual(record.events().filter(event => event.kind === "task-assigned").map(({ agentId }) => agentId),
-      [planning.agentId, planning.agentId]);
+      [planning.agentId, planning.agentId, planning.agentId]);
     const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
-    assert.match(stdout, /Plan version 2 accepted\n\s+Milestone 1: "Final"\n\s+\S+: pending \| Role: planner \| Key: "review-0"/);
+    assert.match(stdout, /Plan version 2 accepted\n\s+Milestone 1: "Final"\n\s+\S+: assigned \| Role: planner \| Key: "review-0"/);
     assert.ok(stdout.includes(`Key: "review-0" | Repository: ${JSON.stringify(source)}`));
+  } finally {
+    await daemon.close();
+    record.close();
+  }
+});
+
+for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untracked file is not reused" :
+  "one Engineer completes a two-repository Plan in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const repositories = await Promise.all(["library", "consumer"].map(async name => {
+    const root = join(paths.home, name);
+    await mkdir(root);
+    return bareRepository(root);
+  }));
+  const [library, consumer] = repositories;
+  const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2, gates: [] };
+  const segments = [{ milestone: "Library", tasks: [{ key: "library", role: "engineer", repository: library.source,
+    instructions: "Write the shared API", dependencies: [] }] }, { tasks: [{ key: "consumer", role: "engineer", repository: consumer.source,
+    instructions: "Use the shared API", dependencies: ["library"] }] }];
+  const prompt = "Start the library and consumer work";
+  let modelAssertion: unknown;
+  const endpoint = await startScriptedModel(Array.from({ length: 24 }, () => (body: string) => {
+    const { input } = JSON.parse(body) as { input: { role?: string; type?: string; content?: { text?: string }[]; output?: string }[] };
+    const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
+    try {
+      const last = text(input.at(-1)!);
+      if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: "Plan the library and consumer",
+        definition: definition.name, repositories: repositories.map(({ source }) => ({ address: source })) } };
+      if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
+      const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
+      if (taskIndex === -1) return "Noted";
+      const brief = text(input[taskIndex]);
+      const attemptId = /^Attempt: (.+)$/m.exec(brief)![1];
+      const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
+      if (brief.includes("submit_plan")) return outputs.length ? "Planned" : { tool: "submit_plan", args: { attemptId, segments } };
+      const second = brief.includes("Use the shared API");
+      const repo = second ? consumer.source : library.source;
+      assert.ok(brief.includes(`Repository this Task changes: ${JSON.stringify(repo)}`));
+      if (!outputs.length) {
+        const workspace = /^Workspace: (.+)$/m.exec(brief)![1];
+        const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.source)}: `))!;
+        const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.source)}: `.length)) as string;
+        if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty);
+        const write = second ? `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
+          : `printf 'shared API\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
+        return { tool: "bash", args: { command: `set -e; cd ${JSON.stringify(workspace)}; ${write}; git add api.txt; ` +
+          `git commit -m 'Add ${second ? "consumer" : "library"} API'; git rev-parse HEAD` } };
+      }
+      if (outputs.length === 1) {
+        const commit = outputs[0].output!.trim().split("\n").at(-1);
+        assert.match(commit ?? "", /^[a-f0-9]{40}$/);
+        return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated API", commit } };
+      }
+      return "Reported";
+    } catch (error) { modelAssertion = error; return "Test failed"; }
+  }));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
+    ["planner", { kind: "specialist" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  const record = openRecord(paths.record);
+  const deadline = Date.now() + 22_000;
+  const tasks = () => record.taskStatuses().filter(task => task.planTask);
+  async function waitFor(condition: () => boolean, message: string) {
+    while (!condition()) {
+      if (modelAssertion) throw modelAssertion;
+      assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ tasks: record.taskStatuses(),
+        agents: record.agentStatuses(), requests: endpoint.requests.length })}`);
+      await delay(25);
+    }
+  }
+  try {
+    const [chief] = record.agentStatuses();
+    await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
+    await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
+    await waitFor(() => tasks().length === 2 && tasks().every(task => task.state === "done"), "The Engineer did not complete the Plan");
+    if (modelAssertion) throw modelAssertion;
+    const [first, second] = tasks();
+    assert.equal(first.agentId === second.agentId, !dirty);
+    assert.notEqual(first.attemptId, second.attemptId);
+    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : 2);
+    const kept = record.keptWorkspaces();
+    if (dirty) {
+      assert.equal(kept.length, 1);
+      assert.equal(kept[0].agentId, first.agentId);
+      assert.deepEqual(kept[0].changes, ["?? scratch.txt"]);
+      assert.equal(readFileSync(join(kept[0].path, "scratch.txt"), "utf8"), "keep me");
+    } else assert.deepEqual(kept, []);
+    for (const [i, task] of [first, second].entries()) {
+      const { kernelDir } = repositoryPaths(paths.state, repositories[i].source);
+      assert.equal(fixtureGit(kernelDir, "show", `${task.resultCommit}:api.txt`), "shared API");
+      assert.equal(fixtureGit(kernelDir, "rev-parse", `${task.resultCommit}^`), repositories[i].first);
+    }
   } finally {
     await daemon.close();
     record.close();

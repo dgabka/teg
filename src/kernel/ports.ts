@@ -1,5 +1,5 @@
 import type { CheckoutError, CIResultRef, LaunchSpec } from "../protocol/index.ts";
-import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, RerunResult, WorkflowRun, Workspace, WorkspaceRemoval } from "../record/index.ts";
+import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, RerunResult, WorkflowRun, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 
 export interface Sandbox {
   runtimeVersion(): string | null;
@@ -21,8 +21,7 @@ export interface Git {
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string; identity?: GitIdentity }):
     Promise<{ path: string; gitDir: string; branch: string }>;
   /** The caller must stop the Agent before moving its Workspace. */
-  moveWorkspace(request: Workspace & { kernelDir: string; commit: string }):
-    Promise<{ moved: true } | { moved: false; changes: string[] }>;
+  moveWorkspace(request: Workspace & { kernelDir: string; commit: string }): Promise<WorkspaceMove>;
   removeWorkspace(workspace: Workspace): Promise<WorkspaceRemoval>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
   deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery | { error: string }>;

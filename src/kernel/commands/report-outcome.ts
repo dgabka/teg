@@ -10,6 +10,7 @@ import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
 import type { OperationRepositories } from "./operation.ts";
+import { finishPlanSegment } from "./plan-execution.ts";
 import { ok, reject } from "./result.ts";
 import { reviewPlan } from "./review-plan.ts";
 import { submitPlan } from "./submit-plan.ts";
@@ -111,9 +112,10 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   }
   const at = options.clock.now();
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
-  requestTaskNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
+  if (!task.planTask || result !== "done") requestTaskNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
     : `Attempt reported ${result}: ${report.summary}`, options);
   if (result === "done" && !commit) {
+    finishPlanSegment(tx, task, options);
     const goal = tx.goalForTask(task.id);
     if (goal) finishWithoutNewCommit(tx, goal, work?.id, options);
   }
@@ -165,9 +167,10 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const { attemptId, taskId, repository, gitDir, commit, base } = effect.request;
   if (result.status === "accepted" && (result.commits.length === 0) !== (commit === base)) return reject("invalid-message");
   const task = tx.task(taskId);
-  const work = tx.workRepository(taskId);
+  const work = task && tx.taskWorkRepository(task);
   const attempt = tx.attempt(attemptId);
   if (task?.attemptId !== attemptId || task.state !== "assigned" || work?.resultCommit !== base ||
+    work.checkout?.repository !== repository || work.checkout.gitDir !== gitDir ||
     attempt?.reported?.result !== "done" || attempt.reported.commit !== commit || attempt.outcome !== null) {
     return reject("invalid-message");
   }
@@ -177,7 +180,8 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   if (result.status === "accepted" && result.commits.length) {
     const identity = work.checkout?.identity;
     const matches = (actual: { name: string; email: string }) => actual.name === identity?.name && actual.email === identity?.email;
-    const ids = referenceIds(tx, taskId, goal?.id);
+    const goalId = task.operationId ? tx.operation(task.operationId)?.goalId : goal?.id;
+    const ids = [...referenceIds(tx, taskId, goalId), ...tx.operationIds()];
     for (const { author, committer, message } of result.commits) {
       if (!matches(author) || !matches(committer)) { status = "invalid-commit-identity"; break; }
       if (mentionsInternalReference(message, ids)) { status = "invalid-commit-message"; break; }
@@ -186,10 +190,14 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   const accepted = status === "accepted";
   tx.finishGit(id, { status });
   tx.finishOutcome(attemptId, status === "accepted" ? "done" : status);
-  if (accepted) tx.finishTask(taskId, "done", commit);
+  if (accepted) {
+    tx.setResultCommit(work.id, commit);
+    tx.finishTask(taskId, "done");
+  }
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
   if (!accepted) requestTaskNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
+  else if (task.planTask) finishPlanSegment(tx, task, options);
   else if (goal && work.branch) {
     const { id: workRepositoryId, branch } = work;
     const github = work.deliveryKind === "github";
