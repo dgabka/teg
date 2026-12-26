@@ -6,8 +6,11 @@ import type { KernelOptions } from "./launch.ts";
 const maxNoticeText = 1500;
 
 export function requestTaskNotice(tx: Tx, taskId: string, text: string, options: KernelOptions) {
-  const operationId = tx.task(taskId)?.operationId;
-  const operation = operationId === undefined ? undefined : tx.operation(operationId)!;
+  const task = tx.task(taskId);
+  const operation = task?.operationId === undefined ? undefined : tx.operation(task.operationId)!;
+  if (task?.planTask && task.state !== "done" && task.state !== "cancelled") {
+    text = `Plan Task ${JSON.stringify(task.planTask.key)}: ${text}`;
+  }
   const goalId = operation?.goalId ?? tx.goalForTask(taskId)?.id;
   if (goalId === undefined) return;
   const supervisorId = operation?.directorId ?? tx.chief()?.agentId;

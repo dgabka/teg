@@ -39,6 +39,7 @@ import { planningTasks } from "./migrations/033-planning-tasks.ts";
 import { plans } from "./migrations/034-plans.ts";
 import { acceptPlans } from "./migrations/035-accept-plans.ts";
 import { planExecution } from "./migrations/036-plan-execution.ts";
+import { planAmendments } from "./migrations/037-plan-amendments.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -103,7 +104,7 @@ type RemoveWorkspaceEffect = Workspace & { kind: "remove-workspace"; id: string;
 export type WorkspaceRemoval = { removed: true } | { removed: false; changes: string[] };
 export type WorkspaceMove = { moved: true } | { moved: false; changes: string[] };
 type MoveWorkspaceEffect = Workspace & LaunchIdentity & {
-  kind: "move-workspace"; id: string; taskId: string; repository: string; commit: string;
+  kind: "move-workspace"; id: string; taskId: string; repository: string; commit: string; planVersion?: number;
 };
 export type PushBranch = { repository: string; branch: string; commit: string; lastPushed: string | null };
 export type PushResult = { status: "pushed" | "remote-branch-changed" | "push-failed" };
@@ -141,7 +142,7 @@ type Event = { at: number } & (
     "agent-settled" | "agent-stop-requested" | "agent-stop-block-closed" | "agent-stopped" })
   | { kind: "task-created" | "goal-created" | "checkout-fetched"; taskId: string }
   | { kind: "goal-ready" | "goal-accepted" | "operation-started"; goalId: string }
-  | { kind: "operation-escalated"; goalId: string; agentId: string }
+  | { kind: "operation-escalated" | "plan-amended"; goalId: string; agentId: string }
   | { kind: "checkout-fetched"; workRepositoryId: number }
   | ({ kind: "checkout-failed"; error: CheckoutError } & ({ taskId: string } | { workRepositoryId: number }))
   | { kind: "branch-pushed" | "pull-request-delivered" | "forge-gate-waiting" |
@@ -242,11 +243,13 @@ export function openRecord(path: string) {
       WHERE o.id = ? ORDER BY w.id`).all(operationId) as { id: number; address: string }[])
       .map(({ id, address }) => ({ ...workRepositoryById(id)!, address }));
   }
-  function latestPlan(operationId: string) {
-    const row = db.prepare("SELECT version, attempt_id AS attemptId, plan FROM plans WHERE operation_id = ? ORDER BY version DESC LIMIT 1")
-      .get(operationId) as { version: number; attemptId: string; plan: string } | undefined;
+  function planVersion(operationId: string, version?: number) {
+    const row = db.prepare(`SELECT version, attempt_id AS attemptId, plan FROM plans WHERE operation_id = ?
+      ${version === undefined ? "ORDER BY version DESC LIMIT 1" : "AND version = ?"}`)
+      .get(operationId, ...(version === undefined ? [] : [version])) as { version: number; attemptId: string | null; plan: string } | undefined;
     if (row) return { ...row, plan: JSON.parse(row.plan) as Plan };
   }
+  const latestPlan = (operationId: string) => planVersion(operationId);
   function operationStatuses(): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
       json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
@@ -511,7 +514,7 @@ export function openRecord(path: string) {
         .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates));
     },
     goalForTask, goalById, goalForRepository,
-    insertPlan(operationId: string, attemptId: string, plan: Plan) {
+    insertPlan(operationId: string, attemptId: string | null, plan: Plan) {
       return db.prepare(`INSERT INTO plans (operation_id, version, attempt_id, plan)
         SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ? FROM plans WHERE operation_id = ? RETURNING version`)
         .get(operationId, attemptId, JSON.stringify(plan), operationId)!.version as number;
@@ -537,14 +540,25 @@ export function openRecord(path: string) {
       return db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND plan_key IS NOT NULL ORDER BY rowid")
         .all(operationId).map(row => task(row.id as string)!);
     },
+    updatePlanTask({ id, role, instructions, workRepositoryId, planTask, state }: Omit<Task, "attemptId">) {
+      db.prepare(`UPDATE tasks SET role = ?, instructions = ?, work_repository_id = ?, milestone_position = ?, plan_dependencies = ?, state = ?
+        WHERE id = ?`).run(role, instructions, workRepositoryId ?? null, planTask!.milestone, JSON.stringify(planTask!.dependencies), state, id);
+    },
+    resetPlanReadiness(operationId: string) {
+      db.prepare("UPDATE tasks SET state = 'pending' WHERE operation_id = ? AND plan_key IS NOT NULL AND state = 'ready'").run(operationId);
+    },
     planAgents(operationId: string, role: string) {
       return db.prepare(`SELECT id FROM agents WHERE operation_id = ? AND role = ? AND role_kind = 'specialist'
         AND NOT EXISTS (SELECT 1 FROM retirements WHERE agent_id = agents.id) ORDER BY rowid DESC`)
         .all(operationId, role).map(row => agent(row.id as string)!);
     },
-    workspaceMoves(taskId: string) {
+    pendingPlanMoves(operationId: string) {
+      return !!db.prepare(`SELECT 1 FROM git_effects e JOIN tasks t ON e.task_id = t.id
+        WHERE t.operation_id = ? AND e.result IS NULL AND json_extract(e.request, '$.kind') = 'move-workspace'`).get(operationId);
+    },
+    workspaceMoves(taskId: string, planVersion: number) {
       return db.prepare(`SELECT request, result FROM git_effects WHERE task_id = ? AND json_extract(request, '$.kind') = 'move-workspace'
-        ORDER BY rowid`).all(taskId).map(row => ({ request: JSON.parse(row.request as string) as MoveWorkspaceEffect,
+        AND json_extract(request, '$.planVersion') = ? ORDER BY rowid`).all(taskId, planVersion).map(row => ({ request: JSON.parse(row.request as string) as MoveWorkspaceEffect,
         result: row.result === null ? null : JSON.parse(row.result as string) as WorkspaceMove }));
     },
     readyPlanTask(taskId: string) {
@@ -830,7 +844,10 @@ export function openRecord(path: string) {
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
       }
       if (typeof version === "number" && version >= 0 && version <= 35) db.exec(planExecution);
-      else if (version !== 36) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 36) {
+        db.exec(planAmendments);
+        if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
+      } else if (version !== 37) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -840,7 +857,7 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase, latestPlan,
+    stopPhase, latestPlan, planVersion,
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as

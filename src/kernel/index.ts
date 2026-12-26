@@ -77,7 +77,9 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         for (const { nonApplicableGates: _, milestones: _milestones, ...operation } of record.operationStatuses()) {
           const taskCounts = { pending: 0, ready: 0, assigned: 0, done: 0, failed: 0 };
           if (operation.state === "running") {
-            for (const task of tasks.values()) if (task.operationId === operation.id && task.planTask) taskCounts[task.state]++;
+            for (const task of tasks.values()) {
+              if (task.operationId === operation.id && task.planTask && task.state !== "cancelled") taskCounts[task.state]++;
+            }
           }
           reply.operations.push({ ...operation, ...(operation.state === "running" && { taskCounts }) });
           if (tooLarge()) { reply.operations.pop(); reply.truncated = true; break; }

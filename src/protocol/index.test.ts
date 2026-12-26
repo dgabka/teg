@@ -57,6 +57,20 @@ test("Plan review commands distinguish submission versions from failed-attempt r
   ]) assert.throws(() => decodeAgentCommand(JSON.stringify(command)), ProtocolError);
 });
 
+test("a Plan amendment accepts only typed changes and requires a version", () => {
+  const base = { version, sequence: 2, kind: "amend-plan", operationId: "operation", planVersion: 1 };
+  const task = { key: "second", role: "engineer", instructions: "Prepare the work", dependencies: ["first"] };
+  const changes = [{ kind: "add-segment", milestone: "Finish" }, { kind: "add-task", task, at: { segment: 2 } },
+    { kind: "update-task", key: "second", repository: null, at: { segment: 2, position: 1 } }, { kind: "cancel-task", key: "first" }];
+  const command = { ...base, changes };
+  assert.deepEqual(decodeAgentCommand(JSON.stringify(command)), command);
+  for (const invalid of [{ ...command, planVersion: undefined }, { ...base, changes: [] },
+    { ...base, changes: [{ ...changes[0], gates: [] }] },
+    { ...base, changes: [{ ...changes[1], at: { segment: 0 } }] },
+    { ...base, changes: [{ ...changes[2], instructions: "x".repeat(maxFrameBytes) }] },
+  ]) assert.throws(() => decodeAgentCommand(JSON.stringify(invalid)), ProtocolError);
+});
+
 test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {
   const data = Buffer.from('{"agentId":"ż"}\n{}\n');
   const buffer = Buffer.alloc(data.indexOf(0xc5) + 1);

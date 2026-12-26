@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  acceptPlan, agentCommandFrameLimit, agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
+  acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
   identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOutcome, rerunFailedCI, sameLaunch,
   returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
@@ -24,7 +24,7 @@ type Pi = {
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
       typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
-      typeof acceptPlan | typeof returnPlan;
+      typeof acceptPlan | typeof returnPlan | typeof amendPlan;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -184,6 +184,18 @@ export default async function teg(pi: Pi) {
           return { content: [{ type: "text", text: "Plan accepted." }] };
         },
       });
+      pi.registerTool({ name: "amend_plan", label: "Amend Plan", parameters: amendPlan,
+        description: "Apply changes to your accepted Plan as one batch. Give the current Plan version and identify existing Tasks by key. " +
+          "Add segments at the end. Use 1-based segment and Task positions, evaluated in change order; omit position to append. " +
+          "Set repository to null to remove it. To split a Task, cancel it and add its replacements. " +
+          "To retry a failed or blocked Task, update it; do not cancel it unless it should no longer run.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          const amendment = validate(amendPlan, input);
+          await submit({ kind: "amend-plan", ...amendment });
+          return { content: [{ type: "text", text: `Plan amended to version ${amendment.planVersion + 1}.` }] };
+        },
+      });
       pi.registerTool({ name: "return_plan", label: "Return Plan", parameters: returnPlan,
         description: "Send your Operation's latest submitted Plan back to the Planner with instructions. " +
           "Give the Plan version you read, or omit it to retry the current failed or blocked planning attempt.",
@@ -250,7 +262,8 @@ export default async function teg(pi: Pi) {
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
-          "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return" }[command.kind];
+          "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return",
+          "amend-plan": "Plan amendment" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });

@@ -600,8 +600,10 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
   }
 });
 
-for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untracked file is not reused" :
-  "one Engineer completes a two-repository Plan in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
+for (const scenario of ["clean", "dirty", "blocked"]) test(scenario === "dirty" ? "an Engineer that leaves an untracked file is not reused" :
+  scenario === "blocked" ? "the Director amends a blocked Task and the same Conversation completes it" :
+    "one Engineer completes a two-repository Plan in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
+  const dirty = scenario === "dirty";
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
@@ -626,6 +628,11 @@ for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untr
       if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: "Plan the library and consumer",
         definition: definition.name, repositories: repositories.map(({ source }) => ({ address: source })) } };
       if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
+      if (last.includes('Plan Task "library": Attempt reported blocked')) {
+        const submitted = input.find(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))!;
+        return { tool: "amend_plan", args: { operationId: /^Operation: (.+)$/m.exec(text(submitted))![1], planVersion: 1,
+          changes: [{ kind: "update-task", key: "library", instructions: "Use the API draft" }] } };
+      }
       const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
       if (taskIndex === -1) return "Noted";
       const brief = text(input[taskIndex]);
@@ -633,6 +640,7 @@ for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untr
       const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
       if (brief.includes("submit_plan")) return outputs.length ? "Planned" : { tool: "submit_plan", args: { attemptId, segments } };
       const second = brief.includes("Use the shared API");
+      const retry = brief.includes("Use the API draft");
       const repo = second ? consumer.source : library.source;
       assert.ok(brief.includes(`Repository this Task changes: ${JSON.stringify(repo)}`));
       if (!outputs.length) {
@@ -640,12 +648,19 @@ for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untr
         const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.source)}: `))!;
         const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.source)}: `.length)) as string;
         if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty);
+        if (scenario === "blocked" && !second && !retry) {
+          return { tool: "bash", args: { command: `printf 'shared API\\n' > ${JSON.stringify(join(workspace, "draft.txt"))}` } };
+        }
+        if (retry) assert.ok(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")));
         const write = second ? `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
-          : `printf 'shared API\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
+          : retry ? "mv draft.txt api.txt" : `printf 'shared API\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
         return { tool: "bash", args: { command: `set -e; cd ${JSON.stringify(workspace)}; ${write}; git add api.txt; ` +
           `git commit -m 'Add ${second ? "consumer" : "library"} API'; git rev-parse HEAD` } };
       }
       if (outputs.length === 1) {
+        if (scenario === "blocked" && !second && !retry) {
+          return { tool: "report_task_outcome", args: { attemptId, result: "blocked", summary: "Need approval to use the draft" } };
+        }
         const commit = outputs[0].output!.trim().split("\n").at(-1);
         assert.match(commit ?? "", /^[a-f0-9]{40}$/);
         return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Updated API", commit } };
@@ -680,7 +695,8 @@ for (const dirty of [false, true]) test(dirty ? "an Engineer that leaves an untr
     const [first, second] = tasks();
     assert.equal(first.agentId === second.agentId, !dirty);
     assert.notEqual(first.attemptId, second.attemptId);
-    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : 2);
+    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" ? 3 : 2);
+    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" ? 2 : 1);
     const kept = record.keptWorkspaces();
     if (dirty) {
       assert.equal(kept.length, 1);

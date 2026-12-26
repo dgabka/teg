@@ -1,5 +1,5 @@
 import { maxFrameBytes, version } from "../../protocol/index.ts";
-import type { JournalReport, Plan } from "../../protocol/index.ts";
+import type { JournalReport, Plan, PlanTask } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
@@ -13,11 +13,28 @@ export function submitPlan(tx: Tx, agentId: string, input: Extract<JournalReport
   }
   if (attempt.reported || attempt.outcome || task.state !== "assigned") return reject("already-reported");
   const operation = tx.operation(task.operationId)!;
+  const checked = validatePlan(tx, operation.id, segments);
+  if (!checked.ok) return checked;
+  const plan = checked.value;
+  const planVersion = tx.insertPlan(operation.id, attemptId, plan);
+  const summary = `Plan version ${planVersion} submitted.`;
+  const file = `plan-${planVersion}.json`;
+  tx.setReported(attemptId, { result: "done", summary });
+  tx.finishOutcome(attemptId, "done");
+  tx.finishTask(task.id, "done");
+  tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at: options.clock.now() });
+  tx.requestMessage(operation.directorId, { version, kind: "operation-notice", id: options.newId(),
+    operationId: operation.id, goalId: operation.goalId, text: summary, file }, { name: file, text: JSON.stringify(plan, null, 2) });
+  return ok(undefined);
+}
+
+export function validatePlan(tx: Tx, operationId: string, segments: { milestone?: string; tasks: PlanTask[] }[]) {
+  const operation = tx.operation(operationId)!;
   const invalid = (detail: string) => reject("invalid-plan", detail);
   const invalidTask = (key: string, detail: string) => invalid(`Task ${JSON.stringify(key)}: ${detail}`);
   if (!segments.length) return invalid("The Plan has no segments.");
   const repositories = new Set(tx.operationWorkRepositories(operation.id).flatMap(({ address, repository }) => [address, repository]));
-  const tasks = new Map<string, { segment: number; dependencies: string[] }>();
+  const tasks = new Map<string, { segment: number; dependencies: string[]; cancelled?: true }>();
   const plan: Plan = { segments: [] };
   for (const [index, segment] of segments.entries()) {
     if (!segment.tasks.length) {
@@ -28,19 +45,20 @@ export function submitPlan(tx: Tx, agentId: string, input: Extract<JournalReport
       return invalid(`Segment ${index + 1} needs a Milestone name.`);
     }
     plan.segments.push({ ...segment, milestone: segment.milestone ?? "Final" });
-    for (const { key, role, repository, instructions, dependencies } of segment.tasks) {
+    for (const { key, role, repository, instructions, dependencies, cancelled } of segment.tasks) {
       if (tasks.has(key)) return invalidTask(key, "duplicate key.");
       if (!Object.hasOwn(operation.definition.staffing, role)) return invalidTask(key, "Role is outside the Operation's staffing.");
       if (repository !== undefined && !repositories.has(repository)) return invalidTask(key, "repository is outside the Operation.");
       // Use the ordinary Task instructions allowance, leaving space for the delivery envelope and Workspace brief.
       if (Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2) return invalidTask(key, "instructions are too large for a Task message.");
-      tasks.set(key, { segment: index, dependencies });
+      tasks.set(key, { segment: index, dependencies, cancelled });
     }
   }
   for (const [key, task] of tasks) {
     for (const dependency of task.dependencies) {
       const dependencyTask = tasks.get(dependency);
       if (!dependencyTask) return invalidTask(key, "unknown dependency key.");
+      if (!task.cancelled && dependencyTask.cancelled) return invalidTask(key, "cancelled dependency.");
       if (dependencyTask.segment > task.segment) return invalidTask(key, "dependency is in a later segment.");
     }
   }
@@ -65,14 +83,5 @@ export function submitPlan(tx: Tx, agentId: string, input: Extract<JournalReport
       }
     }
   }
-  const planVersion = tx.insertPlan(operation.id, attemptId, plan);
-  const summary = `Plan version ${planVersion} submitted.`;
-  const file = `plan-${planVersion}.json`;
-  tx.setReported(attemptId, { result: "done", summary });
-  tx.finishOutcome(attemptId, "done");
-  tx.finishTask(task.id, "done");
-  tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at: options.clock.now() });
-  tx.requestMessage(operation.directorId, { version, kind: "operation-notice", id: options.newId(),
-    operationId: operation.id, goalId: operation.goalId, text: summary, file }, { name: file, text: JSON.stringify(plan, null, 2) });
-  return ok(undefined);
+  return ok(plan);
 }

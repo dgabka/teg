@@ -31,10 +31,10 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const idle = !plan && !replacePlanner && tx.idleAgents(task.role, task.operationId).find(agent =>
     agent.roleKind === "specialist" && connected.includes(agent.agentId) &&
     (original ? agent.agentId === original.agentId : coversWorkspaces(agent)));
-  if (original && !idle && tx.stopPhase(original.agentId) !== "stopped" &&
+  if (!plan && original && !idle && tx.stopPhase(original.agentId) !== "stopped" &&
     !(task.planning && tx.launchModelStatus(original) === "failed")) return reject("invalid-message");
-  if (replacePlanner) tx.clearTaskAssignment(taskId);
-  const resumeId = plan?.stoppedAgentId ?? (replacePlanner ? undefined : original?.agentId);
+  if (replacePlanner || (plan && previous && !plan.stoppedAgentId)) tx.clearTaskAssignment(taskId);
+  const resumeId = plan ? plan.stoppedAgentId : replacePlanner ? undefined : original?.agentId;
   const selected = idle ? ok(idle) : resumeId
     ? launch(tx, { agentId: resumeId }, options, connected.includes(resumeId))
     : launch(tx, { taskId }, options, false);

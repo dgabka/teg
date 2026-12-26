@@ -40,7 +40,7 @@ export const attemptFailureText: Record<AttemptFailure, string> = {
   "context-full": "Agent run ended in an error: model context is full",
 };
 const taskState = Type.Union([Type.Literal("pending"), Type.Literal("ready"), Type.Literal("assigned"),
-  Type.Literal("done"), Type.Literal("failed")]);
+  Type.Literal("done"), Type.Literal("failed"), Type.Literal("cancelled")]);
 export type TaskState = Static<typeof taskState>;
 const sandboxProbeResult = Type.Object({
   runtimeVersion: Type.Union([Type.String(), Type.Null()]), failures: Type.Array(Type.String()),
@@ -95,7 +95,17 @@ const planTask = Type.Object({ key: id, role: id, instructions: Type.String(), d
   repository: Type.Optional(repositoryFields.address) }, exact);
 const segments = Type.Array(Type.Object({ milestone: Type.Optional(nonblank), tasks: Type.Array(planTask) }, exact));
 export const submitPlan = Type.Object({ attemptId: id, segments }, exact);
-export type Plan = { segments: { milestone: string; tasks: Static<typeof planTask>[] }[] };
+export type PlanTask = Static<typeof planTask> & { cancelled?: true };
+export type Plan = { segments: { milestone: string; tasks: PlanTask[] }[] };
+const placement = Type.Object({ segment: positiveLimit, position: Type.Optional(positiveLimit) }, exact);
+export const amendPlan = Type.Object({ operationId: id, planVersion: positiveLimit, changes: Type.Array(Type.Union([
+  Type.Object({ kind: Type.Literal("add-segment"), milestone: nonblank }, exact),
+  Type.Object({ kind: Type.Literal("add-task"), task: planTask, at: placement }, exact),
+  Type.Object({ kind: Type.Literal("update-task"), key: id, role: Type.Optional(id), instructions: Type.Optional(Type.String()),
+    dependencies: Type.Optional(Type.Array(id)), repository: Type.Optional(Type.Union([repositoryFields.address, Type.Null()])),
+    at: Type.Optional(placement) }, exact),
+  Type.Object({ kind: Type.Literal("cancel-task"), key: id }, exact),
+]), { minItems: 1 }) }, exact);
 export const acceptPlan = Type.Object({ operationId: id, planVersion: positiveLimit }, exact);
 export const returnPlan = Type.Object({ operationId: id, planVersion: Type.Optional(positiveLimit), instructions: nonblank }, exact);
 const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
@@ -143,6 +153,7 @@ const baseMessages = {
     sequence, ...escalateOperation.properties }, exact),
   directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
   directorReturnPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("return-plan"), sequence, ...returnPlan.properties }, exact),
+  directorAmendPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("amend-plan"), sequence, ...amendPlan.properties }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
     sequence, ...sendBackTask.properties }, exact),
   chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
@@ -297,6 +308,7 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
+  messages.directorAmendPlan,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

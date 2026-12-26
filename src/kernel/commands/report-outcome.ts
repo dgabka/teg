@@ -5,6 +5,7 @@ import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
+import { amendPlan } from "./amend-plan.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -29,7 +30,8 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" ? "specialist"
-      : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ? "director" : "chief");
+      : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" || input.kind === "amend-plan"
+        ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -52,9 +54,9 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId, result.value);
     return result;
   }
-  if (input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan") {
+  if (input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" || input.kind === "amend-plan") {
     const result = input.kind === "escalate-operation" ? escalateOperation(tx, identity, input, options)
-      : reviewPlan(tx, agentId, input, options);
+      : input.kind === "amend-plan" ? amendPlan(tx, agentId, input, options) : reviewPlan(tx, agentId, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }

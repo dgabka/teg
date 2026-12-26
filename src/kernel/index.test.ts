@@ -88,7 +88,81 @@ test("an accepted Plan dispatches one dependency-ready Task in Plan order and st
   assert.ok(kernel.dispatchPlanTasks().ok);
   assert.deepEqual(tasks().map(task => task.attemptId), [null, base.attemptId, null, null]);
   assert.equal(kernel.pendingEffects().some(effect => effect.kind === "move-workspace"), false);
-  assert.deepEqual(notices(), ["Attempt reported blocked: Need input"]);
+  assert.deepEqual(notices(), ['Plan Task "base": Attempt reported blocked: Need input']);
+});
+
+test("an amendment atomically cancels a Task, updates its dependent, and replays once", t => {
+  const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("second", ["first"])] },
+  ]);
+  const director = { agentId: directorId, launchNumber: 1 };
+  const amendment = { version: 1, kind: "amend-plan", sequence: 2, operationId, planVersion: 1,
+    changes: [{ kind: "cancel-task", key: "first" }] } as const;
+  const original = record.latestPlan(operationId);
+  const snapshot = () => ({ status: kernel.status(), events: record.events(), effects: kernel.pendingEffects() });
+  const before = snapshot();
+  const invalid = kernel.applyReport(director, { ...amendment, changes: [...amendment.changes] });
+  assert.ok(!invalid.ok);
+  assert.match(invalid.detail ?? "", /second.*cancelled dependency/);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual(record.latestPlan(operationId), original);
+  const fixed = { ...amendment, changes: [...amendment.changes, { kind: "update-task" as const, key: "second", dependencies: [] }] };
+  assert.ok(kernel.applyReport(director, fixed).ok);
+  assert.ok(kernel.applyReport(director, fixed).ok);
+  assert.equal(record.latestPlan(operationId)?.version, 2);
+  assert.equal(record.events().filter(event => event.kind === "plan-amended").length, 1);
+  assert.deepEqual(record.planVersion(operationId, 1), original);
+  assert.equal(record.latestPlan(operationId)?.plan.segments[0].tasks[0].cancelled, true);
+  assert.equal(tasks()[0].state, "cancelled");
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].state, "assigned");
+  assert.equal(record.transaction(tx => ({ ok: true, milestone: tx.currentMilestone(operationId)?.position })).milestone, 2);
+});
+
+test("amendments add and reorder Tasks and segments but cannot edit done or running Tasks", t => {
+  const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("second"), planTask("third")] },
+  ]);
+  const amend = (changes: Extract<JournalReport, { kind: "amend-plan" }>["changes"], planVersion = 1) =>
+    kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2, operationId, planVersion, changes });
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first] = tasks();
+  const { identity } = startAssignedAgent(kernel, first.agentId!);
+  assert.equal(amend([{ kind: "cancel-task", key: "first" }]).ok, false);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done" }).ok);
+  assert.equal(amend([{ kind: "add-task", task: planTask("past"), at: { segment: 1 } }]).ok, false);
+  assert.equal(amend([{ kind: "update-task", key: "first", instructions: "Again" }]).ok, false);
+  const changes = [
+    { kind: "add-segment", milestone: "Follow-up" },
+    { kind: "update-task", key: "second", at: { segment: 3 } },
+    { kind: "add-task", task: planTask("added", [], "/source"), at: { segment: 2, position: 1 } },
+    { kind: "update-task", key: "added", role: "planner", repository: "/another", instructions: "Review the other repository" },
+    { kind: "update-task", key: "third", dependencies: ["added"] },
+  ] satisfies Extract<JournalReport, { kind: "amend-plan" }>["changes"];
+  assert.deepEqual(amend(changes, 2), { ok: false, reason: "plan-version-mismatch" });
+  assert.equal(amend([...changes, { kind: "update-task", key: "added", dependencies: ["third"] }]).ok, false);
+  assert.equal(tasks().length, 3);
+  assert.ok(amend(changes).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [, second, third, added] = tasks();
+  assert.equal(second.planTask!.milestone, 3);
+  assert.equal(third.state, "pending");
+  assert.equal(added.state, "assigned");
+  assert.equal(added.role, "planner");
+  assert.equal(added.planTask!.repository, "/another");
+  assert.deepEqual(kernel.status().operations![0].milestones?.map(({ name }) => name), ["First", "Final", "Follow-up"]);
+});
+
+test("a segment with only a cancelled Task still reaches its Gate", t => {
+  const { kernel, operationId, directorId, tasks, notices } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("unused")] }, { tasks: [planTask("later")] },
+  ], [{ kind: "command", name: "Tests", command: "true" }]);
+  assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
+    operationId, planVersion: 1, changes: [{ kind: "cancel-task", key: "unused" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(tasks().map(task => task.state), ["cancelled", "pending"]);
+  assert.deepEqual(notices(), ['Milestone "First": all Tasks done or cancelled; waiting for Gates.']);
 });
 
 function startAssignedAgent(kernel: ReturnType<typeof createKernel>, agentId: string, launchNumber = 1) {
@@ -157,6 +231,60 @@ for (const refused of [false, true]) test(`Plan dispatch ${refused ? "keeps a re
   assert.deepEqual(notices(), ['Milestone "First": all Tasks done; passed.']);
 });
 
+test("an amendment supersedes preparation for a Task without losing an unfinished Workspace move", t => {
+  const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("first"), planTask("next"), planTask("other")] }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first] = tasks();
+  const { identity, messageId } = startAssignedAgent(kernel, first.agentId!);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done" }).ok);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
+  assert.ok(kernel.requestIdleStops().ok);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const moves = kernel.pendingEffects().filter(effect => effect.kind === "move-workspace");
+  assert.equal(moves.length, 2);
+  assert.equal(moves[0].taskId, tasks()[1].id);
+  assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
+    operationId, planVersion: 1, changes: [{ kind: "cancel-task", key: "next" }] }).ok);
+  for (const move of moves) {
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    assert.equal(tasks()[2].attemptId, null);
+    assert.ok(kernel.workspaceMoved(move.id, { moved: true }).ok);
+  }
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const replacement = kernel.pendingEffects().filter(effect => effect.kind === "move-workspace");
+  assert.equal(replacement.length, 2);
+  for (const move of replacement) {
+    assert.equal(move.taskId, tasks()[2].id);
+    assert.ok(kernel.workspaceMoved(move.id, { moved: true }).ok);
+  }
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(tasks().map(task => task.state), ["done", "cancelled", "assigned"]);
+  assert.equal(tasks()[2].agentId, identity.agentId);
+});
+
+for (const runError of [false, true]) test(`an amended Task uses a different Agent after ${runError ? "a run error" : "a Role change"}`, t => {
+  const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("work")] }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [first] = tasks();
+  const { identity, messageId } = startAssignedAgent(kernel, first.agentId!);
+  if (!runError) assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "failed", summary: "Failed" }).ok);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: runError }).ok);
+  assert.ok(kernel.requestIdleStops().ok);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
+    operationId, planVersion: 1, changes: [{ kind: "update-task", key: "work", role: runError ? "engineer" : "planner" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [retry] = tasks();
+  assert.equal(retry.state, "assigned");
+  assert.notEqual(retry.agentId, first.agentId);
+  assert.notEqual(retry.attemptId, first.attemptId);
+  assert.equal(record.agent(retry.agentId!)?.role, runError ? "engineer" : "planner");
+  assert.equal(record.attempt(first.attemptId!)?.outcome, "failed");
+});
+
 test("a recorded copy resumes once, advances only its repository, and releases the next segment", async t => {
   const root = mkdtempSync(testRootPrefix());
   let closeOriginal: (() => void) | undefined;
@@ -204,11 +332,12 @@ test("a recorded copy resumes once, advances only its repository, and releases t
   } finally { reopened.close(); }
 });
 
-test("a Plan commit containing an Operation ID is refused and holds independent work", t => {
-  const { kernel, operationId, tasks, notices } = acceptedPlan(t, [{ tasks: [planTask("first", [], "/source"), planTask("independent")] }]);
+test("a rejected Plan commit holds independent work and the same Agent can amend it", t => {
+  const { kernel, record, operationId, directorId, tasks, notices } = acceptedPlan(t, [{ tasks: [planTask("first", [], "/source"), planTask("independent")] }]);
   assert.ok(kernel.dispatchPlanTasks().ok);
   const [first] = tasks();
-  const { identity } = startAssignedAgent(kernel, first.agentId!);
+  const { identity, messageId } = startAssignedAgent(kernel, first.agentId!);
+  const conversation = record.agent(identity.agentId)!.spec.sessionId;
   assert.ok(kernel.reportOutcome(identity, { attemptId: first.attemptId!, result: "done", summary: "Done", commit: "3".repeat(40) }).ok);
   const [effect] = kernel.pendingEffects().filter(effect => effect.kind === "copy-commit");
   assert.ok(kernel.copyCommitFinished(effect.id, { status: "accepted", commits: [
@@ -219,7 +348,33 @@ test("a Plan commit containing an Operation ID is refused and holds independent 
   assert.equal(rejected.outcome, "invalid-commit-message");
   assert.equal(rejected.resultCommit, preparedCheckout.startCommit);
   assert.equal(independent.state, "pending");
-  assert.deepEqual(notices(), [`Commit ${effect.commit} rejected: invalid-commit-message.`]);
+  assert.deepEqual(notices(), [`Plan Task "first": Commit ${effect.commit} rejected: invalid-commit-message.`]);
+  const changes = [{ kind: "update-task" as const, key: "first", instructions: "Remove the internal reference from the commit message" }];
+  assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
+    operationId, planVersion: 1, changes }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].attemptId, null);
+  assert.equal(record.agent(identity.agentId)?.launchNumber, 1);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
+  assert.ok(kernel.requestIdleStops().ok);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const [retry, waiting] = tasks();
+  assert.equal(waiting.state, "pending");
+  assert.equal(retry.agentId, identity.agentId);
+  assert.notEqual(retry.attemptId, first.attemptId);
+  assert.equal(record.agent(retry.agentId!)?.spec.sessionId, conversation);
+  assert.ok(!kernel.pendingEffects().some(effect => effect.kind === "move-workspace" ||
+    (effect.kind === "create-workspace" && effect.agentId === retry.agentId)));
+  const revised = startAssignedAgent(kernel, retry.agentId!, 2);
+  const commit = "4".repeat(40);
+  assert.ok(kernel.reportOutcome(revised.identity, { attemptId: retry.attemptId!, result: "done", summary: "Done", commit }).ok);
+  const [copy] = kernel.pendingEffects().filter(effect => effect.kind === "copy-commit");
+  assert.equal(copy.base, effect.base);
+  assert.ok(kernel.copyCommitFinished(copy.id, acceptedCopy).ok);
+  assert.equal(tasks()[0].resultCommit, commit);
+  assert.equal(tasks()[0].state, "done");
 });
 
 test("Plan Tasks cannot report a commit without a repository and later segments wait for Gates", t => {
