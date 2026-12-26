@@ -226,6 +226,10 @@ export function openRecord(path: string) {
         nonApplicableGates: JSON.parse(non_applicable_gates) as string[] };
     }
   }
+  function operationWorkRepositories(operationId: string) {
+    return (db.prepare(`SELECT w.id FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id
+      WHERE o.id = ? ORDER BY w.id`).all(operationId) as { id: number }[]).map(({ id }) => workRepositoryById(id)!);
+  }
   function operationStatuses(): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
       json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates
@@ -321,7 +325,7 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase, taskWorkRepository,
+    stopPhase, taskWorkRepository, operationWorkRepositories,
     lastMessageSent({ agentId, launchNumber }: LaunchIdentity) {
       return db.prepare(`SELECT message_id FROM events WHERE agent_id = ? AND launch_number = ? AND kind = 'message-sent'
         ORDER BY sequence DESC LIMIT 1`).get(agentId, launchNumber)?.message_id as string | undefined;
@@ -473,12 +477,12 @@ export function openRecord(path: string) {
     },
     goalForTask, goalById, goalForRepository,
     operationsReadyForPlanning() {
-      return db.prepare(`SELECT o.id AS operationId, w.id AS workRepositoryId
-        FROM operations o JOIN work_repositories w ON w.goal_id = o.goal_id
-        WHERE o.state = 'planning' AND w.checkout IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM work_repositories other WHERE other.goal_id = o.goal_id AND other.id <> w.id)
+      return db.prepare(`SELECT o.id AS operationId FROM operations o
+        WHERE o.state = 'planning'
+          AND EXISTS (SELECT 1 FROM work_repositories w WHERE w.goal_id = o.goal_id)
+          AND NOT EXISTS (SELECT 1 FROM work_repositories w WHERE w.goal_id = o.goal_id AND w.checkout IS NULL)
           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.operation_id = o.id AND t.planning = 1)
-        ORDER BY o.rowid`).all() as { operationId: string; workRepositoryId: number }[];
+        ORDER BY o.rowid`).all() as { operationId: string }[];
     },
     operationRepositoryOwner(workRepositoryId: number) {
       return db.prepare(`SELECT w.address, o.goal_id AS goalId, o.id AS operationId

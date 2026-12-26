@@ -5,7 +5,7 @@ import { messages, modelCombination, operationDefinition, roleKind } from "../pr
 export type { OperationDefinition } from "../protocol/index.ts";
 
 const exact = { additionalProperties: false };
-const { extensions, mcpServers, confinement } = messages.launchSpec.properties;
+const { extensions, mcpServers, confinement } = messages.launchSpec.allOf[0].properties;
 const path = Type.String({ pattern: "^[^\\u0000]+$" });
 const forge = Type.Object({
   host: Type.String({ pattern: "^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*$" }),

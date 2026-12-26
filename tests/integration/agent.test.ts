@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { git } from "../../src/adapters/git/index.ts";
 import { piModelLogin } from "../../src/adapters/model-login/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
@@ -438,7 +439,7 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
     if (operationId && text.includes(question)) return { tool: "list_goals", args: {} };
     return "Noted";
   };
-  const endpoint = await startScriptedModel(Array.from({ length: 10 }, () => answer));
+  const endpoint = await startScriptedModel(Array.from({ length: 14 }, () => answer));
   t.after(() => endpoint.close());
   const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
@@ -480,7 +481,10 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
     assert.ok(stdout.includes(`${operation.id}: planning`) && stdout.includes(operation.directorId));
     assert.match(stdout, /Command Gate does not apply: "Check a third library"/);
     assert.doesNotMatch(stdout, /Command Gate does not apply: "Check the second library"/);
-    await waitFor(() => daemon.agent(operation.directorId)?.state === "stopped", "Director did not settle");
+    await waitFor(() => {
+      const agents = record.agentStatuses().filter(agent => agent.roleKind !== "chief");
+      return agents.length === 2 && agents.every(agent => agent.state === "stopped");
+    }, "Director or Planner did not settle");
     assert.deepEqual((await rex.listBlocks(rexSession)).map(block => block.block_id), [chiefBlock]);
   } finally {
     record.close();
@@ -488,14 +492,32 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
   }
 });
 
-test("the Planner reads its start commit and only the Director receives its blocker", {
+for (const count of [1, 2]) test(`the Planner reads ${count} start commit(s) and only the Director receives its blocker`, {
   timeout: 25_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
   const session = await rex.createSession("teg");
-  const { source, first } = await bareRepository(paths.home);
+  const repositories = await Promise.all(Array.from({ length: count }, async (_, i) => {
+    const root = join(paths.home, `repo-${i}`);
+    await mkdir(root);
+    const { source, author, first, push } = await bareRepository(root);
+    if (count === 1) return { address: source, source, start: first, contents: "first" };
+    const name = `Author ${i}`, email = `author-${i}@example.invalid`, contents = `start-${i}`, agentsMd = `Instructions ${i}`;
+    await writeFile(join(author, "AGENTS.md"), agentsMd);
+    fixtureGit(author, "add", "AGENTS.md");
+    fixtureGit(author, "remote", "add", "origin", source);
+    fixtureGit(author, "config", "user.name", name);
+    fixtureGit(author, "config", "user.email", email);
+    const start = await push(contents);
+    const { gitDir, workspace } = repositoryPaths(paths.state, source);
+    const checkout = await git.fetchCheckout({ source: author, repository: source, gitDir });
+    assert.ok(!("error" in checkout));
+    const peer = workspace("earlier-agent");
+    await git.createWorkspace({ gitDir, path: peer, branch: "teg/other-task/earlier-agent", commit: first, identity: checkout.identity });
+    return { address: author, source, start, contents, agentsMd, name, email, peer, gitDir };
+  }));
   const prompt = "Start the source review";
   const instructions = "Review the source and prepare a Plan";
   const blocker = "Planning cannot proceed without a target platform";
@@ -505,7 +527,7 @@ test("the Planner reads its start commit and only the Director receives its bloc
       content?: { text?: string }[]; output?: string }[] };
     const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
     if (text(input.at(-1)!) === prompt) return { tool: "start_operation", args: { title: "Review source", instructions,
-      definition: definition.name, repositories: [{ address: source }] } };
+      definition: definition.name, repositories: repositories.map(({ address }) => ({ address })) } };
     const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
     if (taskIndex === -1) return "Noted";
     const brief = text(input[taskIndex]);
@@ -513,12 +535,24 @@ test("the Planner reads its start commit and only the Director receives its bloc
     if (outputs.length === 0) {
       assert.ok(brief.includes(instructions));
       assert.match(brief, /uncommitted or untracked/);
-      return { tool: "bash", args: { command: "set -e; cat file.txt; printf '\\n'; git rev-parse HEAD" } };
+      if (count === 1) return { tool: "bash", args: { command: "set -e; cat file.txt; printf '\\n'; git rev-parse HEAD" } };
+      assert.match(brief, /read AGENTS\.md in each Workspace/);
+      const commands = repositories.map(({ source, peer, gitDir }) => {
+        const line = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(source)}: `));
+        assert.ok(line, `No Workspace listed for ${source}`);
+        const path = JSON.parse(line.slice(JSON.stringify(source).length + 2)) as string;
+        const protectedFiles = [join(peer!, "file.txt"), join(gitDir!, "hooks", "pre-commit"),
+          join(gitDir!, "config"), join(gitDir!, "identities", path.split("/").at(-1)!)];
+        return `cd ${JSON.stringify(path)}; cat file.txt; echo; cat AGENTS.md; echo; git rev-parse HEAD; ` +
+          protectedFiles.map(file => `if (echo probe >> ${JSON.stringify(file)}) 2>/dev/null; then exit 90; fi; `).join("") +
+          "git commit -q --allow-empty -m 'Check repository identity'; git log -1 --format='%an <%ae> / %cn <%ce>'";
+      });
+      return { tool: "bash", args: { command: ["set -e", 'test "$PWD" = "$HOME"', ...commands].join("; ") } };
     }
     if (outputs.length === 1) {
-      const [contents, commit] = outputs[0].output!.trim().split("\n");
-      assert.equal(contents, "first");
-      assert.equal(commit, first);
+      const expected = repositories.flatMap(({ contents, agentsMd, start, name, email }) => count === 1 ? [contents, start]
+        : [contents, agentsMd, start, `${name} <${email}> / ${name} <${email}>`]);
+      assert.deepEqual(outputs[0].output!.trim().split("\n"), expected);
       return { tool: "report_task_outcome", args: { attemptId: /^Attempt: (.+)$/m.exec(brief)![1], result: "blocked", summary: blocker } };
     }
     return "Reported";

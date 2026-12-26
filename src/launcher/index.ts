@@ -70,6 +70,7 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
   // Node's extra stdio pipe is a full-duplex socket pair on Unix.
   const pi = spawn("sh", ["-c", `exec ${sandbox.command}`], {
     stdio: ["inherit", "inherit", "inherit", "pipe"], env: sandbox.env,
+    // Pi auto-loads a repository's AGENTS.md only for a single Workspace.
     cwd: spec.workspace?.path ?? spec.agentDir,
   });
   const exit = once(pi, "exit");

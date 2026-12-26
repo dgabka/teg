@@ -1016,15 +1016,14 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   } finally { await restarted.close(); }
 });
 
-test("restart adopts the Planner's Workspace before creating exactly one block", { timeout: 5000 }, async t => {
+test("restart adopts the Planner's first Workspace and creates one block with both", { timeout: 5000 }, async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = testPaths(root);
   await Promise.all([paths.state, paths.runtime].map(path => mkdir(path, { recursive: true })));
-  const { source, first, push } = await bareRepository(root);
-  const { gitDir, workspace } = repositoryPaths(paths.state, source);
-  const fetched = await git.fetchCheckout({ source, repository: source, gitDir });
-  assert.ok(!("error" in fetched));
+  const other = join(root, "other");
+  await mkdir(other);
+  const repositories = await Promise.all([bareRepository(root), bareRepository(other)]);
   const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2, gates: [] };
   const operationRoles = new Map([["engineer", { kind: "specialist" as const, env: {} }],
     ["lead", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }]]);
@@ -1034,17 +1033,22 @@ test("restart adopts the Planner's Workspace before creating exactly one block",
   const planner = await (async () => {
     try {
       const kernel = createKernel(record, { ...wiring, agentDirectory: id => join(paths.state, id),
-        workspaceDirectory: (_repo, agentId) => workspace(agentId), newId: randomUUID, clock: fakeClock() });
+        workspaceDirectory: (repo, agentId) => repositoryPaths(paths.state, repo).workspace(agentId), newId: randomUUID, clock: fakeClock() });
       passStartupProbe(kernel);
       assert.ok(kernel.ensureChief([]).ok);
       const [chief] = record.agentStatuses();
       const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
-        title: "Review source", instructions: "Prepare a Plan", repositories: [{ address: source }] },
-      { repositories: [{ source, repository: source }], gateRepositories: {} });
+        title: "Review source", instructions: "Prepare a Plan", repositories: repositories.map(({ source }) => ({ address: source })) },
+      { repositories: repositories.map(({ source }) => ({ source, repository: source })), gateRepositories: {} });
       assert.ok(started.ok && started.value && "operationId" in started.value);
-      const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
-      assert.ok(kernel.checkoutFinished(fetch.id, { repository: source, gitDir, baseBranch: fetched.baseBranch, startCommit: first,
-        identity: fetched.identity }).ok);
+      const fetches = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout");
+      for (const [i, { source, first }] of repositories.entries()) {
+        const { gitDir } = repositoryPaths(paths.state, source);
+        const fetched = await git.fetchCheckout({ source, repository: source, gitDir });
+        assert.ok(!("error" in fetched));
+        assert.ok(kernel.checkoutFinished(fetches[i].id, { repository: source, gitDir, baseBranch: fetched.baseBranch,
+          startCommit: first, identity: fetched.identity }).ok);
+      }
       assert.ok(kernel.preparePlanningTasks().ok);
       const [task] = kernel.status().tasks;
       const attempt = kernel.dispatch(task.id, []);
@@ -1056,13 +1060,16 @@ test("restart adopts the Planner's Workspace before creating exactly one block",
       return { attempt: attempt.value, operationId: started.value.operationId };
     } finally { record.close(); }
   })();
-  await push("new default head");
+  await Promise.all(repositories.map(repo => repo.push("new default head")));
   const daemon = await startDaemon(wiring);
   try {
     const { agentId, taskId } = planner.attempt;
-    assert.equal(fixtureGit(workspace(agentId), "rev-parse", "HEAD"), first);
-    assert.equal(fixtureGit(workspace(agentId), "branch", "--show-current"), `teg/${planner.operationId}/${agentId}`);
-    assert.ok(daemon.workspace(agentId, source));
+    for (const { source, first } of repositories) {
+      const workspace = daemon.workspace(agentId, source);
+      assert.ok(workspace);
+      assert.equal(fixtureGit(workspace.path, "rev-parse", "HEAD"), first);
+      assert.equal(fixtureGit(workspace.path, "branch", "--show-current"), `teg/${planner.operationId}/${agentId}`);
+    }
     assert.equal(daemon.task(taskId)?.attemptId, planner.attempt.id);
     const observed = openRecord(paths.record);
     try {

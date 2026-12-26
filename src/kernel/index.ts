@@ -151,7 +151,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => acknowledgeMessage(tx, identity, id, options.clock)),
     requestWorkspace: (taskId: string, agentId: string) => record.transaction(tx => {
       const task = tx.task(taskId);
-      return task ? requestWorkspace(tx, task, agentId, options) : reject("invalid-message");
+      return task ? requestWorkspace(tx, task, agentId) : reject("invalid-message");
     }),
     workspaceCreated: (id: string, workspace: Workspace) => record.transaction(tx => workspaceCreated(tx, id, workspace, options)),
     ensureChief: (connected: readonly string[]) => record.transaction(tx => launchesAllowed()

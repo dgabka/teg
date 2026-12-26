@@ -16,6 +16,20 @@ for (const { schema, line, valid } of fixtures) {
   });
 }
 
+test("launch specifications distinguish a single Workspace from multiple Workspaces", () => {
+  const base = { version, kind: "launch-spec", sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303", agentDir: "/agent",
+    confinement: { env: {}, hidden: [], readOnly: [], writable: ["/agent"], writeProtected: [], localSockets: false } };
+  const workspace = { path: "/work/one", gitDir: "/git/one" };
+  const workspaces = [{ repository: "/source/one", ...workspace }, { repository: "/source/two", path: "/work/two", gitDir: "/git/two" }];
+  for (const spec of [{ ...base, workspace }, { ...base, workspaces }]) {
+    assert.deepEqual(decode(messages.launchSpec, JSON.stringify(spec)), spec);
+  }
+  for (const fields of [{ workspace, workspaces }, { workspaces: [] }, { workspaces: [workspaces[0], workspace] },
+    { workspaces: [workspaces[0], { ...workspaces[1], extra: true }] }]) {
+    assert.throws(() => decode(messages.launchSpec, JSON.stringify({ ...base, ...fields })), ProtocolError);
+  }
+});
+
 for (const command of [
   { version, kind: "accept-goal", goalId: "goal-1" },
   { version, kind: "waive-forge-gate", goalId: "goal-1", commit: "1".repeat(40) },

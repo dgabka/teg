@@ -127,7 +127,7 @@ test("the extension acknowledges persisted deliveries once per frame before repo
     assert.ok(injected.includes("\n"), stderr);
     assert.deepEqual(injected.trim().split("\n").map(line => JSON.parse(line)), [{
       message: { customType: "teg-task", display: true, details: { id: "new" },
-        content: `Task: task-1\nAttempt: attempt-1\nWorkspace: none\n\n${instructions}` },
+        content: `Task: task-1\nAttempt: attempt-1\n\n${instructions}` },
       options: { deliverAs: "followUp", triggerTurn: true },
     }]);
     const next = receive(messages.messageAck, reader);

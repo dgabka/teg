@@ -170,7 +170,8 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       Array.from({ length: 1000 }, (_, i) => [`reviewer-for-area-${i}`, 1]))) };
     for (const role of Object.keys(staffing)) roles.set(role, { kind: "specialist", env: {} });
     const definition = { name: "review", director: "director", planner: "engineer", staffing, reviewCycleLimit: 2, gates: [] };
-    const kernel = createKernel(record, { ...options, newId: randomUUID, operationDefinitions: [definition] });
+    const kernel = createKernel(record, { ...options, newId: randomUUID, operationDefinitions: [definition],
+      workspaceDirectory: (repo, agentId) => `/workspaces${repo}/${agentId}` });
     passStartupProbe(kernel);
     assert.ok(kernel.ensureChief([]).ok);
     const [chief] = record.agentStatuses();
@@ -187,13 +188,18 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       assert.ok("workRepositoryId" in effect);
       const repository = record.workRepositoryById(effect.workRepositoryId)!.source;
       const result = outcome === "checkout-failed" ? { error: "repository-unavailable" as const }
+        : repository === "/another" ? { ...preparedCheckout, repository, gitDir: "/checkouts/another.git", startCommit: "2".repeat(40) }
         : { ...preparedCheckout, repository };
       assert.ok(kernel.checkoutFinished(effect.id, result).ok);
       assert.ok(kernel.checkoutFinished(effect.id, result).ok);
+      if (outcome === "multiple-repositories" && repository === "/source") {
+        assert.ok(kernel.preparePlanningTasks().ok);
+        assert.deepEqual(kernel.status().tasks, []);
+      }
     }
     assert.ok(kernel.preparePlanningTasks().ok);
     assert.ok(kernel.preparePlanningTasks().ok);
-    if (outcome === "checkout-failed" || outcome === "multiple-repositories") {
+    if (outcome === "checkout-failed") {
       assert.deepEqual(kernel.status().tasks, []);
       return;
     }
@@ -201,7 +207,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.equal(kernel.status().tasks.length, 1);
     assert.equal(task.operationId, operationId);
     assert.equal(task.role, definition.planner);
-    assert.equal(task.startCommit, preparedCheckout.startCommit);
+    if (outcome !== "multiple-repositories") assert.equal(task.startCommit, preparedCheckout.startCommit);
     const otherGoal = kernel.createGoal({ title: "Review notes", instructions: "Read the notes", role: definition.planner });
     assert.ok(otherGoal.ok);
     const outside = kernel.dispatch(otherGoal.value.taskId, []);
@@ -223,6 +229,20 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(workspace?.kind === "create-workspace");
     assert.equal(workspace.branch, `teg/${operationId}/${agentId}`);
     assert.equal(workspace.commit, preparedCheckout.startCommit);
+    if (outcome === "multiple-repositories") {
+      const second = effects.find(effect => effect.kind === "create-workspace" && effect.repository === "/another");
+      assert.ok(second?.kind === "create-workspace");
+      assert.equal(second.commit, "2".repeat(40));
+      const blocks = () => record.agentBlocks(agentId);
+      const finish = (effect: typeof workspace) => kernel.workspaceCreated(effect.id, {
+        path: effect.path, gitDir: effect.gitDir, branch: effect.branch,
+      });
+      assert.ok(finish(workspace).ok);
+      assert.deepEqual(blocks(), []);
+      assert.ok(finish(second).ok);
+      assert.ok(finish(second).ok);
+      assert.equal(blocks().length, 1);
+    }
     const delivered = effects.find(effect => effect.kind === "send-message" && effect.agentId === agentId);
     assert.ok(delivered?.kind === "send-message" && delivered.message.kind === "task-message");
     const brief = outcome === "large-staffing" ? delivered.attachment?.text : delivered.message.instructions;
@@ -234,6 +254,10 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(brief);
     assert.ok(brief.includes(instructions));
     assert.ok(brief.includes(JSON.stringify(staffing)));
+    if (outcome === "multiple-repositories") {
+      assert.match(brief, /AGENTS\.md/);
+      for (const { address } of repositories) assert.ok(brief.includes(`"${address}": "/workspaces${address}/${agentId}"`));
+    }
     assert.match(brief, /uncommitted or untracked/);
     const planner = { agentId, launchNumber: 1 };
     const summary = "Need clarification about the proposed scope";

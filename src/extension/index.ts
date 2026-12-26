@@ -304,7 +304,7 @@ export default async function teg(pi: Pi) {
                 const content = "operationId" in message
                   ? `Goal: ${message.goalId}\nOperation: ${message.operationId}\n\n${message.text}${message.file ? `\nAttachment in your private directory: ${message.file}` : ""}`
                   : message.kind === "notice" ? `Goal: ${message.goalId}\nTask: ${message.taskId}\n\n${message.text}`
-                    : `Task: ${message.taskId}\nAttempt: ${message.attemptId}\nWorkspace: ${message.workspace ?? "none"}\n\n${message.instructions}`;
+                    : `Task: ${message.taskId}\nAttempt: ${message.attemptId}${message.workspace ? `\nWorkspace: ${message.workspace}` : ""}\n\n${message.instructions}`;
                 settled = false;
                 pi.sendMessage({ customType, content, display: true, details: { id } }, { deliverAs: "followUp", triggerTurn: true });
                 // Pi signals message_end before appending, and defers the first Conversation write.

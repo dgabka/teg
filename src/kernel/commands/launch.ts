@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { identitySchema, messages, validate, version } from "../../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../../protocol/index.ts";
-import type { RoleKind, Task, Tx, Workspace } from "../../record/index.ts";
+import type { CreateWorkspaceEffect, RoleKind, Tx } from "../../record/index.ts";
 import type { forgeGateDefaults, OperationDefinition } from "../configuration.ts";
 import type { Clock } from "../ports.ts";
 import { authenticationRejection, requestAuthenticatedBlock } from "./model-token.ts";
 import { ok, reject } from "./result.ts";
-import { planWorkspace, requestWorkspace } from "./task.ts";
+import { planWorkspace, workspaceSources } from "./task.ts";
 
 export type Launch = { role: string } | { agentId: string } | { taskId: string };
 type Role = Pick<LaunchSpec, "extensions" | "mcpServers" | "model" | "instructions"> & {
@@ -28,17 +28,17 @@ export type KernelOptions = {
 };
 
 export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDirectory" | "userCheckouts" | "piProfile">,
-  role: Role, agentDir: string, workspace?: LaunchSpec["workspace"], userCheckout?: string): LaunchSpec["confinement"] {
+  role: Role, agentDir: string, workspaces: readonly { path: string; gitDir: string; userCheckout?: string }[] = []): LaunchSpec["confinement"] {
   const readOnly = new Set(options.userCheckouts);
-  if (userCheckout) readOnly.add(userCheckout);
+  for (const { userCheckout } of workspaces) if (userCheckout) readOnly.add(userCheckout);
   for (const extension of role.extensions ?? []) readOnly.add(extension);
   const hidden = [options.home, options.agentsDirectory];
   // Mask auth.json even when a checkout grant makes a parent directory readable.
   if (options.piProfile) hidden.push(options.piProfile, join(options.piProfile, "auth.json"));
   return {
     env: { ...role.env, HOME: agentDir, TMPDIR: agentDir }, hidden, readOnly: [...readOnly],
-    writable: workspace ? [agentDir, workspace.path, workspace.gitDir] : [agentDir],
-    writeProtected: workspace ? [join(workspace.gitDir, "config"), join(workspace.gitDir, "hooks")] : [],
+    writable: [agentDir, ...workspaces.flatMap(({ path, gitDir }) => [path, gitDir])],
+    writeProtected: workspaces.flatMap(({ gitDir }) => [join(gitDir, "config"), join(gitDir, "hooks"), join(gitDir, "identities")]),
     localSockets: role.localSockets === true,
   };
 }
@@ -58,7 +58,7 @@ export function ensureChief(tx: Tx, connected: readonly string[], options: Kerne
 
 export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherConnected: boolean) {
   let identity: LaunchIdentity;
-  let initial: { task: Task; workspace: Workspace } | undefined;
+  const workspaceRequests: Omit<CreateWorkspaceEffect, "id" | "kind">[] = [];
   if ("agentId" in input) {
     const phase = tx.stopPhase(input.agentId);
     if (launcherConnected || (phase && phase !== "stopped") || tx.waitingForWorkspace(input.agentId) ||
@@ -82,21 +82,23 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
-    let workspaceSpec: LaunchSpec["workspace"];
-    const checkout = task && tx.taskWorkRepository(task)?.checkout;
-    if (checkout) {
+    const sources = task ? workspaceSources(tx, task) : [];
+    if (!sources) return reject("invalid-message");
+    const workspaces = task ? sources.map(({ checkout, commit }) => {
       const workspace = planWorkspace(task, checkout, identity.agentId, options);
-      initial = { task, workspace };
-      workspaceSpec = { path: workspace.path, gitDir: workspace.gitDir };
-    }
-    const confinement = agentConfinement(options, role, agentDir, workspaceSpec, checkout?.userCheckout);
-    if (workspaceSpec && checkout?.identity) confinement.writeProtected.push(join(workspaceSpec.gitDir, "identities"));
+      const { repository, userCheckout, identity: gitIdentity } = checkout;
+      workspaceRequests.push({ ...workspace, ...identity, taskId: task.id, repository, commit,
+        ...(gitIdentity && { identity: gitIdentity }) });
+      return { repository, path: workspace.path, gitDir: workspace.gitDir, userCheckout };
+    }) : [];
+    const confinement = agentConfinement(options, role, agentDir, workspaces);
     const spec: LaunchSpec = { sessionId, agentDir, confinement,
       ...(role.model && { model: role.model }),
       ...(role.instructions !== undefined && { instructions: role.instructions }),
       ...(role.extensions && { extensions: role.extensions }),
       ...(role.mcpServers && { mcpServers: role.mcpServers }),
-      ...(workspaceSpec && { workspace: workspaceSpec }),
+      ...(workspaces.length === 1 && { workspace: { path: workspaces[0].path, gitDir: workspaces[0].gitDir } }),
+      ...(workspaces.length > 1 && { workspaces: workspaces.map(({ repository, path, gitDir }) => ({ repository, path, gitDir })) }),
     };
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
     tx.insertAgent({ ...identity, role: roleName, roleKind: role.kind ?? "specialist", provider,
@@ -104,10 +106,11 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     if (role.kind === "chief") tx.addressChiefNotices(identity.agentId);
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });
-  if (initial) {
-    const result = requestWorkspace(tx, initial.task, identity.agentId, options,
-      { launchNumber: identity.launchNumber, workspace: initial.workspace });
-    if (!result.ok) return result;
+  if (workspaceRequests.length) {
+    for (const request of workspaceRequests) {
+      tx.requestGit({ ...request, kind: "create-workspace", id: options.newId() });
+      tx.appendEvent({ kind: "workspace-requested", taskId: request.taskId, agentId: identity.agentId, at: options.clock.now() });
+    }
   } else {
     requestAuthenticatedBlock(tx, { ...identity, id: options.newId(), kind: "create-block" },
       tx.agent(identity.agentId)!.provider, options.clock.now());

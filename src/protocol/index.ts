@@ -188,7 +188,7 @@ const baseMessages = {
     probe: Type.Union([sandboxProbeResult, Type.Null()]),
   }, exact),
   launchRequest: Type.Object(launch("launch-request"), exact),
-  launchSpec: Type.Object({
+  launchSpec: Type.Intersect([Type.Object({
     version: Type.Literal(version), kind: Type.Literal("launch-spec"),
     sessionId: Type.String({ pattern: "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }),
     agentDir: absolutePath,
@@ -200,6 +200,7 @@ const baseMessages = {
       args: Type.Optional(Type.Array(Type.String({ pattern: "^[^\\u0000]*$" }))),
     }, exact), exact)),
     workspace: Type.Optional(Type.Object({ path: absolutePath, gitDir: absolutePath }, exact)),
+    workspaces: Type.Optional(Type.Array(Type.Object({ repository: nonblank, path: absolutePath, gitDir: absolutePath }, exact), { minItems: 2 })),
     confinement: Type.Object({
       hidden: Type.Array(absolutePath),
       readOnly: Type.Array(absolutePath),
@@ -208,7 +209,10 @@ const baseMessages = {
       localSockets: Type.Boolean(),
       env: Type.Record(Type.String({ pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }), Type.String({ pattern: "^[^\\u0000]*$" }), exact),
     }, exact),
-  }, exact),
+  }, exact), Type.Union([
+    Type.Object({ workspace: Type.Optional(Type.Never()) }),
+    Type.Object({ workspaces: Type.Optional(Type.Never()) }),
+  ])]),
   hello: Type.Object(launch("hello"), exact),
   helloReply: Type.Object({ ...launch("hello-reply"), roleKind }, exact),
   taskMessage: Type.Object({

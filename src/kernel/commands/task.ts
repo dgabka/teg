@@ -158,23 +158,26 @@ export function planWorkspace(task: Task, checkout: Checkout, agentId: string, o
     branch: `teg/${task.operationId ?? task.id}/${agentId}` };
 }
 
-export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: KernelOptions,
-  initial?: { launchNumber: number; workspace: Workspace }) {
+export function workspaceSources(tx: Tx, task: Task) {
+  const work = task.operationId ? tx.operationWorkRepositories(task.operationId) : [tx.taskWorkRepository(task)];
+  const sources: { checkout: Checkout; commit: string }[] = [];
+  for (const repository of work) {
+    if (!repository) continue;
+    const commit = task.planning ? repository.startCommit : repository.resultCommit;
+    if (!repository.checkout || !commit) return undefined;
+    sources.push({ checkout: repository.checkout, commit });
+  }
+  return sources;
+}
+
+export function requestWorkspace(tx: Tx, task: Task, agentId: string) {
   const work = tx.taskWorkRepository(task);
-  const checkout = work?.checkout;
   const commit = task.planning ? work?.startCommit : work?.resultCommit;
   const agent = tx.agent(agentId);
-  if (!checkout || !commit || agent?.role !== task.role || agent.roleKind !== "specialist" ||
+  if (!work?.checkout || !commit || agent?.role !== task.role || agent.roleKind !== "specialist" ||
     agent.operationId !== task.operationId) return reject("invalid-message");
-  const existing = tx.workspaceIntent(agentId, checkout.repository);
-  if (existing !== undefined) return ok(existing ?? undefined);
-  // A new Workspace goes into the initial launch specification, which cannot change later.
-  if (!initial) return reject("invalid-message");
-  tx.requestGit({ kind: "create-workspace", id: options.newId(), taskId: task.id, agentId,
-    repository: checkout.repository, commit, ...initial.workspace, launchNumber: initial.launchNumber,
-    ...(checkout.identity && { identity: checkout.identity }) });
-  tx.appendEvent({ kind: "workspace-requested", taskId: task.id, agentId, at: options.clock.now() });
-  return ok(undefined);
+  const existing = tx.workspaceIntent(agentId, work.checkout.repository);
+  return existing === undefined ? reject("invalid-message") : ok(existing ?? undefined);
 }
 
 export function workspaceCreated(tx: Tx, id: string, workspace: Workspace, options: KernelOptions) {
@@ -185,7 +188,9 @@ export function workspaceCreated(tx: Tx, id: string, workspace: Workspace, optio
   if (effect.result) return ok(undefined);
   tx.finishGit(id, { path, branch, gitDir });
   tx.appendEvent({ kind: "workspace-created", taskId, agentId, at: options.clock.now() });
-  requestAuthenticatedBlock(tx, { agentId, launchNumber, id: options.newId(), kind: "create-block" },
-    tx.agent(agentId)!.provider, options.clock.now());
+  if (!tx.waitingForWorkspace(agentId)) {
+    requestAuthenticatedBlock(tx, { agentId, launchNumber, id: options.newId(), kind: "create-block" },
+      tx.agent(agentId)!.provider, options.clock.now());
+  }
   return ok(undefined);
 }

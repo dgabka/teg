@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { programs, testRootPrefix } from "../paths.ts";
-import { encode, version } from "../protocol/index.ts";
+import { decode, encode, launchResponse, version } from "../protocol/index.ts";
 import { openRecord } from "../record/index.ts";
 import { passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
@@ -90,10 +90,25 @@ test("a 4b0b5ac Record keeps its CLI status and resumes unfinished work after mi
   passStartupProbe(kernel);
   const revision = taskId("Task sent back");
   const agentId = status(revision).agentId!;
+  const stored = record.agent(agentId)!.spec;
+  assert.ok(stored.workspace);
+  const resumed = kernel.launch({ agentId });
+  assert.ok(resumed.ok);
+  assert.equal(resumed.value.launchNumber, 2);
+  const token = kernel.pendingEffects().find(effect => effect.kind === "model-token" &&
+    effect.targets.some(target => target.agentId === agentId));
+  assert.ok(token?.kind === "model-token" && token.blockEffectId);
+  assert.ok(kernel.modelTokenFinished(token.id, { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated(token.blockEffectId, "resumed-block").ok);
+  const spec = kernel.launchSpec(resumed.value);
+  assert.ok(spec.ok);
+  assert.deepEqual(decode(launchResponse, encode({ ...spec.value, version, kind: "launch-spec" }).trimEnd()),
+    { ...stored, version, kind: "launch-spec" });
+  assert.ok(kernel.hello(resumed.value).ok);
   const dispatched = kernel.dispatch(revision, [agentId]);
   assert.ok(dispatched.ok);
   assert.equal(dispatched.value.agentId, agentId);
-  assert.ok(kernel.reportOutcome({ agentId, launchNumber: 1 }, { attemptId: dispatched.value.id,
+  assert.ok(kernel.reportOutcome(resumed.value, { attemptId: dispatched.value.id,
     result: "done", commit: result, summary: "Checked revision" }).ok);
   const revisionCopy = kernel.pendingEffects().find(effect => effect.kind === "copy-commit" && effect.taskId === revision);
   assert.equal(revisionCopy?.kind === "copy-commit" && revisionCopy.base, result);

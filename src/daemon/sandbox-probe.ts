@@ -24,7 +24,7 @@ export async function runStartupProbe(sandbox: Sandbox,
       const env = { PATH: process.env.PATH ?? "", LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
       const { gitDir, path } = p.workspace;
       const commands = await prepareProbeWorkspace(p.checkout, gitDir, p.kernelDir, path, { ...env, HOME: p.agentDir });
-      const confinement = agentConfinement({ home: p.home, agentsDirectory: p.agents }, { env }, p.agentDir, p.workspace, p.checkout);
+      const confinement = agentConfinement({ home: p.home, agentsDirectory: p.agents }, { env }, p.agentDir, [{ ...p.workspace, userCheckout: p.checkout }]);
       // Exercise the runtime carve-outs even when the disposable home does not contain Teg.
       confinement.hidden.push(tegInstallation);
       confinement.readOnly.push(programs.probe);

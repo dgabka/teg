@@ -7,7 +7,7 @@ import { standingForgeFailure, withForgeFailure } from "./forge-gate.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
-import { planWorkspace } from "./task.ts";
+import { planWorkspace, workspaceSources } from "./task.ts";
 
 export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions) {
   const task = tx.task(taskId);
@@ -17,15 +17,18 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const failure = standingForgeFailure(tx, taskId);
   if (failure?.tails === null) return reject("invalid-message");
   if (previous && tx.agent(previous.agentId)?.operationId !== task.operationId) return reject("invalid-message");
-  const checkout = tx.taskWorkRepository(task)?.checkout;
+  const sources = workspaceSources(tx, task);
+  if (!sources) return reject("invalid-message");
   const idle = tx.idleAgents(task.role, task.operationId).find(agent => {
     if (agent.roleKind !== "specialist" || !connected.includes(agent.agentId)) return false;
     if (previous) return agent.agentId === previous.agentId;
-    // The launch specification is immutable, including the Task's Workspace grant.
-    if (!checkout) return agent.spec.workspace === undefined;
-    const workspace = tx.workspaceIntent(agent.agentId, checkout.repository);
-    return workspace?.branch === planWorkspace(task, checkout, agent.agentId, options).branch &&
-      workspace.path === agent.spec.workspace?.path && workspace.gitDir === agent.spec.workspace?.gitDir;
+    // The launch specification is immutable, including its Workspace grants.
+    const grants = agent.spec.workspaces ?? (agent.spec.workspace ? [agent.spec.workspace] : []);
+    return grants.length === sources.length && sources.every(({ checkout }) => {
+      const workspace = tx.workspaceIntent(agent.agentId, checkout.repository);
+      return workspace?.branch === planWorkspace(task, checkout, agent.agentId, options).branch &&
+        grants.some(grant => workspace.path === grant.path && workspace.gitDir === grant.gitDir);
+    });
   });
   if (previous && !idle && tx.stopPhase(previous.agentId) !== "stopped") return reject("invalid-message");
   const selected = idle ? ok(idle) : previous
@@ -34,19 +37,24 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (!selected.ok) return selected;
   const { agentId } = selected.value;
   const attempt = { id: options.newId(), taskId, agentId };
-  const instructions = task.planning
-    ? `${task.instructions}\n\nPrepare the Operation's Plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in the Workspace.`
-    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`;
   const spec = tx.agent(agentId)!.spec;
+  const workspaces = spec.workspaces ?? (task.operationId && spec.workspace && sources.length === 1
+    ? [{ repository: sources[0].checkout.repository, path: spec.workspace.path }] : []);
+  const locations = workspaces.map(({ repository, path }) => `${JSON.stringify(repository)}: ${JSON.stringify(path)}`).join("\n");
+  const workspaceBrief = (locations ? `\n\nRepositories and Workspaces:\n${locations}` : "") +
+    (spec.workspaces ? "\nBefore starting the Task, read AGENTS.md in each Workspace where it exists." : "");
+  const instructions = (task.planning
+    ? `${task.instructions}\n\nPrepare the Operation's Plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in any Workspace.`
+    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`) + workspaceBrief;
   const base = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
     attemptId: attempt.id, workspace: spec.workspace?.path ?? null, instructions });
   const { message, files } = failure?.tails ? withForgeFailure(base, spec.agentDir, failure.request, failure.tails) : { message: base };
   const oversized = Buffer.byteLength(encode(message)) - 1 > maxFrameBytes;
-  if (oversized && !task.planning) return reject("invalid-message");
+  if (oversized && !task.operationId) return reject("invalid-message");
   tx.assignTask(attempt);
   if (oversized) {
-    const name = "planning-task.txt";
-    tx.requestMessage(agentId, { ...message, instructions: `Read the planning Task instructions at ${join(spec.agentDir, name)}.` },
+    const name = task.planning ? "planning-task.txt" : "task.txt";
+    tx.requestMessage(agentId, { ...message, instructions: `Read the Task instructions at ${join(spec.agentDir, name)}.` },
       { name, text: instructions });
   } else tx.requestMessage(agentId, message, files);
   tx.appendEvent({ kind: "task-assigned", taskId, agentId, at: options.clock.now() });
