@@ -1016,6 +1016,66 @@ test("a recorded Workspace request survives a crash before Git runs and is fulfi
   } finally { await restarted.close(); }
 });
 
+test("restart adopts the Planner's Workspace before creating exactly one block", { timeout: 5000 }, async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.state, paths.runtime].map(path => mkdir(path, { recursive: true })));
+  const { source, first, push } = await bareRepository(root);
+  const { gitDir, workspace } = repositoryPaths(paths.state, source);
+  const fetched = await git.fetchCheckout({ source, repository: source, gitDir });
+  assert.ok(!("error" in fetched));
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2, gates: [] };
+  const operationRoles = new Map([["engineer", { kind: "specialist" as const, env: {} }],
+    ["lead", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }]]);
+  const { host, blocks } = fakeHost();
+  const wiring = { ...options(paths), roles: operationRoles, operationDefinitions: [definition], host };
+  const record = openRecord(paths.record);
+  const planner = await (async () => {
+    try {
+      const kernel = createKernel(record, { ...wiring, agentDirectory: id => join(paths.state, id),
+        workspaceDirectory: (_repo, agentId) => workspace(agentId), newId: randomUUID, clock: fakeClock() });
+      passStartupProbe(kernel);
+      assert.ok(kernel.ensureChief([]).ok);
+      const [chief] = record.agentStatuses();
+      const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
+        title: "Review source", instructions: "Prepare a Plan", repositories: [{ address: source }] },
+      { repositories: [{ source, repository: source }], gateRepositories: {} });
+      assert.ok(started.ok && started.value && "operationId" in started.value);
+      const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
+      assert.ok(kernel.checkoutFinished(fetch.id, { repository: source, gitDir, baseBranch: fetched.baseBranch, startCommit: first,
+        identity: fetched.identity }).ok);
+      assert.ok(kernel.preparePlanningTasks().ok);
+      const [task] = kernel.status().tasks;
+      const attempt = kernel.dispatch(task.id, []);
+      assert.ok(attempt.ok);
+      const effect = kernel.pendingEffects().find(effect => effect.kind === "create-workspace");
+      assert.ok(effect);
+      // Git completed; the kernel stopped before recording its result.
+      await git.createWorkspace(effect);
+      return { attempt: attempt.value, operationId: started.value.operationId };
+    } finally { record.close(); }
+  })();
+  await push("new default head");
+  const daemon = await startDaemon(wiring);
+  try {
+    const { agentId, taskId } = planner.attempt;
+    assert.equal(fixtureGit(workspace(agentId), "rev-parse", "HEAD"), first);
+    assert.equal(fixtureGit(workspace(agentId), "branch", "--show-current"), `teg/${planner.operationId}/${agentId}`);
+    assert.ok(daemon.workspace(agentId, source));
+    assert.equal(daemon.task(taskId)?.attemptId, planner.attempt.id);
+    const observed = openRecord(paths.record);
+    try {
+      assert.equal(observed.taskStatuses().length, 1);
+      assert.deepEqual(observed.agentStatuses().filter(agent => agent.roleKind === "specialist").map(agent => agent.agentId), [agentId]);
+      const [block, ...extra] = observed.agentBlocks(agentId);
+      assert.deepEqual(extra, []);
+      assert.equal(block.blockId, `block:${block.id}`);
+      assert.deepEqual([...blocks.values()].filter(request => request.command.at(-2) === agentId).map(request => request.id), [block.id]);
+    } finally { observed.close(); }
+  } finally { await daemon.close(); }
+});
+
 for (const restartAt of ["before copy", "after copy", "after branch delivery"] as const) {
   test(`local delivery replays ${restartAt} and records the result once`, async t => {
     const root = await realpath(await mkdtemp(testRootPrefix()));

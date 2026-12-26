@@ -488,6 +488,83 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
   }
 });
 
+test("the Planner reads its start commit and only the Director receives its blocker", {
+  timeout: 25_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const { source, first } = await bareRepository(paths.home);
+  const prompt = "Start the source review";
+  const instructions = "Review the source and prepare a Plan";
+  const blocker = "Planning cannot proceed without a target platform";
+  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1 }, reviewCycleLimit: 2, gates: [] };
+  const endpoint = await startScriptedModel(Array.from({ length: 16 }, () => (body: string) => {
+    const { input } = JSON.parse(body) as { input: { role?: string; type?: string;
+      content?: { text?: string }[]; output?: string }[] };
+    const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
+    if (text(input.at(-1)!) === prompt) return { tool: "start_operation", args: { title: "Review source", instructions,
+      definition: definition.name, repositories: [{ address: source }] } };
+    const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
+    if (taskIndex === -1) return "Noted";
+    const brief = text(input[taskIndex]);
+    const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
+    if (outputs.length === 0) {
+      assert.ok(brief.includes(instructions));
+      assert.match(brief, /uncommitted or untracked/);
+      return { tool: "bash", args: { command: "set -e; cat file.txt; printf '\\n'; git rev-parse HEAD" } };
+    }
+    if (outputs.length === 1) {
+      const [contents, commit] = outputs[0].output!.trim().split("\n");
+      assert.equal(contents, "first");
+      assert.equal(commit, first);
+      return { tool: "report_task_outcome", args: { attemptId: /^Attempt: (.+)$/m.exec(brief)![1], result: "blocked", summary: blocker } };
+    }
+    return "Reported";
+  }));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
+    ["planner", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  const record = openRecord(paths.record);
+  const deadline = Date.now() + 17_000;
+  async function waitFor(condition: () => boolean, message: string) {
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ tasks: record.taskStatuses(),
+        agents: record.agentStatuses(), requests: endpoint.requests.length })}`);
+      await delay(25);
+    }
+  }
+  try {
+    const [chief] = record.agentStatuses();
+    await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
+    await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
+    await waitFor(() => record.agentStatuses().filter(agent => agent.state === "stopped").length === 2 &&
+      endpoint.requests.some(request => request.body.includes(`Attempt reported blocked: ${blocker}`)), "Planner or Director did not finish");
+    const [{ id: operationId, directorId }] = record.operationStatuses();
+    const [task] = record.taskStatuses();
+    assert.equal(record.agent(task.agentId!)?.state, "stopped");
+    assert.equal(record.agent(directorId)?.state, "stopped");
+    assert.deepEqual((await rex.listBlocks(session)).map(block => block.block_id), [record.agent(chief.agentId)!.blockId]);
+    assert.equal(record.attempt(task.attemptId!)?.outcome, "blocked");
+    const notice = endpoint.requests.filter(request => request.body.includes(`Attempt reported blocked: ${blocker}`));
+    assert.equal(notice.length, 1);
+    assert.ok(notice[0].body.includes(`Operation: ${operationId}`));
+    const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+    const [operations, otherTasks] = stdout.split("Operations:\n")[1].split("Tasks:\n");
+    assert.ok(operations.includes(`  ${operationId}: planning`));
+    assert.ok(operations.split("\n").some(line => line.startsWith(`    ${task.id}:`) && line.includes("Outcome: blocked")));
+    assert.ok(!otherTasks.includes(task.id));
+  } finally {
+    await daemon.close();
+    record.close();
+  }
+});
+
 test("Chief sends a Task back to a stopped Specialist and its Conversation delivers a second commit", {
   timeout: 25_000, skip: linux,
 }, async t => {

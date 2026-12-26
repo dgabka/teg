@@ -6,6 +6,7 @@ import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnecte
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
+import { preparePlanningTasks } from "./commands/operation.ts";
 import type { OperationRepositories } from "./commands/operation.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -61,7 +62,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       const tasks = new Map(record.taskStatuses().map(task => [task.id, task]));
       for (const goal of record.goalStatuses()) {
         if (goal.state === "accepted") continue;
-        const { failureReason: _, ...task } = tasks.get(goal.taskId)!;
+        const { failureReason: _, operationId: _operationId, ...task } = tasks.get(goal.taskId)!;
         const summary = task.attemptId ? record.attempt(task.attemptId)?.reported?.summary ?? null : null;
         const push = record.pushStatus(task.id);
         const pullRequest = record.pullRequestStatus(task.id);
@@ -142,6 +143,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => forgeLogsFetched(tx, id, tails, options)),
     pullRequestDraftFinished: (id: string, draft: boolean, result: DraftResult) =>
       record.transaction(tx => pullRequestDraftFinished(tx, id, draft, result, options)),
+    preparePlanningTasks: () => record.transaction(tx => preparePlanningTasks(tx, options)),
     dispatch: (taskId: string, connected: readonly string[]) => record.transaction(tx => launchesAllowed()
       ? dispatch(tx, taskId, connected, options) : reject("sandbox-probe-failed")),
     messageSent: (identity: LaunchIdentity, id: string) => record.transaction(tx => messageSent(tx, identity, id, options.clock)),

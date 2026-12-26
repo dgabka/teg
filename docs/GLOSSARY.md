@@ -67,7 +67,7 @@ An **Agent** whose **Role** gives it defined expertise, skills, tools and permis
 _Avoid_: crewmate, expert
 
 **Supervisor**:
-The **Agent** that a **Task**'s outcome is reported to: the **Director** for Tasks in its **Plan**, **Chief** otherwise. It is a relationship between two Agents, not a **Role**.
+The **Agent** that a **Task**'s outcome is reported to: the **Director** for Tasks belonging to its **Operation**, **Chief** otherwise. It is a relationship between two Agents, not a **Role**.
 _Avoid_: parent, owner, boss
 
 ### Repositories

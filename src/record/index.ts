@@ -35,6 +35,7 @@ import { agentStops } from "./migrations/029-agent-stops.ts";
 import { workDelivery } from "./migrations/030-work-delivery.ts";
 import { settledAttemptFailures } from "./migrations/031-settled-attempt-failures.ts";
 import { operations } from "./migrations/032-operations.ts";
+import { planningTasks } from "./migrations/033-planning-tasks.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -45,6 +46,7 @@ export type RoleKind = Status["agents"][number]["roleKind"];
 export type Agent = LaunchIdentity & {
   role: string;
   roleKind: RoleKind;
+  operationId?: string;
   provider: ModelProvider;
   modelExpires: number | null;
   state: "starting" | "idle" | "working" | "stopped" | "retired";
@@ -61,6 +63,7 @@ export type CheckoutResult = PreparedCheckout | { error: CheckoutError };
 export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; instructions: string; attemptId: string | null; state: TaskState;
+  operationId?: string; workRepositoryId?: number; planning?: true;
 };
 type WorkRepository = {
   id: number; state: TaskState | null; branch: string | null; repository: string | null; source: string;
@@ -182,16 +185,22 @@ export function openRecord(path: string) {
       WHEN state = 'idle' AND ${assigned} THEN 'working' ELSE state END AS state`;
   function agent(id: string): Agent | undefined {
     const row = db.prepare(`SELECT ${agentStatus}, role, role_kind AS roleKind,
-      provider, model_expires AS modelExpires,
+      provider, model_expires AS modelExpires, operation_id,
       conversation_id, launch_spec, block_id AS blockId FROM agents WHERE id = ?`).get(id) as
-      (Omit<Agent, "spec"> & { conversation_id: string; launch_spec: string }) | undefined;
+      (Omit<Agent, "spec"> & { conversation_id: string; launch_spec: string; operation_id: string | null }) | undefined;
     if (!row) return;
-    const { conversation_id, launch_spec, ...agent } = row;
-    return { ...agent, spec: { ...JSON.parse(launch_spec) as Omit<LaunchSpec, "sessionId">, sessionId: conversation_id } };
+    const { conversation_id, launch_spec, operation_id, ...agent } = row;
+    return { ...agent, ...(operation_id !== null && { operationId: operation_id }),
+      spec: { ...JSON.parse(launch_spec) as Omit<LaunchSpec, "sessionId">, sessionId: conversation_id } };
   }
   function task(id: string): Task | undefined {
-    const row = db.prepare("SELECT id, role, instructions, attempt_id AS attemptId, state FROM tasks WHERE id = ?").get(id) as Task | undefined;
-    if (row) return { ...row };
+    const row = db.prepare(`SELECT id, role, instructions, attempt_id AS attemptId, state, operation_id, work_repository_id, planning
+      FROM tasks WHERE id = ?`).get(id) as
+      (Omit<Task, "operationId" | "workRepositoryId" | "planning"> & { operation_id: string | null; work_repository_id: number | null; planning: 0 | 1 }) | undefined;
+    if (!row) return;
+    const { operation_id, work_repository_id, planning, ...task } = row;
+    return { ...task, ...(operation_id !== null && { operationId: operation_id }),
+      ...(work_repository_id !== null && { workRepositoryId: work_repository_id }), ...(planning === 1 && { planning: true }) };
   }
   function readWorkRepository(key: "id" | "task_id" | "goal_id", value: number | string): WorkRepository | undefined {
     // For Chief-managed work, the Task's state is the state of the work.
@@ -205,6 +214,8 @@ export function openRecord(path: string) {
   }
   const workRepository = (taskId: string) => readWorkRepository("task_id", taskId);
   const workRepositoryById = (id: number) => readWorkRepository("id", id);
+  const taskWorkRepository = (task: Task) => task.workRepositoryId === undefined
+    ? workRepository(task.id) : workRepositoryById(task.workRepositoryId);
   function operation(id: string) {
     const row = db.prepare(`SELECT id, goal_id AS goalId, director_id AS directorId, state, definition, instructions,
       non_applicable_gates FROM operations WHERE id = ?`).get(id) as
@@ -310,7 +321,7 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase,
+    stopPhase, taskWorkRepository,
     lastMessageSent({ agentId, launchNumber }: LaunchIdentity) {
       return db.prepare(`SELECT message_id FROM events WHERE agent_id = ? AND launch_number = ? AND kind = 'message-sent'
         ORDER BY sequence DESC LIMIT 1`).get(agentId, launchNumber)?.message_id as string | undefined;
@@ -341,10 +352,11 @@ export function openRecord(path: string) {
       return db.prepare(`SELECT block_id FROM effects WHERE agent_id = ? AND launch_number < ? AND block_id IS NOT NULL
         ORDER BY launch_number DESC LIMIT 1`).get(agentId, launchNumber)?.block_id as string | undefined;
     },
-    idleAgents(role: string) {
-      return (db.prepare(`SELECT id FROM agents WHERE role = ? AND state = 'idle' AND stop_phase IS NULL AND NOT ${assigned}
+    idleAgents(role: string, operationId?: string) {
+      return (db.prepare(`SELECT id FROM agents WHERE role = ? AND operation_id IS ? AND state = 'idle'
+        AND stop_phase IS NULL AND NOT ${assigned}
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`)
-        .all(role) as { id: string }[]).map(({ id }) => agent(id)!);
+        .all(role, operationId ?? null) as { id: string }[]).map(({ id }) => agent(id)!);
     },
     failedLaunchAgents() {
       return db.prepare(`SELECT id FROM agents WHERE ${failedLaunch} AND ${assigned}`).all() as { id: string }[];
@@ -460,6 +472,14 @@ export function openRecord(path: string) {
         .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates));
     },
     goalForTask, goalById, goalForRepository,
+    operationsReadyForPlanning() {
+      return db.prepare(`SELECT o.id AS operationId, w.id AS workRepositoryId
+        FROM operations o JOIN work_repositories w ON w.goal_id = o.goal_id
+        WHERE o.state = 'planning' AND w.checkout IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM work_repositories other WHERE other.goal_id = o.goal_id AND other.id <> w.id)
+          AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.operation_id = o.id AND t.planning = 1)
+        ORDER BY o.rowid`).all() as { operationId: string; workRepositoryId: number }[];
+    },
     operationRepositoryOwner(workRepositoryId: number) {
       return db.prepare(`SELECT w.address, o.goal_id AS goalId, o.id AS operationId
         FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id WHERE w.id = ?`).get(workRepositoryId) as
@@ -518,8 +538,9 @@ export function openRecord(path: string) {
     setDeliveredCheckout(workRepositoryId: number, checkout: string) {
       db.prepare("UPDATE work_repositories SET delivered_checkout = ? WHERE id = ?").run(checkout, workRepositoryId);
     },
-    insertTask({ id, role, instructions, state }: Omit<Task, "attemptId">) {
-      db.prepare("INSERT INTO tasks (id, role, instructions, state) VALUES (?, ?, ?, ?)").run(id, role, instructions, state);
+    insertTask({ id, role, instructions, state, operationId, workRepositoryId, planning }: Omit<Task, "attemptId">) {
+      db.prepare(`INSERT INTO tasks (id, role, instructions, state, operation_id, work_repository_id, planning)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(id, role, instructions, state, operationId ?? null, workRepositoryId ?? null, Number(planning === true));
     },
     insertWorkRepository(taskId: string | null, { goalId, repository, source, branch, startCommit, deliveryKind, address }:
       Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string; address?: string }) {
@@ -642,9 +663,9 @@ export function openRecord(path: string) {
     },
     insertAgent(agent: Agent) {
       const { sessionId, ...spec } = agent.spec;
-      db.prepare(`INSERT INTO agents (id, role, role_kind, state, launch_number, conversation_id, launch_spec, provider)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.roleKind, agent.state, agent.launchNumber,
-        sessionId, JSON.stringify(spec), agent.provider);
+      db.prepare(`INSERT INTO agents (id, role, role_kind, state, launch_number, conversation_id, launch_spec, provider, operation_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(agent.agentId, agent.role, agent.roleKind, agent.state, agent.launchNumber,
+        sessionId, JSON.stringify(spec), agent.provider, agent.operationId ?? null);
     },
     startLaunch({ agentId, launchNumber }: LaunchIdentity) {
       db.prepare(`UPDATE agents SET launch_number = ?, state = 'starting', block_id = NULL, model_expires = NULL,
@@ -722,7 +743,8 @@ export function openRecord(path: string) {
       }
       if (typeof version === "number" && version >= 0 && version <= 30) db.exec(settledAttemptFailures);
       if (typeof version === "number" && version >= 0 && version <= 31) db.exec(operations);
-      else if (version !== 32) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 32) db.exec(planningTasks);
+      else if (version !== 33) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -793,14 +815,16 @@ export function openRecord(path: string) {
         WHERE work_repository_id = (SELECT id FROM work_repositories WHERE task_id = ?)
           AND json_extract(result, '$.url') IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(taskId)?.url as string | undefined;
     },
-    taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId,
+    taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId, t.operation_id AS operationId,
       t.attempt_id AS attemptId, w.base_branch AS baseBranch, w.start_commit AS startCommit,
       w.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome, a.failure_reason AS failureReason FROM tasks t
-      LEFT JOIN work_repositories w ON w.task_id = t.id LEFT JOIN attempts a ON a.id = t.attempt_id
+      LEFT JOIN work_repositories w ON w.task_id = t.id OR w.id = t.work_repository_id
+      LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
-      .map(({ checkoutError, failureReason, ...row }) => ({ ...row,
+      .map(({ checkoutError, failureReason, operationId, ...row }) => ({ ...row,
         ...(checkoutError !== null && { resultCommit: null, checkoutError }), ...(failureReason !== null && { failureReason }),
+        ...(operationId !== null && { operationId }),
       })) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed

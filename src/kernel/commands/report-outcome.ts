@@ -7,7 +7,7 @@ import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
-import { requestChiefNotice, requestSupervisorNotice } from "./notice.ts";
+import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
 import type { OperationRepositories } from "./operation.ts";
 import { ok, reject } from "./result.ts";
@@ -85,8 +85,9 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (!task || task.attemptId !== attemptId) return reject("not-current-attempt");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
     ? ok(undefined) : reject("already-reported");
-  const work = tx.workRepository(task.id);
-  if (task.state !== "assigned" || (commit !== undefined && (!work?.checkout || !work.resultCommit))) {
+  const work = tx.taskWorkRepository(task);
+  if (task.state !== "assigned" || (task.planning && result === "done") ||
+    (commit !== undefined && (!work?.checkout || !work.resultCommit))) {
     return reject("invalid-message");
   }
   if (result === "done" && work?.deliveryKind === "github") {
@@ -106,7 +107,7 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   }
   const at = options.clock.now();
   tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at });
-  requestChiefNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
+  requestTaskNotice(tx, task.id, result === "done" ? `Attempt reported done${commit ? ` with commit ${commit}` : ""}.`
     : `Attempt reported ${result}: ${report.summary}`, options);
   if (result === "done" && !commit) {
     const goal = tx.goalForTask(task.id);
@@ -124,7 +125,7 @@ type Goal = NonNullable<ReturnType<Tx["goalById"]>>;
 function goalReady(tx: Tx, goal: Goal, result: string, options: KernelOptions) {
   tx.readyGoal(goal.id);
   tx.appendEvent({ kind: "goal-ready", goalId: goal.id, at: options.clock.now() });
-  requestSupervisorNotice(tx, goal, `Goal ready; ${result}`, options);
+  if (goal.taskId !== null) requestTaskNotice(tx, goal.taskId, `Goal ready; ${result}`, options);
 }
 
 function localBranchReady(tx: Tx, goal: Goal, { workRepositoryId, branch, gitDir }: BranchDelivery & { workRepositoryId: number },
@@ -184,7 +185,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
   if (accepted) tx.finishTask(taskId, "done", commit);
   tx.appendEvent({ kind: accepted ? "outcome-accepted" : "outcome-rejected", taskId, agentId: attempt.agentId,
     at: options.clock.now() });
-  if (!accepted) requestChiefNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
+  if (!accepted) requestTaskNotice(tx, taskId, `Commit ${commit} rejected: ${status}.`, options);
   else if (goal && work.branch) {
     const { id: workRepositoryId, branch } = work;
     const github = work.deliveryKind === "github";

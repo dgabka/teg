@@ -6,7 +6,6 @@ import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx 
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
-import { workSupervisor } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 function currentResult(work: ReturnType<Tx["workRepositoryById"]>, commit: string) {
@@ -164,7 +163,7 @@ export function forgeLogsFetched(tx: Tx, id: string, tails: ForgeLogTails, optio
   if (!failure) return reject("invalid-message");
   if (failure.tails !== null) return ok(undefined);
   tx.finishForgeLogs(id, tails);
-  const supervisor = workSupervisor(tx);
+  const supervisor = tx.chief();
   const goal = tx.goalForRepository(failure.request.workRepositoryId);
   if (supervisor && goal?.taskId) {
     const { message, files } = withForgeFailure<Notice>(

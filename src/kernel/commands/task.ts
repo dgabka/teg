@@ -4,7 +4,7 @@ import type { CheckoutError, CreateGoalRequest, SendBackTask } from "../../proto
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
-import { requestChiefNotice, requestOperationNotice } from "./notice.ts";
+import { requestOperationNotice, requestTaskNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export type CreateGoal = Omit<CreateGoalRequest, "repository"> & {
@@ -82,7 +82,7 @@ export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, opt
   const task = tx.task(taskId);
   const goal = tx.goalForTask(taskId);
   const attempt = task?.attemptId ? tx.attempt(task.attemptId) : undefined;
-  if (!attempt?.outcome || task?.state === "ready" || !goal) return reject("invalid-message");
+  if (!attempt?.outcome || task?.state === "ready" || task?.operationId !== undefined || !goal) return reject("invalid-message");
   if (goal.state === "accepted") return reject("goal-already-accepted");
   const agent = tx.agent(attempt.agentId);
   if (!agent || (agent.state === "stopped" && tx.stopPhase(agent.agentId) !== "stopped") || tx.retirement(attempt.agentId) ||
@@ -96,7 +96,7 @@ export function sendBackTask(tx: Tx, { taskId, instructions }: SendBackTask, opt
 
 function recordCheckoutFailure(tx: Tx, taskId: string, error: CheckoutError, options: KernelOptions) {
   tx.appendEvent({ kind: "checkout-failed", taskId, error, at: options.clock.now() });
-  requestChiefNotice(tx, taskId, `Task failed before starting: ${error}.`, options);
+  requestTaskNotice(tx, taskId, `Task failed before starting: ${error}.`, options);
 }
 
 function validCheckout(work: { repository: string | null; startCommit: string | null }, result: Exclude<CheckoutResult, { error: CheckoutError }>) {
@@ -155,21 +155,23 @@ export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, opt
 
 export function planWorkspace(task: Task, checkout: Checkout, agentId: string, options: KernelOptions): Workspace {
   return { path: options.workspaceDirectory(checkout.repository, agentId), gitDir: checkout.gitDir,
-    branch: `teg/${task.id}/${agentId}` };
+    branch: `teg/${task.operationId ?? task.id}/${agentId}` };
 }
 
 export function requestWorkspace(tx: Tx, task: Task, agentId: string, options: KernelOptions,
   initial?: { launchNumber: number; workspace: Workspace }) {
-  const work = tx.workRepository(task.id);
+  const work = tx.taskWorkRepository(task);
   const checkout = work?.checkout;
+  const commit = task.planning ? work?.startCommit : work?.resultCommit;
   const agent = tx.agent(agentId);
-  if (!checkout || !work.resultCommit || agent?.role !== task.role || agent.roleKind !== "specialist") return reject("invalid-message");
+  if (!checkout || !commit || agent?.role !== task.role || agent.roleKind !== "specialist" ||
+    agent.operationId !== task.operationId) return reject("invalid-message");
   const existing = tx.workspaceIntent(agentId, checkout.repository);
   if (existing !== undefined) return ok(existing ?? undefined);
   // A new Workspace goes into the initial launch specification, which cannot change later.
   if (!initial) return reject("invalid-message");
   tx.requestGit({ kind: "create-workspace", id: options.newId(), taskId: task.id, agentId,
-    repository: checkout.repository, commit: work.resultCommit, ...initial.workspace, launchNumber: initial.launchNumber,
+    repository: checkout.repository, commit, ...initial.workspace, launchNumber: initial.launchNumber,
     ...(checkout.identity && { identity: checkout.identity }) });
   tx.appendEvent({ kind: "workspace-requested", taskId: task.id, agentId, at: options.clock.now() });
   return ok(undefined);

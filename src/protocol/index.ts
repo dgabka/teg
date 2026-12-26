@@ -152,7 +152,7 @@ const baseMessages = {
     }, exact)),
     operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank) }, exact))),
     tasks: Type.Array(Type.Object({
-      id, role: Type.String(), state: taskState,
+      id, role: Type.String(), state: taskState, operationId: Type.Optional(id),
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
       baseBranch: Type.Union([Type.String(), Type.Null()]), startCommit: Type.Union([commitId, Type.Null()]),
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
@@ -235,7 +235,7 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
-const { failureReason: _, ...chiefTaskStatus } = status.tasks.items.properties;
+const { failureReason: _, operationId: _operationId, ...chiefTaskStatus } = status.tasks.items.properties;
 // Leaves out errors and failing results, which could fill the frame.
 const chiefPullRequest = Type.Object({
   state: Type.Union([Type.Literal("pending"), Type.Literal("draft"), Type.Literal("ready"), Type.Literal("retrying"), Type.Literal("stopped")]),

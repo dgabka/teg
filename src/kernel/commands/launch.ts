@@ -83,7 +83,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     const sessionId = options.newId();
     const agentDir = options.agentDirectory(sessionId);
     let workspaceSpec: LaunchSpec["workspace"];
-    const checkout = task && tx.workRepository(task.id)?.checkout;
+    const checkout = task && tx.taskWorkRepository(task)?.checkout;
     if (checkout) {
       const workspace = planWorkspace(task, checkout, identity.agentId, options);
       initial = { task, workspace };
@@ -100,7 +100,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     };
     validate(messages.launchSpec, { ...spec, version, kind: "launch-spec" });
     tx.insertAgent({ ...identity, role: roleName, roleKind: role.kind ?? "specialist", provider,
-      modelExpires: null, spec, state: "starting", blockId: null });
+      operationId: task?.operationId, modelExpires: null, spec, state: "starting", blockId: null });
     if (role.kind === "chief") tx.addressChiefNotices(identity.agentId);
   }
   tx.appendEvent({ ...identity, kind: "agent-launch", at: options.clock.now() });

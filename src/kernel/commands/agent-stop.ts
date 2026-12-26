@@ -3,7 +3,7 @@ import type { JournalReport, LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
-import { requestChiefNotice } from "./notice.ts";
+import { requestTaskNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<JournalReport, { kind: "agent-settled" }>, options: KernelOptions) {
@@ -22,7 +22,7 @@ export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<
       tx.failUnreportedAttempt(attempt.id, reason);
       tx.finishTask(attempt.taskId, "failed");
       tx.appendEvent({ kind: "attempt-failed", agentId, taskId: attempt.taskId, error: reason, at });
-      requestChiefNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
+      requestTaskNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
       // Record the stop before dispatch can reuse this now-idle Agent.
       requestIdleStops(tx, options, agentId);
     }

@@ -78,6 +78,16 @@ export function startOperation(tx: Tx, input: StartOperation, preflight: Operati
   return ok(result);
 }
 
+export function preparePlanningTasks(tx: Tx, options: KernelOptions) {
+  for (const { operationId, workRepositoryId } of tx.operationsReadyForPlanning()) {
+    const { definition, instructions } = tx.operation(operationId)!;
+    const id = options.newId();
+    tx.insertTask({ id, role: definition.planner, instructions, operationId, workRepositoryId, planning: true, state: "ready" });
+    tx.appendEvent({ kind: "task-created", taskId: id, at: options.clock.now() });
+  }
+  return ok(undefined);
+}
+
 export function escalateOperation(tx: Tx, identity: LaunchIdentity, { operationId, text }: Extract<JournalReport, { kind: "escalate-operation" }>, options: KernelOptions) {
   const operation = tx.operation(operationId);
   if (operation?.directorId !== identity.agentId) return reject("invalid-message");

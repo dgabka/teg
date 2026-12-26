@@ -341,6 +341,7 @@ export async function startDaemon(options: DaemonOptions) {
       for (;;) {
         if (stop.aborted) return;
         if (kernel.launchesAllowed()) {
+          kernel.preparePlanningTasks();
           const connected = listener.running().filter(id => listener.deliveryChannel(id));
           for (const id of record.readyTasks()) kernel.dispatch(id, connected);
           const resumed = kernel.resumeWaitingAgents(listener.running());

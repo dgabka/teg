@@ -161,6 +161,99 @@ test("invalid Operation starts are atomic and only the Operation's Director can 
   assert.deepEqual(notices.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: escalation.text }]);
 });
 
+for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing"] as const) {
+  test(`Operation planning: ${outcome}`, t => {
+    const { record, roles, options } = setup(t, [], false);
+    roles.set("lead", { kind: "chief", env: {} });
+    roles.set("director", { kind: "director", env: {} });
+    const staffing = { engineer: 1, ...(outcome === "large-staffing" && Object.fromEntries(
+      Array.from({ length: 1000 }, (_, i) => [`reviewer-for-area-${i}`, 1]))) };
+    for (const role of Object.keys(staffing)) roles.set(role, { kind: "specialist", env: {} });
+    const definition = { name: "review", director: "director", planner: "engineer", staffing, reviewCycleLimit: 2, gates: [] };
+    const kernel = createKernel(record, { ...options, newId: randomUUID, operationDefinitions: [definition] });
+    passStartupProbe(kernel);
+    assert.ok(kernel.ensureChief([]).ok);
+    const [chief] = record.agentStatuses();
+    const instructions = "Review the checkout and prepare a Plan";
+    const repositories = [{ address: "/source" }, ...(outcome === "multiple-repositories" ? [{ address: "/another" }] : [])];
+    const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
+      title: "Improve source", instructions, repositories }, { gateRepositories: {},
+      repositories: repositories.map(({ address }) => ({ source: address, repository: address })) });
+    assert.ok(started.ok && started.value && "operationId" in started.value);
+    const { operationId } = started.value;
+    assert.deepEqual(kernel.status().tasks, []);
+    for (const effect of kernel.pendingEffects()) {
+      if (effect.kind !== "fetch-checkout") continue;
+      assert.ok("workRepositoryId" in effect);
+      const repository = record.workRepositoryById(effect.workRepositoryId)!.source;
+      const result = outcome === "checkout-failed" ? { error: "repository-unavailable" as const }
+        : { ...preparedCheckout, repository };
+      assert.ok(kernel.checkoutFinished(effect.id, result).ok);
+      assert.ok(kernel.checkoutFinished(effect.id, result).ok);
+    }
+    assert.ok(kernel.preparePlanningTasks().ok);
+    assert.ok(kernel.preparePlanningTasks().ok);
+    if (outcome === "checkout-failed" || outcome === "multiple-repositories") {
+      assert.deepEqual(kernel.status().tasks, []);
+      return;
+    }
+    const [task] = kernel.status().tasks;
+    assert.equal(kernel.status().tasks.length, 1);
+    assert.equal(task.operationId, operationId);
+    assert.equal(task.role, definition.planner);
+    assert.equal(task.startCommit, preparedCheckout.startCommit);
+    const otherGoal = kernel.createGoal({ title: "Review notes", instructions: "Read the notes", role: definition.planner });
+    assert.ok(otherGoal.ok);
+    const outside = kernel.dispatch(otherGoal.value.taskId, []);
+    assert.ok(outside.ok);
+    const otherAgent = { agentId: outside.value.agentId, launchNumber: 1 };
+    const outsideToken = kernel.pendingEffects().find(effect => effect.kind === "model-token" &&
+      effect.targets.some(target => target.agentId === otherAgent.agentId))!;
+    assert.ok(kernel.modelTokenFinished(outsideToken.id, { expires: 600_000 }).ok);
+    assert.ok(kernel.hello(otherAgent).ok);
+    assert.ok(kernel.reportOutcome(otherAgent, { attemptId: outside.value.id, result: "done", summary: "Reviewed" }).ok);
+    assert.equal(record.agent(otherAgent.agentId)?.state, "idle");
+    const beforeOutcome = new Set(kernel.pendingEffects().map(effect => effect.id));
+    const assigned = kernel.dispatch(task.id, [otherAgent.agentId]);
+    assert.ok(assigned.ok);
+    const { id: attemptId, agentId } = assigned.value;
+    assert.notEqual(agentId, otherAgent.agentId);
+    const effects = kernel.pendingEffects();
+    const workspace = effects.find(effect => effect.kind === "create-workspace" && effect.agentId === agentId);
+    assert.ok(workspace?.kind === "create-workspace");
+    assert.equal(workspace.branch, `teg/${operationId}/${agentId}`);
+    assert.equal(workspace.commit, preparedCheckout.startCommit);
+    const delivered = effects.find(effect => effect.kind === "send-message" && effect.agentId === agentId);
+    assert.ok(delivered?.kind === "send-message" && delivered.message.kind === "task-message");
+    const brief = outcome === "large-staffing" ? delivered.attachment?.text : delivered.message.instructions;
+    if (outcome === "large-staffing") {
+      assert.ok(delivered.attachment);
+      assert.ok(delivered.message.instructions.includes(delivered.attachment.name));
+      assert.ok(Buffer.byteLength(encode(delivered.message)) <= maxFrameBytes + 1);
+    }
+    assert.ok(brief);
+    assert.ok(brief.includes(instructions));
+    assert.ok(brief.includes(JSON.stringify(staffing)));
+    assert.match(brief, /uncommitted or untracked/);
+    const planner = { agentId, launchNumber: 1 };
+    const summary = "Need clarification about the proposed scope";
+    const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId, summary } as const;
+    assert.equal(kernel.applyReport(planner, { ...report, result: "done" }).ok, false);
+    const result = outcome === "failed" ? "failed" : "blocked";
+    assert.ok(kernel.applyReport(planner, { ...report, result }).ok);
+    assert.ok(kernel.applyReport(planner, { ...report, result }).ok);
+    assert.equal(kernel.applyReport(chief, { version: 1, kind: "send-back-task", sequence: 2, taskId: task.id, instructions }).ok, false);
+    const notices = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && !beforeOutcome.has(effect.id) &&
+      effect.agentId !== agentId ? [{ agentId: effect.agentId, message: effect.message }] : []);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].agentId, kernel.status().operations![0].directorId);
+    const notice = notices[0].message;
+    assert.ok(notice.kind === "notice");
+    assert.equal(notice.taskId, task.id);
+    assert.equal(notice.text, `Attempt reported ${result}: ${summary}`);
+  });
+}
+
 test("Chief gets complete Operation definitions and a truncation flag when the next one will not fit", t => {
   const { record, roles, options } = setup(t, launchIds, false);
   roles.set("lead", { kind: "chief", env: {} });

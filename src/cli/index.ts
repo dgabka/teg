@@ -34,41 +34,45 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
         console.log(`    Repository: ${JSON.stringify(repository.address)} | ${repository.deliveryKind} | ${checkout}`);
       }
       for (const gate of operation.nonApplicableGates) console.log(`    Command Gate does not apply: ${JSON.stringify(gate)}`);
+      for (const task of tasks) if (task.operationId === operation.id) printTask(task, "  ");
     }
   }
   console.log("Tasks:");
-  for (const task of tasks) {
+  for (const task of tasks) if (task.operationId === undefined) printTask(task);
+
+  function printTask(task: Status["tasks"][number], indent = "") {
+    const print = (line: string) => console.log(indent + line);
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
     const attempt = task.reportedResult || task.outcome
       ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
-    console.log(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
-    if (task.failureReason) console.log(`    Attempt failed: ${attemptFailureText[task.failureReason]}`);
+    print(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
+    if (task.failureReason) print(`    Attempt failed: ${attemptFailureText[task.failureReason]}`);
     if (task.push) {
       const { branch, commit, state } = task.push;
       const detail = { pending: "pending", pushed: "pushed", retrying: "Git push failed; retry scheduled",
         stopped: "stopped; the remote branch was changed or deleted outside Teg" };
-      console.log(`    GitHub delivery: ${branch} at ${commit} | ${detail[state]}`);
+      print(`    GitHub delivery: ${branch} at ${commit} | ${detail[state]}`);
     }
     const pr = task.pullRequest;
     const gate = pr && "forgeGate" in pr && pr.forgeGate ? ` | forge Gate ${pr.forgeGate}` : "";
-    if (pr && "url" in pr) console.log(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
-    else if (pr?.state === "pending") console.log("    Pull request: pending");
-    else if (pr) console.log(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
-    if (pr && "forgeGateError" in pr) console.log(`      CI read failed: ${pr.forgeGateError} | retry scheduled`);
+    if (pr && "url" in pr) print(`    Pull request: ${pr.url} | ${pr.state}${gate}`);
+    else if (pr?.state === "pending") print("    Pull request: pending");
+    else if (pr) print(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
+    if (pr && "forgeGateError" in pr) print(`      CI read failed: ${pr.forgeGateError} | retry scheduled`);
     if (pr && "forgeGateWaiver" in pr) {
       const { author, at, commit } = pr.forgeGateWaiver;
-      console.log(`      Waived by ${author} at ${new Date(at).toISOString()} for ${commit}`);
+      print(`      Waived by ${author} at ${new Date(at).toISOString()} for ${commit}`);
     }
     if (pr && "forgeRerun" in pr && pr.forgeRerun) {
       const rerun = pr.forgeRerun;
       const error = "error" in rerun && rerun.error ? ` | ${rerun.error}` : "";
-      console.log(`      CI rerun ${rerun.state}${error}`);
+      print(`      CI rerun ${rerun.state}${error}`);
     }
     if (pr && "forgeGateFailure" in pr) {
       const { reason, results } = pr.forgeGateFailure;
-      if (reason === "first-result-timeout") console.log("      No CI result arrived before the first-result limit");
-      if (reason === "completion-timeout") console.log("      CI did not finish before the completion limit");
-      for (const { name, url } of results) console.log(`      ${JSON.stringify(name)}: ${JSON.stringify(url)}`);
+      if (reason === "first-result-timeout") print("      No CI result arrived before the first-result limit");
+      if (reason === "completion-timeout") print("      CI did not finish before the completion limit");
+      for (const { name, url } of results) print(`      ${JSON.stringify(name)}: ${JSON.stringify(url)}`);
     }
   }
   console.log("Agents:");

@@ -2,7 +2,7 @@ import type { LaunchIdentity, RejectionReason } from "../../protocol/index.ts";
 import type { Agent, CreateBlockEffect, ModelProvider, ModelTokenEffect, ModelTokenResult, Tx } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
-import { requestChiefNotice } from "./notice.ts";
+import { requestTaskNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 // Pi starts refreshing OAuth credentials itself at five minutes. Export with a
@@ -71,7 +71,7 @@ function settleFailedAssignment(tx: Tx, agentId: string, at: number, options: Ke
   tx.finishTask(attempt.taskId, "failed");
   tx.cancelTaskDelivery(agentId, attempt.id, at);
   tx.appendEvent({ kind: "task-launch-failed", taskId: attempt.taskId, agentId, error: "model-login-failed", at });
-  requestChiefNotice(tx, attempt.taskId, "Task launch failed: model-login-failed.", options);
+  requestTaskNotice(tx, attempt.taskId, "Task launch failed: model-login-failed.", options);
 }
 
 export function recoverFailedLaunches(tx: Tx, options: KernelOptions) {
