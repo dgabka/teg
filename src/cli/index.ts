@@ -44,10 +44,11 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
         for (const { repository, base } of milestone.bases ?? []) console.log(`      Base: ${JSON.stringify(repository)} at ${base}`);
         const { round } = milestone;
         if (!round) continue;
-        console.log(`      Round ${round.number}: ${round.state}`);
+        console.log(`      Round ${round.number}: ${round.state} (${round.number} ${round.number === 1 ? "round" : "rounds"} total)`);
         for (const { repository, commit } of round.heads) console.log(`        Head: ${JSON.stringify(repository)} at ${commit}`);
         for (const gate of round.waitingForVerdicts) console.log(`        Verdict Gate ${JSON.stringify(gate)}: waiting`);
         for (const gate of round.unresolvedRepositories) console.log(`        Command Gate ${JSON.stringify(gate)}: repository identity unavailable`);
+        for (const gate of round.carriedPasses ?? []) console.log(`        Command Gate ${JSON.stringify(gate)}: passed at these heads in an earlier round`);
         for (const { gate, repository, commit, evidence } of round.runs) {
           const result = evidence?.result;
           const outcome = !result ? "pending" : "timedOut" in result ? "failed (time limit reached)"

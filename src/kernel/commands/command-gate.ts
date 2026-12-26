@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { messages, validate, version } from "../../protocol/index.ts";
+import type { JournalReport } from "../../protocol/index.ts";
 import type { CommandGateResult, Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { repositoryKey } from "./operation.ts";
@@ -12,19 +13,30 @@ export function recordMilestoneBases(tx: Tx, operationId: string, milestone: Mil
   if (!milestone.bases) tx.recordMilestoneBases(operationId, milestone.position, tx.milestoneBases(operationId, milestone.position));
 }
 
-export function verifyMilestone(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions) {
+export function verifyMilestone(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions, repeat?: { note?: string }) {
   const { position } = milestone;
-  if (tx.latestGateRound(operationId, position)) {
-    passVerifiedMilestone(tx, operationId, position);
+  const latest = tx.latestGateRound(operationId, position);
+  if (latest?.state === "running") return;
+  const repositories = tx.operationWorkRepositories(operationId);
+  const heads = repositories.map(({ repository, resultCommit }) => ({ repository: repository!, commit: resultCommit! }));
+  // Done Tasks cannot move or be edited, so this also detects a fix that produced no commit.
+  const doneTasks = segmentTasks(tx, operationId, position).filter(task => task.state === "done").length;
+  const unchanged = latest && isDeepStrictEqual(latest.heads, heads);
+  if (unchanged && latest.doneTasks === doneTasks && !repeat) {
+    if (latest.state === "passed") tx.passVerifiedMilestone(operationId, position);
     return;
   }
   recordMilestoneBases(tx, operationId, milestone);
-  const operation = tx.operation(operationId)!;
-  const { definition, nonApplicableGates, gateRepositories, goalId } = operation;
-  const repositories = tx.operationWorkRepositories(operationId);
-  const heads = repositories.map(({ repository, resultCommit }) => ({ repository: repository!, commit: resultCommit! }));
-  const verdicts = definition.gates.filter(gate => gate.kind === "verdict").map(gate => gate.name);
-  const targets = definition.gates.flatMap(gate => {
+  const carriedPasses = new Set(unchanged ? latest.carriedPasses : []);
+  if (unchanged) {
+    const runs = tx.gateRuns(operationId, position, latest.number);
+    const failed = new Set(runs.filter(run => !commandPassed(run)).map(run => run.request.gate));
+    for (const { request: { gate } } of runs) if (!failed.has(gate)) carriedPasses.add(gate);
+  }
+  const { definition, nonApplicableGates, gateRepositories, goalId } = tx.operation(operationId)!;
+  const gates = definition.gates.filter(gate => !carriedPasses.has(gate.name));
+  const verdicts = gates.filter(gate => gate.kind === "verdict").map(gate => gate.name);
+  const targets = gates.flatMap(gate => {
     if (gate.kind !== "command" || nonApplicableGates.includes(gate.name)) return [];
     if (gate.repository === undefined) return [{ gate, heads }];
     const address = Object.hasOwn(gateRepositories, gate.repository) ? gateRepositories[gate.repository] : gate.repository;
@@ -35,7 +47,8 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
   });
   // Do not pass an applicable Gate if an old Record has lost its target identity.
   const unresolved = targets.filter(target => !target.heads.length).map(target => target.gate.name);
-  const round = tx.startGateRound(operationId, position, heads, verdicts, unresolved);
+  const round = tx.startGateRound(operationId, position, { heads, verdicts, unresolved, doneTasks,
+    carriedPasses: [...carriedPasses], directorNote: repeat?.note });
   tx.appendEvent({ kind: "gate-round-started", goalId, at: options.clock.now() });
   for (const { gate, heads } of targets) {
     for (const { repository, commit } of heads) {
@@ -44,6 +57,18 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     }
   }
   finishGateRound(tx, operationId, milestone, options);
+}
+
+export function repeatFailedGates(tx: Tx, directorId: string, { operationId, note }: Extract<JournalReport, { kind: "repeat-failed-gates" }>,
+  options: KernelOptions) {
+  if (tx.operation(operationId)?.directorId !== directorId) return reject("invalid-message");
+  const milestone = tx.currentMilestone(operationId);
+  if (milestone?.state !== "reached" || tx.latestGateRound(operationId, milestone.position)?.state !== "failed") {
+    return reject("gate-repeat-refused", "The current Milestone has no finished failed round.");
+  }
+  if (hasOpenTasks(tx, operationId, milestone.position)) return reject("gate-repeat-refused", "A fix Task is still open.");
+  verifyMilestone(tx, operationId, milestone, options, { note });
+  return ok(undefined);
 }
 
 export function commandGateFinished(tx: Tx, id: string, commit: string, result: CommandGateResult, options: KernelOptions) {
@@ -67,10 +92,7 @@ function finishGateRound(tx: Tx, operationId: string, { position, name }: Milest
   if (round.waitingForVerdicts.length || round.unresolvedRepositories.length) return;
   const runs = tx.gateRuns(operationId, position, round.number);
   if (runs.some(run => !run.evidence)) return;
-  const failures = runs.filter(({ evidence }) => {
-    const { result } = evidence!;
-    return !("exitCode" in result && result.exitCode === 0);
-  });
+  const failures = runs.filter(run => !commandPassed(run));
   tx.finishGateRound(operationId, position, round.number, !failures.length);
   const { goalId, directorId } = tx.operation(operationId)!;
   tx.appendEvent({ kind: "gate-round-finished", goalId, at: options.clock.now() });
@@ -95,11 +117,22 @@ function finishGateRound(tx: Tx, operationId: string, { position, name }: Milest
 
 function passVerifiedMilestone(tx: Tx, operationId: string, position: number) {
   const round = tx.latestGateRound(operationId, position);
-  if (round?.state !== "passed" || tx.planTasks(operationId).some(task => task.planTask!.milestone === position &&
-    task.state !== "done" && task.state !== "cancelled")) return;
+  if (round?.state !== "passed" || hasOpenTasks(tx, operationId, position)) return;
   const repositories = tx.operationWorkRepositories(operationId);
   if (repositories.length === round.heads.length && repositories.every(work =>
     round.heads.some(head => head.repository === work.repository && head.commit === work.resultCommit))) {
     tx.passVerifiedMilestone(operationId, position);
   }
+}
+
+function segmentTasks(tx: Tx, operationId: string, position: number) {
+  return tx.planTasks(operationId).filter(task => task.planTask!.milestone === position);
+}
+
+function hasOpenTasks(tx: Tx, operationId: string, position: number) {
+  return segmentTasks(tx, operationId, position).some(task => task.state !== "done" && task.state !== "cancelled");
+}
+
+function commandPassed({ evidence }: ReturnType<Tx["gateRuns"]>[number]) {
+  return evidence && "exitCode" in evidence.result && evidence.result.exitCode === 0;
 }

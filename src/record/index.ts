@@ -41,6 +41,7 @@ import { acceptPlans } from "./migrations/035-accept-plans.ts";
 import { planExecution } from "./migrations/036-plan-execution.ts";
 import { planAmendments } from "./migrations/037-plan-amendments.ts";
 import { commandGates } from "./migrations/038-command-gates.ts";
+import { gateRepeats } from "./migrations/039-gate-repeats.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -271,11 +272,13 @@ export function openRecord(path: string) {
       .all(operationId, position, number) as { request: string; evidence: string | null }[]).map(gateEffectRow);
   }
   function latestGateRound(operationId: string, position: number) {
-    const row = db.prepare(`SELECT number, state, heads, waiting_for_verdicts, unresolved_repositories FROM gate_rounds WHERE operation_id = ? AND position = ?
-      ORDER BY number DESC LIMIT 1`).get(operationId, position) as
-      { number: number; state: GateRound["state"]; heads: string; waiting_for_verdicts: string; unresolved_repositories: string } | undefined;
+    const row = db.prepare(`SELECT number, state, heads, waiting_for_verdicts, unresolved_repositories, done_tasks, carried_passes, director_note
+      FROM gate_rounds WHERE operation_id = ? AND position = ? ORDER BY number DESC LIMIT 1`).get(operationId, position) as
+      { number: number; state: GateRound["state"]; heads: string; waiting_for_verdicts: string; unresolved_repositories: string;
+        done_tasks: number; carried_passes: string; director_note: string | null } | undefined;
     if (row) return { number: row.number, state: row.state, heads: JSON.parse(row.heads) as GateRound["heads"],
-      waitingForVerdicts: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[] };
+      waitingForVerdicts: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[],
+      doneTasks: row.done_tasks, carriedPasses: JSON.parse(row.carried_passes) as string[], directorNote: row.director_note };
   }
   function milestoneRow({ bases, ...row }: { position: number; name: string; state: Milestone["state"]; bases: string | null }) {
     return { ...row, ...(bases !== null && { bases: JSON.parse(bases) as NonNullable<Milestone["bases"]> }) };
@@ -290,14 +293,15 @@ export function openRecord(path: string) {
         ...(planVersion !== null && { planVersion, milestones: (db.prepare(
           "SELECT position, name, state, bases FROM milestones WHERE operation_id = ? ORDER BY position")
           .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(milestone => {
-          const round = latestGateRound(row.id, milestone.position);
-          if (!round) return milestone;
+          const latest = latestGateRound(row.id, milestone.position);
+          if (!latest) return milestone;
+          const { doneTasks: _, directorNote: _note, carriedPasses, ...round } = latest;
           const runs = gateRuns(row.id, milestone.position, round.number).map(({ request: { gate, repository, commit }, evidence }) => {
             if (!evidence) return { gate, repository, commit };
             const { tail: _, ...result } = evidence.result;
             return { gate, repository, commit, evidence: { at: evidence.at, result } };
           });
-          return { ...milestone, round: { ...round, runs } };
+          return { ...milestone, round: { ...round, runs, ...(carriedPasses.length > 0 && { carriedPasses }) } };
         }) }),
         repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
           w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
@@ -591,10 +595,14 @@ export function openRecord(path: string) {
         .run(JSON.stringify(bases), operationId, position);
     },
     latestGateRound, gateRuns,
-    startGateRound(operationId: string, position: number, heads: GateRound["heads"], verdicts: string[], unresolved: string[]) {
-      return db.prepare(`INSERT INTO gate_rounds (operation_id, position, number, heads, waiting_for_verdicts, unresolved_repositories)
-        SELECT ?, ?, COALESCE(MAX(number), 0) + 1, ?, ?, ? FROM gate_rounds WHERE operation_id = ? AND position = ? RETURNING number`)
-        .get(operationId, position, JSON.stringify(heads), JSON.stringify(verdicts), JSON.stringify(unresolved), operationId, position)!.number as number;
+    startGateRound(operationId: string, position: number, round: {
+      heads: GateRound["heads"]; verdicts: string[]; unresolved: string[]; doneTasks: number; carriedPasses: string[]; directorNote?: string;
+    }) {
+      return db.prepare(`INSERT INTO gate_rounds (operation_id, position, number, heads, waiting_for_verdicts, unresolved_repositories,
+        done_tasks, carried_passes, director_note) SELECT ?, ?, COALESCE(MAX(number), 0) + 1, ?, ?, ?, ?, ?, ?
+        FROM gate_rounds WHERE operation_id = ? AND position = ? RETURNING number`)
+        .get(operationId, position, JSON.stringify(round.heads), JSON.stringify(round.verdicts), JSON.stringify(round.unresolved),
+          round.doneTasks, JSON.stringify(round.carriedPasses), round.directorNote ?? null, operationId, position)!.number as number;
     },
     requestCommandGate(effect: CommandGateEffect) {
       db.prepare("INSERT INTO command_gate_effects (id, operation_id, position, round, request) VALUES (?, ?, ?, ?, ?)")
@@ -932,7 +940,8 @@ export function openRecord(path: string) {
         db.exec(commandGates);
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
       }
-      else if (version !== 38) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 38) db.exec(gateRepeats);
+      else if (version !== 39) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");

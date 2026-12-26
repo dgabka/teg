@@ -18,14 +18,13 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       return retry ? [retry] : [];
     }));
     for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
-      if (milestone.state === "reached") {
-        verifyMilestone(tx, operationId, milestone, options);
-        if (tx.currentMilestone(operationId)?.position === milestone.position) break;
-        continue;
-      }
+      if (milestone.state === "reached" && tx.latestGateRound(operationId, milestone.position)?.state === "running") break;
       const segment = plan.segments[milestone.position - 1].tasks.map(({ key }) => byKey.get(key)!);
       if (segment.every(task => task.state === "done" || task.state === "cancelled")) {
-        finishPlanSegment(tx, segment[0], options);
+        if (milestone.state === "reached") {
+          verifyMilestone(tx, operationId, milestone, options);
+          if (tx.currentMilestone(operationId)?.position === milestone.position) break;
+        } else finishPlanSegment(tx, segment[0], options);
         continue;
       }
       recordMilestoneBases(tx, operationId, milestone);

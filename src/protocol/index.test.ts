@@ -71,6 +71,18 @@ test("a Plan amendment accepts only typed changes and requires a version", () =>
   ]) assert.throws(() => decodeAgentCommand(JSON.stringify(invalid)), ProtocolError);
 });
 
+test("a Gate repeat is journaled with an optional Director note", () => {
+  const command = { version, sequence: 2, kind: "repeat-failed-gates", operationId: "operation" };
+  for (const fields of [{}, { note: "Check for a flaky test" }]) {
+    const line = JSON.stringify({ ...command, ...fields });
+    assert.deepEqual(decodeAgentCommand(line), { ...command, ...fields });
+    assert.throws(() => decode(userCommand, line), ProtocolError);
+  }
+  for (const fields of [{ note: " " }, { sequence: undefined }, { operationId: undefined }, { gates: ["Tests"] }]) {
+    assert.throws(() => decodeAgentCommand(JSON.stringify({ ...command, ...fields })), ProtocolError);
+  }
+});
+
 test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {
   const data = Buffer.from('{"agentId":"ż"}\n{}\n');
   const buffer = Buffer.alloc(data.indexOf(0xc5) + 1);

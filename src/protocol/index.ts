@@ -55,6 +55,7 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
   Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"), Type.Literal("plan-not-pending"), Type.Literal("plan-version-mismatch"),
+  Type.Literal("gate-repeat-refused"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
@@ -109,6 +110,7 @@ export const amendPlan = Type.Object({ operationId: id, planVersion: positiveLim
     at: Type.Optional(placement) }, exact),
   Type.Object({ kind: Type.Literal("cancel-task"), key: id }, exact),
 ]), { minItems: 1 }) }, exact);
+export const repeatFailedGates = Type.Object({ operationId: id, note: Type.Optional(nonblank) }, exact);
 export const acceptPlan = Type.Object({ operationId: id, planVersion: positiveLimit }, exact);
 export const returnPlan = Type.Object({ operationId: id, planVersion: Type.Optional(positiveLimit), instructions: nonblank }, exact);
 const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
@@ -132,6 +134,7 @@ const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
     heads: Type.Array(Type.Object({ repository: repositoryFields.address, commit: commitId }, exact)),
     waitingForVerdicts: Type.Array(nonblank),
     unresolvedRepositories: Type.Array(nonblank),
+    carriedPasses: Type.Optional(Type.Array(nonblank)),
     runs: Type.Array(Type.Object({ gate: nonblank, repository: repositoryFields.address, commit: commitId,
       evidence: Type.Optional(Type.Object({ at: Type.Integer(), result: Type.Union([
         Type.Object({ exitCode: Type.Integer() }, exact), Type.Object({ timedOut: Type.Literal(true) }, exact),
@@ -172,6 +175,8 @@ const baseMessages = {
   directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
   directorReturnPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("return-plan"), sequence, ...returnPlan.properties }, exact),
   directorAmendPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("amend-plan"), sequence, ...amendPlan.properties }, exact),
+  directorRepeatFailedGates: Type.Object({ version: Type.Literal(version), kind: Type.Literal("repeat-failed-gates"), sequence,
+    ...repeatFailedGates.properties }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
     sequence, ...sendBackTask.properties }, exact),
   chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
@@ -327,7 +332,7 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
-  messages.directorAmendPlan,
+  messages.directorAmendPlan, messages.directorRepeatFailedGates,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

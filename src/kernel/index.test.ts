@@ -165,17 +165,18 @@ test("a segment with only a cancelled Task still reaches its Gate", t => {
   assert.deepEqual(notices(), ['Milestone "First": all Tasks done or cancelled; waiting for Gates.']);
 });
 
-test("a command Gate requires exact evidence from both repositories before the next segment", t => {
-  const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [
+test("a command Gate requires exact evidence and a fix invalidates all Gate passes", t => {
+  const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [
     { milestone: "First", tasks: [planTask("unused")] }, { tasks: [planTask("later")] },
-  ], [{ kind: "command", name: "Tests", command: "true" }]);
+  ], [{ kind: "command", name: "Tests", command: "true" }, { kind: "command", name: "Lint", command: "true", repository: "/another" }]);
   assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
     operationId, planVersion: 1, changes: [{ kind: "cancel-task", key: "unused" }] }).ok);
   assert.ok(kernel.dispatchPlanTasks().ok);
   assert.equal(kernel.status().operations![0].state, "verifying");
   const runs = kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
-  assert.deepEqual(runs.map(run => run.repository), ["/source", "/another"]);
-  const [first, second] = runs;
+  assert.deepEqual(runs.map(run => run.repository), ["/source", "/another", "/another"]);
+  const [first, second, lint] = runs;
+  assert.ok(kernel.commandGateFinished(lint.id, lint.commit, { exitCode: 0, tail: "" }).ok);
   assert.equal(kernel.commandGateFinished(first.id, second.commit, { exitCode: 0, tail: "" }).ok, false);
   assert.ok(kernel.commandGateFinished(second.id, second.commit, { exitCode: 1, tail: "a failed test" }).ok);
   const failures = () => kernel.pendingEffects().filter(effect => effect.kind === "send-message" && effect.agentId === directorId &&
@@ -191,29 +192,110 @@ test("a command Gate requires exact evidence from both repositories before the n
   assert.equal(notice.attachments?.[1].text, "a failed test");
   assert.ok(kernel.dispatchPlanTasks().ok);
   assert.equal(tasks()[1].state, "pending");
-  assert.equal(kernel.status().operations![0].milestones![0].round?.state, "failed");
+  const status = () => kernel.status().operations![0].milestones![0];
+  assert.equal(status().round?.state, "failed");
+  const bases = status().bases;
+  assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 3,
+    operationId, planVersion: 2, changes: [{ kind: "add-task", task: planTask("fix", [], "/source"), at: { segment: 1 } }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const fix = tasks()[2];
+  const { identity } = startAssignedAgent(kernel, fix.agentId!);
+  const commit = "3".repeat(40);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: fix.attemptId!, result: "done", summary: "Fixed", commit }).ok);
+  assert.ok(kernel.copyCommitFinished(kernel.pendingEffects().find(effect => effect.kind === "copy-commit")!.id, acceptedCopy).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].state, "pending");
+  const newRuns = kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
+  assert.deepEqual(newRuns.map(run => [run.round, run.gate, run.repository, run.commit]), [
+    [2, "Tests", "/source", commit], [2, "Tests", "/another", second.commit], [2, "Lint", "/another", lint.commit],
+  ]);
+  for (const run of newRuns) assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: 0, tail: "" }).ok);
+  assert.equal(status().state, "passed");
+  assert.deepEqual(status().bases, bases);
+  assert.deepEqual(record.transaction(tx => ({ ok: true, runs: tx.gateRuns(operationId, 1, 1) })).runs.map(run => run.evidence?.result),
+    [{ exitCode: 0, tail: "" }, { exitCode: 1, tail: "a failed test" }, { exitCode: 0, tail: "" }]);
 });
 
-test("a passing round does not pass its Milestone while an added Task is open", t => {
-  const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("first")] }],
-    [{ kind: "command", name: "Tests", command: "true", repository: "/source" }]);
+test("a fix added during a passing round is verified before the next segment", t => {
+  const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("later")] },
+  ], [{ kind: "command", name: "Tests", command: "true", repository: "/source" }]);
   const director = { agentId: directorId, launchNumber: 1 };
   const amend = (sequence: number, planVersion: number, changes: Extract<JournalReport, { kind: "amend-plan" }>["changes"]) =>
     kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence, operationId, planVersion, changes });
   assert.ok(amend(2, 1, [{ kind: "cancel-task", key: "first" }]).ok);
   assert.ok(kernel.dispatchPlanTasks().ok);
   const run = kernel.pendingEffects().find(effect => effect.kind === "run-command-gate")!;
-  assert.ok(amend(3, 2, [{ kind: "add-task", task: planTask("added"), at: { segment: 1 } }]).ok);
+  assert.ok(amend(3, 2, [{ kind: "add-task", task: planTask("fix", [], "/source"), at: { segment: 1 } }]).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(tasks().map(task => task.state), ["cancelled", "pending", "pending"]);
   assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: 0, tail: "" }).ok);
   assert.ok(kernel.dispatchPlanTasks().ok);
-  assert.equal(tasks()[1].state, "pending");
+  assert.deepEqual(tasks().map(task => task.state), ["cancelled", "pending", "assigned"]);
   const [operation] = kernel.status().operations!;
   assert.equal(operation.state, "verifying");
   assert.equal(operation.milestones![0].state, "reached");
   assert.equal(operation.milestones![0].round?.state, "passed");
-  assert.ok(amend(4, 3, [{ kind: "cancel-task", key: "added" }]).ok);
+  const fix = tasks()[2];
+  const { identity } = startAssignedAgent(kernel, fix.agentId!);
+  const commit = "3".repeat(40);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: fix.attemptId!, result: "done", summary: "Fixed", commit }).ok);
+  const copy = kernel.pendingEffects().find(effect => effect.kind === "copy-commit")!;
+  assert.ok(kernel.copyCommitFinished(copy.id, acceptedCopy).ok);
   assert.ok(kernel.dispatchPlanTasks().ok);
-  assert.equal(kernel.status().operations![0].state, "delivering");
+  assert.equal(tasks()[1].state, "pending");
+  const rerun = kernel.pendingEffects().find(effect => effect.kind === "run-command-gate")!;
+  assert.equal(rerun.round, 2);
+  assert.equal(rerun.commit, commit);
+  assert.ok(kernel.commandGateFinished(rerun.id, commit, { exitCode: 0, tail: "" }).ok);
+  const [first, later] = kernel.status().operations![0].milestones!;
+  assert.equal(first.state, "passed");
+  assert.equal(later.state, "pending");
+  assert.deepEqual(first.bases, operation.milestones![0].bases);
+});
+
+for (const repeatWithoutFix of [true, false]) test(repeatWithoutFix
+  ? "the Director can repeat only failed Gates once the round has ended and no fix is open"
+  : "a fix Task without a new commit repeats only failed Gates", t => {
+  const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("unused")] }], [
+    { kind: "command", name: "Tests", command: "true" }, { kind: "command", name: "Lint", command: "true" },
+  ]);
+  const director = { agentId: directorId, launchNumber: 1 };
+  const repeat = { version: 1, kind: "repeat-failed-gates", sequence: 2, operationId, note: "Check for a flaky test" } as const;
+  assert.equal(kernel.applyReport(director, repeat).ok, false);
+  const amend = (sequence: number, planVersion: number, changes: Extract<JournalReport, { kind: "amend-plan" }>["changes"]) =>
+    kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence, operationId, planVersion, changes });
+  assert.ok(amend(2, 1, [{ kind: "cancel-task", key: "unused" }]).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(kernel.applyReport(director, { ...repeat, sequence: 3 }).ok, false);
+  const runs = () => kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
+  for (const run of runs()) assert.ok(kernel.commandGateFinished(run.id, run.commit, {
+    exitCode: run.gate === "Tests" && run.repository === "/source" ? 1 : 0, tail: "",
+  }).ok);
+  assert.ok(amend(3, 2, [{ kind: "add-task", task: planTask("fix"), at: { segment: 1 } }]).ok);
+  assert.equal(tasks()[1].state, "pending");
+  assert.equal(kernel.applyReport(director, { ...repeat, sequence: 4 }).ok, false);
+  if (repeatWithoutFix) {
+    assert.ok(amend(4, 3, [{ kind: "cancel-task", key: "fix" }]).ok);
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    assert.deepEqual(runs(), []);
+    assert.ok(kernel.applyReport(director, { ...repeat, sequence: 5 }).ok);
+    assert.ok(kernel.applyReport(director, { ...repeat, sequence: 5 }).ok);
+    assert.equal(record.transaction(tx => ({ ok: true, round: tx.latestGateRound(operationId, 1) })).round?.directorNote, repeat.note);
+  } else {
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    const fix = tasks()[1];
+    const { identity } = startAssignedAgent(kernel, fix.agentId!);
+    assert.ok(kernel.reportOutcome(identity, { attemptId: fix.attemptId!, result: "done", summary: "Checked for a flaky test" }).ok);
+    assert.ok(kernel.dispatchPlanTasks().ok);
+  }
+  assert.deepEqual(runs().map(run => [run.round, run.gate, run.repository]), [[2, "Tests", "/source"], [2, "Tests", "/another"]]);
+  for (const run of runs()) assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: 0, tail: "" }).ok);
+  const [operation] = kernel.status().operations!;
+  assert.equal(operation.state, "delivering");
+  assert.equal(operation.milestones![0].round?.number, 2);
+  assert.deepEqual(operation.milestones![0].round?.carriedPasses, ["Lint"]);
+  assert.equal(kernel.applyReport(director, { ...repeat, sequence: 6 }).ok, false);
 });
 
 test("a command pass cannot satisfy a verdict Gate", t => {
