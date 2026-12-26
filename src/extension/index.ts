@@ -3,8 +3,9 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse, identitySchema, journalReport,
-  launchEnv, lines, listGoals, maxFrameBytes, messages, receive, reportOutcome, rerunFailedCI, sameLaunch, sendBackTask, startOperation, validate, version,
+  agentCommandFrameLimit, agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
+  identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOutcome, rerunFailedCI, sameLaunch,
+  sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -22,7 +23,7 @@ type Pi = {
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
-      typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation;
+      typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -173,15 +174,28 @@ export default async function teg(pi: Pi) {
         return { content: [{ type: "text", text: "Escalation sent to Chief." }] };
       },
     });
-    if (roleKind === "specialist") pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
-      description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done.",
-      parameters: reportOutcome,
-      async execute(_id, input) {
-        if (!submit) throw new Error("No Teg Conversation is open");
-        await submit({ kind: "report-outcome", ...validate(reportOutcome, input) });
-        return { content: [{ type: "text", text: "Task outcome applied by the kernel." }] };
-      },
-    });
+    if (roleKind === "specialist") {
+      pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
+        description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done. " +
+          "Use submit_plan to complete a planning Task.",
+        parameters: reportOutcome,
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "report-outcome", ...validate(reportOutcome, input) });
+          return { content: [{ type: "text", text: "Task outcome applied by the kernel." }] };
+        },
+      });
+      pi.registerTool({ name: "submit_plan", label: "Submit Plan", parameters: submitPlan,
+        description: "Submit the Operation's Plan and complete its planning attempt. List Tasks in ordered segments. " +
+          "Name every intermediate Milestone; the last defaults to Final. Give each Task a unique key and list its dependencies by key. " +
+          "Name the repository from the Task brief only if the Task changes it.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "submit-plan", ...validate(submitPlan, input) });
+          return { content: [{ type: "text", text: "Plan submitted to the Director." }] };
+        },
+      });
+    }
     pi.on("session_start", (_event, { sessionManager }) => {
       let sequence = 0;
       const pending = new Map<number, JournalReport>();
@@ -216,7 +230,7 @@ export default async function teg(pi: Pi) {
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
-          "escalate-operation": "Operation escalation" }[command.kind];
+          "escalate-operation": "Operation escalation", "submit-plan": "Plan" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
@@ -224,7 +238,7 @@ export default async function teg(pi: Pi) {
         reporting = reporting.then(async () => {
           signal.throwIfAborted();
           const report = validate(journalReport, { ...command, version, sequence: sequence + 1 });
-          if (Buffer.byteLength(JSON.stringify(report)) > maxFrameBytes) {
+          if (Buffer.byteLength(JSON.stringify(report)) > agentCommandFrameLimit(report.kind)) {
             receipt.reject(new Error("Command too large for a Teg message"));
             return;
           }
@@ -247,7 +261,8 @@ export default async function teg(pi: Pi) {
         try {
           const [, verdict] = await Promise.all([reporting, receipt.promise]);
           if (verdict.status === "rejected") {
-            throw new Error(`${subject} rejected: ${verdict.reason}`);
+            const reason = verdict.reason === "use-submit-plan" ? "Complete a planning Task with submit_plan." : verdict.reason;
+            throw new Error(`${subject} rejected: ${reason}${verdict.detail ? `: ${verdict.detail}` : ""}`);
           }
           return verdict;
         } finally {

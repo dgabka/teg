@@ -44,7 +44,7 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const workspaceBrief = (locations ? `\n\nRepositories and Workspaces:\n${locations}` : "") +
     (spec.workspaces ? "\nBefore starting the Task, read AGENTS.md in each Workspace where it exists." : "");
   const instructions = (task.planning
-    ? `${task.instructions}\n\nPrepare the Operation's Plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in any Workspace.`
+    ? `${task.instructions}\n\nPrepare the Operation's Plan and submit it with submit_plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in any Workspace.`
     : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, Task, attempt, or Agent ID in commit messages.`) + workspaceBrief;
   const base = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
     attemptId: attempt.id, workspace: spec.workspace?.path ?? null, instructions });

@@ -12,6 +12,7 @@ import { piModelLogin } from "../../src/adapters/model-login/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths, tegPaths } from "../../src/paths.ts";
+import { maxFrameBytes } from "../../src/protocol/index.ts";
 import { openRecord } from "../../src/record/index.ts";
 import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, fixtureGitConfig, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
@@ -489,6 +490,89 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
   } finally {
     record.close();
     await daemon.close();
+  }
+});
+
+test("a Planner corrects a rejected 100-Task Plan and the Director reads the complete attachment", {
+  timeout: 25_000, skip: linux,
+}, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const { source } = await bareRepository(paths.home);
+  const prompt = "Start planning the source review";
+  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1 }, reviewCycleLimit: 2, gates: [] };
+  const start = { title: "Review source", instructions: "Prepare the source review", definition: definition.name,
+    repositories: [{ address: source }] };
+  const tasks = Array.from({ length: 100 }, (_, i) => ({ key: `review-${i}`, role: "planner", repository: source,
+    instructions: `Inspect source area ${i} and document potential follow-up work. `.repeat(3), dependencies: i ? [`review-${i - 1}`] : [] }));
+  const segments = [{ tasks }];
+  const expected = { segments: [{ milestone: "Final", tasks }] };
+  assert.ok(Buffer.byteLength(JSON.stringify(segments)) > maxFrameBytes);
+  let directorReadPlan = false;
+  let directorReadError: unknown;
+  const endpoint = await startScriptedModel(Array.from({ length: 16 }, () => (body: string) => {
+    const { input } = JSON.parse(body) as { input: { role?: string; type?: string;
+      content?: { text?: string }[]; output?: string }[] };
+    const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
+    const last = input.at(-1)!;
+    if (text(last) === prompt) return { tool: "start_operation", args: { ...start, instructions: "x".repeat(20_000) } };
+    if (last.output?.includes("Command too large for a Teg message")) return { tool: "start_operation", args: start };
+    const brief = input.findLast(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
+    if (brief) {
+      const attemptId = /^Attempt: (.+)$/m.exec(text(brief))![1];
+      if (last === brief) return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Planned" } };
+      if (last.output?.includes("Complete a planning Task with submit_plan")) return { tool: "submit_plan", args: {
+        attemptId, segments: [{ tasks: [{ ...tasks[0], role: "unknown" }, ...tasks.slice(1)] }],
+      } };
+      if (last.output?.includes('Task "review-0": Role is outside')) return { tool: "submit_plan", args: { attemptId, segments } };
+      return "Planned";
+    }
+    if (input.some(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))) {
+      if (!last.output) return { tool: "read", args: { path: "plan-1.json" } };
+      try {
+        assert.deepEqual(JSON.parse(last.output), expected);
+        directorReadPlan = true;
+      } catch (error) {
+        directorReadError = error;
+      }
+    }
+    return "Noted";
+  }));
+  t.after(() => endpoint.close());
+  const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
+    HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+  const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
+    ["planner", { kind: "specialist" as const, env }]]);
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+  const record = openRecord(paths.record);
+  const deadline = Date.now() + 17_000;
+  async function waitFor(condition: () => boolean, message: string) {
+    while (!condition()) {
+      assert.ok(Date.now() < deadline, `${message}: ${JSON.stringify({ tasks: record.taskStatuses(),
+        agents: record.agentStatuses(), requests: endpoint.requests.length })}`);
+      await delay(25);
+    }
+  }
+  try {
+    const [chief] = record.agentStatuses();
+    await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
+    await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
+    await waitFor(() => {
+      if (directorReadError) throw directorReadError;
+      return directorReadPlan && record.agentStatuses().filter(agent => agent.state === "stopped").length === 2;
+    },
+      "The Director did not read the Plan or the Agents did not settle");
+    const [operation] = record.operationStatuses();
+    assert.equal(record.operationStatuses().length, 1);
+    assert.deepEqual(record.latestPlan(operation.id), { version: 1, plan: expected });
+    assert.equal(record.events().filter(event => event.kind === "task-assigned").length, 1);
+    assert.equal(record.taskStatuses()[0].outcome, "done");
+  } finally {
+    await daemon.close();
+    record.close();
   }
 });
 

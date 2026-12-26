@@ -9,7 +9,7 @@ import { Duplex } from "node:stream";
 import { buildSandbox } from "../adapters/sandbox/index.ts";
 import { extensionRuntimePaths, programs } from "../paths.ts";
 import {
-  agentCommand, agentDelivery, channelEnv, channelFd, decode, encode, helloResponse, identitySchema, launchEnv, launchResponse,
+  agentDelivery, channelEnv, channelFd, decode, decodeAgentCommand, encode, helloResponse, identitySchema, launchEnv, launchResponse,
   lines, maxFrameBytes, maxLaunchFrameBytes, messages, receive, sameLaunch, validate, version,
 } from "../protocol/index.ts";
 import type { LaunchIdentity, LaunchSpec } from "../protocol/index.ts";
@@ -81,7 +81,7 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
     const toPi = (message: object) =>
       new Promise<void>((resolve, reject) => channel.write(encode(message), error => error ? reject(error) : resolve()));
     const relay = async () => {
-      const extension = lines(channel);
+      const extension = lines(channel, maxLaunchFrameBytes, maxFrameBytes);
       const hello = await receive(messages.hello, extension);
       socket.write(encode(hello));
       const reply = await receive(helloResponse, kernel);
@@ -100,8 +100,8 @@ async function runPi(socket: Socket, kernel: AsyncGenerator<string>, identity: L
       }
       async function fromPi() {
         for await (const line of extension) {
-          const command = decode(agentCommand, line);
-          await new Promise<void>((resolve, reject) => socket.write(encode(command), error => error ? reject(error) : resolve()));
+          decodeAgentCommand(line);
+          await new Promise<void>((resolve, reject) => socket.write(`${line}\n`, error => error ? reject(error) : resolve()));
         }
       }
       await Promise.all([fromKernel(), fromPi()]);

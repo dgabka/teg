@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
   AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
-  Notice, OperationDefinition, OperationMessage, OperationStarted, TaskMessage, TaskState,
+  Notice, OperationDefinition, OperationMessage, OperationStarted, Plan, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
 import { workspaces } from "./migrations/002-workspaces.ts";
@@ -36,6 +36,7 @@ import { workDelivery } from "./migrations/030-work-delivery.ts";
 import { settledAttemptFailures } from "./migrations/031-settled-attempt-failures.ts";
 import { operations } from "./migrations/032-operations.ts";
 import { planningTasks } from "./migrations/033-planning-tasks.ts";
+import { plans } from "./migrations/034-plans.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -227,8 +228,14 @@ export function openRecord(path: string) {
     }
   }
   function operationWorkRepositories(operationId: string) {
-    return (db.prepare(`SELECT w.id FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id
-      WHERE o.id = ? ORDER BY w.id`).all(operationId) as { id: number }[]).map(({ id }) => workRepositoryById(id)!);
+    return (db.prepare(`SELECT w.id, w.address FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id
+      WHERE o.id = ? ORDER BY w.id`).all(operationId) as { id: number; address: string }[])
+      .map(({ id, address }) => ({ ...workRepositoryById(id)!, address }));
+  }
+  function latestPlan(operationId: string) {
+    const row = db.prepare("SELECT version, plan FROM plans WHERE operation_id = ? ORDER BY version DESC LIMIT 1")
+      .get(operationId) as { version: number; plan: string } | undefined;
+    if (row) return { version: row.version, plan: JSON.parse(row.plan) as Plan };
   }
   function operationStatuses(): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
@@ -476,6 +483,11 @@ export function openRecord(path: string) {
         .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates));
     },
     goalForTask, goalById, goalForRepository,
+    insertPlan(operationId: string, attemptId: string, plan: Plan) {
+      return db.prepare(`INSERT INTO plans (operation_id, version, attempt_id, plan)
+        SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ? FROM plans WHERE operation_id = ? RETURNING version`)
+        .get(operationId, attemptId, JSON.stringify(plan), operationId)!.version as number;
+    },
     operationsReadyForPlanning() {
       return db.prepare(`SELECT o.id AS operationId FROM operations o
         WHERE o.state = 'planning'
@@ -748,7 +760,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 30) db.exec(settledAttemptFailures);
       if (typeof version === "number" && version >= 0 && version <= 31) db.exec(operations);
       if (typeof version === "number" && version >= 0 && version <= 32) db.exec(planningTasks);
-      else if (version !== 33) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 33) db.exec(plans);
+      else if (version !== 34) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -758,7 +771,7 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase,
+    stopPhase, latestPlan,
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
     agentBlocks: (agentId: string) => db.prepare(`SELECT id, session_label AS sessionLabel, block_id AS blockId
       FROM effects WHERE agent_id = ? ORDER BY launch_number`).all(agentId) as

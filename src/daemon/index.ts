@@ -15,7 +15,7 @@ import { agentDirectory, agentsDirectory, piProfileDirectory, programs, reposito
 import { openRecord } from "../record/index.ts";
 import type { AgentFile, DraftResult, ForgeLogTails, ForgeMessageFiles, PullRequestDelivery, PullRequestResult, RerunResult } from "../record/index.ts";
 import {
-  agentCommand, decode, encode, lines, messages, ProtocolError, receive, sameLaunch, userCommand, version,
+  decodeAgentCommand, encode, lines, maxFrameBytes, maxLaunchFrameBytes, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
 import type { CreateGoalRequest, Hello, JournalReport, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { loadConfiguration } from "./configuration.ts";
@@ -55,7 +55,7 @@ type IdentifyOperation = (command: Extract<JournalReport, { kind: "start-operati
 
 async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>,
   disconnected: (agentId: string) => void, identifyOperation: IdentifyOperation) {
-  const reader = lines(socket.iterator({ destroyOnReturn: false }));
+  const reader = lines(socket.iterator({ destroyOnReturn: false }), maxLaunchFrameBytes, maxFrameBytes);
   const reject = (reason: RejectionReason) => {
     if (socket.writable) socket.end(encode({ version, kind: "reject", reason }));
   };
@@ -74,7 +74,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
       disconnected(request.agentId);
     });
     socket.write(encode({ version, kind: "launch-spec", ...launch.value }));
-    hello = await receive(messages.hello, reader);
+    hello = await receive(messages.hello, reader, maxFrameBytes);
     if (!sameLaunch(request, hello)) { reject("launch-mismatch"); return; }
   } catch (error) {
     if (!(error instanceof ProtocolError)) throw error;
@@ -91,7 +91,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
   try {
     requestEffects();
     for await (const line of reader) {
-      const command = decode(agentCommand, line);
+      const command = decodeAgentCommand(line);
       // An Agent can reply before the write callback has recorded the send.
       await connection.delivery;
       if (socket.destroyed) return;
@@ -114,7 +114,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
           await writeAgentFile(launch.value.agentDir, kernel.operationReceiptFile(applied.value));
         }
         if (!socket.destroyed) socket.write(encode({ kind: "report-receipt", version, sequence: command.sequence,
-          ...(applied.ok ? { status: "applied", result: applied.value } : { status: "rejected", reason: applied.reason }) }));
+          ...(applied.ok ? { status: "applied", result: applied.value } : { status: "rejected", reason: applied.reason, detail: applied.detail }) }));
         if (applied.ok) requestEffects();
         if (socket.destroyed) return;
       } else {

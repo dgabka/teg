@@ -54,6 +54,7 @@ export const modelCombination = Type.Object({
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
+  Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
@@ -90,6 +91,11 @@ export const startOperation = Type.Object({ title: Type.String(), instructions: 
   repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact), { minItems: 1 }),
 }, exact);
 export const escalateOperation = Type.Object({ operationId: id, text: nonblank }, exact);
+const planTask = Type.Object({ key: id, role: id, instructions: Type.String(), dependencies: Type.Array(id),
+  repository: Type.Optional(repositoryFields.address) }, exact);
+const segments = Type.Array(Type.Object({ milestone: Type.Optional(nonblank), tasks: Type.Array(planTask) }, exact));
+export const submitPlan = Type.Object({ attemptId: id, segments }, exact);
+export type Plan = { segments: { milestone: string; tasks: Static<typeof planTask>[] }[] };
 const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
 const operationStarted = Type.Union([
   Type.Object({ goalId: id, operationId: id, nonApplicableGates: Type.Array(nonblank) }, exact),
@@ -230,11 +236,13 @@ const baseMessages = {
   messageAck: Type.Object({ version: Type.Literal(version), kind: Type.Literal("message-ack"), id }, exact),
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
+  submitPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("submit-plan"), sequence, ...submitPlan.properties }, exact),
   agentSettled: Type.Object({ ...launch("agent-settled"), sequence, lastMessageId: Type.Union([id, Type.Null()]),
     error: Type.Boolean(), contextFull: Type.Optional(Type.Literal(true)) }, exact),
   reportReceipt: Type.Union([
     Type.Object({ ...receipt, status: Type.Literal("applied"), result: Type.Optional(Type.Union([goalIds, operationStarted])) }, exact),
-    Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason }, exact),
+    Type.Object({ ...receipt, status: Type.Literal("rejected"), reason: rejectionReason,
+      detail: Type.Optional(Type.String({ maxLength: 2048 })) }, exact),
   ]),
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
@@ -277,7 +285,7 @@ export const agentDelivery = Type.Union([
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
-  messages.chiefStartOperation, messages.directorEscalateOperation,
+  messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
@@ -346,6 +354,16 @@ export function encode(message: object): string {
 
 export const maxLaunchFrameBytes = 1024 * 1024;
 
+export function agentCommandFrameLimit(kind: Static<typeof agentCommand>["kind"]) {
+  return kind === "submit-plan" ? maxLaunchFrameBytes : maxFrameBytes;
+}
+
+export function decodeAgentCommand(line: string) {
+  const command = decode(agentCommand, line);
+  if (Buffer.byteLength(line) > agentCommandFrameLimit(command.kind)) throw new ProtocolError("Message too large");
+  return command;
+}
+
 export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameBytes, firstFrameLimit = limit): AsyncGenerator<string> {
   const utf8 = new TextDecoder("utf-8", { fatal: true });
   let frameLimit = firstFrameLimit;
@@ -375,8 +393,9 @@ export async function* lines(chunks: AsyncIterable<Buffer>, limit = maxFrameByte
   if (size) throw new ProtocolError("Unterminated message");
 }
 
-export async function receive<T extends TSchema>(schema: T, reader: AsyncIterator<string>): Promise<Static<T>> {
+export async function receive<T extends TSchema>(schema: T, reader: AsyncIterator<string>, limit?: number): Promise<Static<T>> {
   const frame = await reader.next();
   if (frame.done) throw new ProtocolError("Channel closed before message");
+  if (limit !== undefined && Buffer.byteLength(frame.value) > limit) throw new ProtocolError("Message too large");
   return decode(schema, frame.value);
 }

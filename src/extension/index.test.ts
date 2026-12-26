@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { channelEnv, encode, launchEnv, lines, messages, receive } from "../protocol/index.ts";
+import { channelEnv, encode, launchEnv, lines, maxFrameBytes, maxLaunchFrameBytes, messages, receive } from "../protocol/index.ts";
 
 const extension = new URL("./index.ts", import.meta.url).href;
 const identity = { agentId: "bun-agent", launchNumber: 3 };
@@ -26,7 +26,7 @@ test("Chief replays unconfirmed creation, journals CI reruns and reads Goals wit
     const handlers = {}, tools = {}, file = ${JSON.stringify(file)};
     await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: t => { tools[t.name] = t; },
       appendEntry: (customType, data) => appendFileSync(file, JSON.stringify({ type: "custom", customType, data }) + "\\n") });
-    if (tools.report_task_outcome) throw new Error("Specialist tool registered for Chief");
+    if (tools.report_task_outcome || tools.submit_plan) throw new Error("Specialist tool registered for Chief");
     handlers.session_start({}, { sessionManager: { getSessionFile: () => file } });
     const input = ${JSON.stringify(input)};
     await tools.create_goal.execute("large", { ...input, instructions: "x".repeat(20000) }).then(
@@ -72,6 +72,55 @@ test("Chief replays unconfirmed creation, journals CI reruns and reads Goals wit
   assert.deepEqual(JSON.parse((await output.next()).value), reply);
   assert.deepEqual(await closed, [0, null]);
   assert.equal((await readFile(file, "utf8")).trim().split("\n").length, 6);
+});
+
+test("a Specialist replays a large Plan and can correct it after a rejected receipt", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "teg-plan-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "conversation.jsonl");
+  const input = { attemptId: "attempt", segments: [{ tasks: ["library", "consumer", "docs"].map((key, index) => ({
+    key, role: index ? "engineer" : "missing", instructions: "ü".repeat(3000), dependencies: [],
+  })) }] };
+  assert.ok(Buffer.byteLength(JSON.stringify(input)) > maxFrameBytes);
+  const command = { version: 1, kind: "submit-plan", sequence: 1, ...input };
+  const entry = (customType: string, data: object) => encode({ type: "custom", customType, data });
+  await writeFile(file, entry("teg-report", command));
+  const child = spawn("bun", ["--eval", `
+    import teg from ${JSON.stringify(extension)};
+    import { appendFileSync } from "node:fs";
+    const handlers = {}, tools = {}, file = ${JSON.stringify(file)};
+    await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: t => { tools[t.name] = t; },
+      appendEntry: (customType, data) => appendFileSync(file, JSON.stringify({ type: "custom", customType, data }) + "\\n") });
+    handlers.session_start({}, { sessionManager: { getSessionFile: () => file } });
+    const input = ${JSON.stringify(input)};
+    const tool = tools.submit_plan;
+    await tool.execute("invalid", input).catch(error => console.log(error.message));
+    input.segments[0].tasks[0].role = "engineer";
+    console.log((await tool.execute("corrected", input)).content[0].text);
+  `], { env: { ...process.env, [channelEnv]: "3", [launchEnv]: JSON.stringify(identity) },
+    stdio: ["ignore", "pipe", "inherit", "pipe"], signal: t.signal });
+  const closed = once(child, "close");
+  const channel = child.stdio[3];
+  assert.ok(channel instanceof Duplex);
+  const reader = lines(channel, maxLaunchFrameBytes);
+  const output = lines(child.stdout!);
+  await receive(messages.hello, reader);
+  channel.write(encode({ version: 1, kind: "hello-reply", roleKind: "specialist", ...identity }));
+  const rejected = (sequence: number) => ({ version: 1, kind: "report-receipt", sequence, status: "rejected",
+    reason: "invalid-plan", detail: 'Task "library": Role is outside the Operation\'s staffing.' });
+  for (const sequence of [1, 2]) {
+    assert.deepEqual(await receive(messages.submitPlan, reader), { ...command, sequence });
+    channel.write(encode(rejected(sequence)));
+  }
+  assert.match((await output.next()).value, /Task "library": Role is outside/);
+  const corrected = await receive(messages.submitPlan, reader);
+  assert.equal(corrected.sequence, 3);
+  assert.equal(corrected.attemptId, input.attemptId);
+  assert.equal(corrected.segments[0].tasks[0].role, "engineer");
+  assert.ok((await readFile(file, "utf8")).includes(entry("teg-report", corrected)));
+  channel.end(encode({ version: 1, kind: "report-receipt", sequence: 3, status: "applied" }));
+  assert.match((await output.next()).value, /Plan submitted/);
+  assert.deepEqual(await closed, [0, null]);
 });
 
 test("the extension acknowledges persisted deliveries once per frame before reporting an immediate settle on Bun", { timeout: 5000 }, async t => {
@@ -179,7 +228,8 @@ test("journaled reports wait for their own receipt even while a Task message awa
     const handlers = {};
     let tool;
     const file = ${JSON.stringify(conversation)};
-    await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: t => { tool = t; },
+    await teg({ on: (event, handler) => { handlers[event] = handler; },
+      registerTool: t => { if (t.name === "report_task_outcome") tool = t; },
       sendMessage: () => console.log("Task injected"),
       appendEntry: (customType, data) => {
         if (customType === "teg-report") console.log(JSON.stringify(data));

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
-import { journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
+import { agentCommandFrameLimit, journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
@@ -11,6 +11,7 @@ import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
 import type { OperationRepositories } from "./operation.ts";
 import { ok, reject } from "./result.ts";
+import { submitPlan } from "./submit-plan.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 
 function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chief" | "director" | "specialist" | "any") {
@@ -23,8 +24,10 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   identified?: Awaited<ReturnType<Git["identify"]>> | OperationRepositories, launchesAllowed = false) {
   try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
-  const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any" : input.kind === "report-outcome" ? "specialist"
-    : input.kind === "escalate-operation" ? "director" : "chief");
+  if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
+  const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
+    : input.kind === "report-outcome" || input.kind === "submit-plan" ? "specialist"
+      : input.kind === "escalate-operation" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -57,8 +60,8 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
-  if (input.kind === "agent-settled") {
-    const result = recordSettled(tx, identity, input, options);
+  if (input.kind === "agent-settled" || input.kind === "submit-plan") {
+    const result = input.kind === "agent-settled" ? recordSettled(tx, identity, input, options) : submitPlan(tx, agentId, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
@@ -85,11 +88,10 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   if (!task || task.attemptId !== attemptId) return reject("not-current-attempt");
   if (attempt.reported) return allowDuplicate && isDeepStrictEqual(attempt.reported, report)
     ? ok(undefined) : reject("already-reported");
+  if (task.state !== "assigned") return reject("invalid-message");
+  if (task.planning && result === "done") return reject("use-submit-plan");
   const work = tx.taskWorkRepository(task);
-  if (task.state !== "assigned" || (task.planning && result === "done") ||
-    (commit !== undefined && (!work?.checkout || !work.resultCommit))) {
-    return reject("invalid-message");
-  }
+  if (commit !== undefined && (!work?.checkout || !work.resultCommit)) return reject("invalid-message");
   if (result === "done" && work?.deliveryKind === "github") {
     const goal = tx.goalForTask(task.id);
     const ids = referenceIds(tx, task.id, goal?.id);

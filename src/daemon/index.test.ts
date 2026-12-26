@@ -716,7 +716,7 @@ test("an Agent's report is answered while another Agent's effect runs", { timeou
   }
 });
 
-test("the launcher socket rejects malformed messages and a hello for another launch", { timeout: 5000 }, async () => {
+test("the launcher socket rejects malformed messages, a wrong hello, and oversized non-Plan commands", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);
   const { launcherSocket } = paths;
@@ -740,11 +740,24 @@ test("the launcher socket rejects malformed messages and a hello for another lau
       await receive(messages.launchSpec, reader);
       assert.deepEqual(await daemon.launch({ agentId }), { ok: false, reason: "launch-mismatch" });
       assert.equal(daemon.agent(agentId)?.launchNumber, launch.value.launchNumber);
+      const mismatchClosed = once(mismatch, "close");
       mismatch.write(`${JSON.stringify({ version: 1, kind: "hello", agentId, launchNumber: 2 })}\n`);
       assert.deepEqual(await receive(messages.rejection, reader), {
         version: 1, kind: "reject", reason: "launch-mismatch",
       });
       assert.equal(daemon.agent(agentId)?.state, "starting");
+      await mismatchClosed;
+
+      const oversized = createConnection(launcherSocket);
+      const commands = lines(oversized);
+      oversized.write(encode({ version, kind: "launch-request", ...launch.value }));
+      await receive(messages.launchSpec, commands);
+      oversized.write(encode({ version, kind: "hello", ...launch.value }));
+      await receive(messages.helloReply, commands);
+      const report = JSON.stringify({ version, kind: "report-outcome", sequence: 1, attemptId: "unknown",
+        result: "failed", summary: "No Task yet" });
+      oversized.write(`${report.padEnd(maxFrameBytes + 1)}\n`);
+      assert.deepEqual(await receive(messages.rejection, commands), { version, kind: "reject", reason: "invalid-message" });
     } finally {
       await daemon.close();
     }

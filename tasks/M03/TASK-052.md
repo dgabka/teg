@@ -15,7 +15,8 @@ Modules: `protocol`, `record`, `kernel`, `daemon`, `launcher`, `extension`.
 
 ## Scope
 
-- A Specialist tool submits a Plan as ordered segments. Each segment ends at a named Milestone and holds Tasks. A Task has a key unique in the Plan, a Role, instructions, the keys it depends on, and at most one repository that it changes.
+- A Specialist tool submits a Plan as ordered segments. Each intermediate segment requires an explicit Milestone name. The final segment defaults to `Final` if unnamed, including in a single-segment Plan. The kernel normalizes the Plan before recording it and delivering it to the Director.
+- A Task has a key unique in the Plan, a Role, instructions, the keys it depends on, and at most one repository that it changes.
 - Only the planning attempt can submit a Plan, and a valid one ends that attempt as done. Reporting `done` with the ordinary outcome tool is refused, and the reason names this one. A Task can depend on one in another repository.
 - A frame from an Agent may be as large as a launch frame. Once decoded, anything but a Plan is held to the old limit.
 - The Director gets a notice with the Plan's version, and the whole Plan as a file in its private directory.
@@ -23,7 +24,8 @@ Modules: `protocol`, `record`, `kernel`, `daemon`, `launcher`, `extension`.
 
 ## Acceptance criteria
 
-- Kernel logic: each of these is rejected, names the Task at fault and leaves the attempt running: a Role outside the staffing, a repository outside the Operation, a dependency cycle, an unknown or duplicate key, a dependency on a later segment, an empty segment, and instructions too large for a Task message.
+- Kernel logic: a Role outside the staffing, a repository outside the Operation, a dependency cycle, an unknown or duplicate key, a dependency on a later segment, or instructions too large for a Task message are rejected with the offending Task's key.
+- Kernel logic: empty Plans, empty segments and unnamed intermediate Milestones are rejected. An empty segment is identified by its position and Milestone name, if supplied. Rejections leave the planning attempt running. The recorded and delivered Plan includes the normalized final Milestone name.
 - Agent integration: a Plan of 100 Tasks, larger than 16 KiB, passes through a real launcher and reaches the Director complete. Another command of that size is refused.
 - A replayed submission records one version.
 - Agent integration: the Planner corrects a rejected Plan in the same attempt.

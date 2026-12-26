@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { agentCommand, decode, encode, lines, maxFrameBytes, messages, ProtocolError, receive, userCommand, version } from "./index.ts";
+import { agentCommand, decode, decodeAgentCommand, encode, lines, maxFrameBytes, maxLaunchFrameBytes, messages,
+  ProtocolError, receive, userCommand, version } from "./index.ts";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/v1.json", import.meta.url), "utf8")) as {
   schema: keyof typeof messages;
@@ -77,6 +78,19 @@ test("a larger launch frame does not raise the limit for following messages", as
   const reader = lines(chunks(), maxFrameBytes, maxFrameBytes + 1);
   assert.equal((await reader.next()).value, data);
   await assert.rejects(reader.next(), /Message too large/);
+});
+
+test("only a Plan can exceed the old Agent command limit", () => {
+  const plan = { version, kind: "submit-plan", sequence: 1, attemptId: "attempt", segments: [{ tasks: [
+    { key: "task", role: "reviewer", dependencies: [], instructions: "ü".repeat(maxFrameBytes / 2) },
+  ] }] };
+  const line = JSON.stringify(plan);
+  assert.ok(Buffer.byteLength(line) > maxFrameBytes);
+  assert.deepEqual(decodeAgentCommand(line), plan);
+  assert.throws(() => decodeAgentCommand(line.padEnd(maxLaunchFrameBytes + 1)), /Message too large/);
+  const command = JSON.stringify({ version, kind: "escalate-operation", sequence: 1, operationId: "op", text: "Escalation" });
+  assert.equal(decodeAgentCommand(command.padEnd(maxFrameBytes)).kind, "escalate-operation");
+  assert.throws(() => decodeAgentCommand(command.padEnd(maxFrameBytes + 1)), /Message too large/);
 });
 
 test("an incomplete final frame is rejected", async () => {

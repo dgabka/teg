@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { git } from "../adapters/git/index.ts";
 import { testRootPrefix } from "../paths.ts";
 import { encode, maxFrameBytes } from "../protocol/index.ts";
+import type { JournalReport } from "../protocol/index.ts";
 import { openRecord } from "../record/index.ts";
 import { bareRepository, fakeClock, fakeForge, fixtureGit, passStartupProbe } from "../testkit/index.ts";
 import { createKernel } from "./index.ts";
@@ -161,8 +162,9 @@ test("invalid Operation starts are atomic and only the Operation's Director can 
   assert.deepEqual(notices.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: escalation.text }]);
 });
 
-for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing"] as const) {
+for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing", "submitted"] as const) {
   test(`Operation planning: ${outcome}`, t => {
+    const multiple = outcome === "multiple-repositories" || outcome === "submitted";
     const { record, roles, options } = setup(t, [], false);
     roles.set("lead", { kind: "chief", env: {} });
     roles.set("director", { kind: "director", env: {} });
@@ -176,7 +178,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(kernel.ensureChief([]).ok);
     const [chief] = record.agentStatuses();
     const instructions = "Review the checkout and prepare a Plan";
-    const repositories = [{ address: "/source" }, ...(outcome === "multiple-repositories" ? [{ address: "/another" }] : [])];
+    const repositories = [{ address: "/source" }, ...(multiple ? [{ address: "/another" }] : [])];
     const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
       title: "Improve source", instructions, repositories }, { gateRepositories: {},
       repositories: repositories.map(({ address }) => ({ source: address, repository: address })) });
@@ -192,7 +194,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
         : { ...preparedCheckout, repository };
       assert.ok(kernel.checkoutFinished(effect.id, result).ok);
       assert.ok(kernel.checkoutFinished(effect.id, result).ok);
-      if (outcome === "multiple-repositories" && repository === "/source") {
+      if (multiple && repository === "/source") {
         assert.ok(kernel.preparePlanningTasks().ok);
         assert.deepEqual(kernel.status().tasks, []);
       }
@@ -207,7 +209,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.equal(kernel.status().tasks.length, 1);
     assert.equal(task.operationId, operationId);
     assert.equal(task.role, definition.planner);
-    if (outcome !== "multiple-repositories") assert.equal(task.startCommit, preparedCheckout.startCommit);
+    if (!multiple) assert.equal(task.startCommit, preparedCheckout.startCommit);
     const otherGoal = kernel.createGoal({ title: "Review notes", instructions: "Read the notes", role: definition.planner });
     assert.ok(otherGoal.ok);
     const outside = kernel.dispatch(otherGoal.value.taskId, []);
@@ -217,6 +219,11 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       effect.targets.some(target => target.agentId === otherAgent.agentId))!;
     assert.ok(kernel.modelTokenFinished(outsideToken.id, { expires: 600_000 }).ok);
     assert.ok(kernel.hello(otherAgent).ok);
+    if (outcome === "submitted") {
+      assert.deepEqual(kernel.applyReport(otherAgent, { version: 1, kind: "submit-plan", sequence: 1, attemptId: outside.value.id,
+        segments: [{ tasks: [{ key: "notes", role: "engineer", instructions: "Read the notes", dependencies: [] }] }] }),
+      { ok: false, reason: "not-current-attempt" });
+    }
     assert.ok(kernel.reportOutcome(otherAgent, { attemptId: outside.value.id, result: "done", summary: "Reviewed" }).ok);
     assert.equal(record.agent(otherAgent.agentId)?.state, "idle");
     const beforeOutcome = new Set(kernel.pendingEffects().map(effect => effect.id));
@@ -229,7 +236,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(workspace?.kind === "create-workspace");
     assert.equal(workspace.branch, `teg/${operationId}/${agentId}`);
     assert.equal(workspace.commit, preparedCheckout.startCommit);
-    if (outcome === "multiple-repositories") {
+    if (multiple) {
       const second = effects.find(effect => effect.kind === "create-workspace" && effect.repository === "/another");
       assert.ok(second?.kind === "create-workspace");
       assert.equal(second.commit, "2".repeat(40));
@@ -254,12 +261,68 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(brief);
     assert.ok(brief.includes(instructions));
     assert.ok(brief.includes(JSON.stringify(staffing)));
-    if (outcome === "multiple-repositories") {
+    if (multiple) {
       assert.match(brief, /AGENTS\.md/);
       for (const { address } of repositories) assert.ok(brief.includes(`"${address}": "/workspaces${address}/${agentId}"`));
     }
     assert.match(brief, /uncommitted or untracked/);
     const planner = { agentId, launchNumber: 1 };
+    if (outcome === "submitted") {
+      const first = { key: "library", role: "engineer", repository: "/source", instructions: "Update library", dependencies: [] };
+      const second = { key: "consumer", role: "engineer", repository: "/another", instructions: "Update consumer", dependencies: ["library"] };
+      const submission = { version: 1 as const, kind: "submit-plan" as const, sequence: 1, attemptId, segments: [
+        { milestone: "Library", tasks: [first] }, { tasks: [second] },
+      ] };
+      const directorId = record.operation(operationId)!.directorId;
+      assert.equal(kernel.applyReport(otherAgent, submission).ok, false);
+      assert.equal(kernel.applyReport(record.agent(directorId)!, submission).ok, false);
+      assert.deepEqual(kernel.applyReport(planner, { version: 1, kind: "report-outcome", sequence: 1, attemptId,
+        result: "done", summary: "Planned" }), { ok: false, reason: "use-submit-plan" });
+      const attemptBefore = record.attempt(attemptId);
+      const eventsBefore = record.events();
+      const effectsBefore = kernel.pendingEffects();
+      for (const [segments, detail] of [
+        [[], /no segments/],
+        [[{ tasks: [] }], /^Segment 1 has no Tasks/],
+        [[{ milestone: "Empty", tasks: [] }, submission.segments[1]], /^Segment 1 \("Empty"\) has no Tasks/],
+        [[{ tasks: [first] }, submission.segments[1]], /^Segment 1 needs a Milestone name/],
+        [[{ tasks: [{ ...first, role: "constructor" }] }], /^Task "library": Role/],
+        [[{ tasks: [{ ...first, repository: "/elsewhere" }] }], /^Task "library": repository/],
+        [[{ tasks: [{ ...first, dependencies: ["consumer"] }, second] }], /^Task "library": dependency cycle/],
+        [[{ tasks: [{ ...first, dependencies: ["unknown"] }] }], /^Task "library": unknown dependency/],
+        [[{ tasks: [first, first] }], /^Task "library": duplicate key/],
+        [[{ milestone: "Library", tasks: [{ ...first, dependencies: ["consumer"] }] }, submission.segments[1]], /^Task "library": dependency is in a later segment/],
+        [[{ tasks: [{ ...first, instructions: "\\".repeat(maxFrameBytes / 2) }] }], /^Task "library": instructions are too large/],
+      ] satisfies [Extract<JournalReport, { kind: "submit-plan" }>["segments"], RegExp][]) {
+        const rejected = kernel.applyReport(planner, { ...submission, segments });
+        assert.ok(!rejected.ok && rejected.reason === "invalid-plan" && rejected.detail);
+        assert.match(rejected.detail, detail);
+        assert.deepEqual(record.attempt(attemptId), attemptBefore);
+        assert.equal(record.task(task.id)?.state, "assigned");
+        assert.equal(record.latestPlan(operationId), undefined);
+        assert.deepEqual(record.events(), eventsBefore);
+        assert.deepEqual(kernel.pendingEffects(), effectsBefore);
+      }
+      assert.ok(kernel.applyReport(planner, submission).ok);
+      const restarted = createKernel(record, options);
+      assert.ok(restarted.applyReport(planner, submission).ok);
+      assert.equal(restarted.applyReport(planner, { ...submission, sequence: 2 }).ok, false);
+      const normalized = { segments: [submission.segments[0], { milestone: "Final", tasks: [second] }] };
+      assert.deepEqual(record.latestPlan(operationId), { version: 1, plan: normalized });
+      assert.equal(record.attempt(attemptId)?.outcome, "done");
+      assert.equal(record.task(task.id)?.state, "done");
+      assert.equal(record.operation(operationId)?.state, "planning");
+      assert.equal(kernel.status().tasks.length, 2); // Only the planning Task and the unrelated Task already exist.
+      const notices = restarted.pendingEffects().filter(effect => effect.kind === "send-message" &&
+        effect.agentId === directorId && !beforeOutcome.has(effect.id));
+      assert.equal(notices.length, 1);
+      const [notice] = notices;
+      assert.ok(notice.kind === "send-message" && notice.message.kind === "operation-notice" && notice.attachment);
+      assert.match(notice.message.text, /Plan version 1/);
+      assert.equal(notice.message.file, notice.attachment.name);
+      assert.deepEqual(JSON.parse(notice.attachment.text), normalized);
+      return;
+    }
     const summary = "Need clarification about the proposed scope";
     const report = { version: 1, kind: "report-outcome", sequence: 1, attemptId, summary } as const;
     assert.equal(kernel.applyReport(planner, { ...report, result: "done" }).ok, false);
