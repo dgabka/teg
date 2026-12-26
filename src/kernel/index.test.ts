@@ -162,7 +162,7 @@ test("invalid Operation starts are atomic and only the Operation's Director can 
   assert.deepEqual(notices.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: escalation.text }]);
 });
 
-for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing", "submitted"] as const) {
+for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing", "submitted", "replacement"] as const) {
   test(`Operation planning: ${outcome}`, t => {
     const multiple = outcome === "multiple-repositories" || outcome === "submitted";
     const { record, roles, options } = setup(t, [], false);
@@ -267,6 +267,52 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     }
     assert.match(brief, /uncommitted or untracked/);
     const planner = { agentId, launchNumber: 1 };
+    if (outcome === "replacement") {
+      assert.ok(kernel.workspaceCreated(workspace.id, { path: workspace.path, gitDir: workspace.gitDir, branch: workspace.branch }).ok);
+      const token = kernel.pendingEffects().find(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === agentId))!;
+      assert.ok(kernel.modelTokenFinished(token.id, { expires: 600_000 }).ok);
+      assert.ok(kernel.blockCreated(record.agentBlocks(agentId)[0].id, "planner-block").ok);
+      assert.ok(kernel.hello(planner).ok);
+      assert.ok(kernel.messageSent(planner, delivered.id).ok);
+      assert.ok(kernel.acknowledgeMessage(planner, delivered.id).ok);
+      const segments = [{ tasks: [{ key: "library", role: "engineer", instructions: "Update library", dependencies: [], repository: "/source" }] }];
+      assert.ok(kernel.applyReport(planner, { version: 1, kind: "submit-plan", sequence: 1, attemptId, segments }).ok);
+      const operation = record.operation(operationId)!;
+      // Age the launch specification by recording a second prepared repository, without a Chief addition command.
+      assert.ok(record.transaction(tx => {
+        const repository = "/new-repository";
+        const work = tx.insertWorkRepository(null, { goalId: operation.goalId, address: repository, repository,
+          source: repository, branch: null, startCommit: null, deliveryKind: "local" });
+        tx.setWorkCheckout(work, { ...preparedCheckout, repository, gitDir: "/checkouts/new.git" });
+        return { ok: true };
+      }).ok);
+      const director = record.agent(operation.directorId)!;
+      const returned = { version: 1, kind: "return-plan", sequence: 1, operationId, planVersion: 1, instructions: "Include the new repository" } as const;
+      assert.ok(kernel.applyReport(director, returned).ok);
+      assert.equal(kernel.dispatch(task.id, [agentId]).ok, false);
+      assert.ok(kernel.applyReport(planner, { version: 1, kind: "agent-settled", sequence: 2, ...planner,
+        lastMessageId: delivered.id, error: false }).ok);
+      assert.ok(kernel.requestIdleStops().ok);
+      assert.ok(kernel.stopBlockClosed(planner).ok);
+      assert.ok(kernel.stopDisconnected(planner).ok);
+      const revised = kernel.dispatch(task.id, []);
+      assert.ok(revised.ok);
+      assert.notEqual(revised.value.agentId, agentId);
+      assert.equal(revised.value.taskId, task.id);
+      assert.deepEqual(record.agent(revised.value.agentId)?.spec.workspaces?.map(({ repository }) => repository), ["/source", "/new-repository"]);
+      assert.equal(record.attempt(attemptId)?.outcome, "done");
+      const brief = kernel.pendingEffects().find(effect => effect.kind === "send-message" && effect.agentId === revised.value.agentId);
+      assert.ok(brief?.kind === "send-message" && brief.attachment && brief.message.kind === "task-message");
+      assert.match(brief.attachment.text, /Director's instructions:\nInclude the new repository/);
+      assert.match(brief.attachment.text, /Plan version 1/);
+      assert.match(brief.attachment.text, /"key": "library"/);
+      const version1 = record.latestPlan(operationId);
+      assert.ok(kernel.applyReport(director, returned).ok); // Replay cannot reopen the new attempt.
+      assert.equal(kernel.applyReport(director, { version: 1, kind: "accept-plan", sequence: 2, operationId, planVersion: 1 }).ok, false);
+      assert.equal(record.task(task.id)?.attemptId, revised.value.id);
+      assert.deepEqual(record.latestPlan(operationId), version1);
+      return;
+    }
     if (outcome === "submitted") {
       const first = { key: "library", role: "engineer", repository: "/source", instructions: "Update library", dependencies: [] };
       const second = { key: "consumer", role: "engineer", repository: "/another", instructions: "Update consumer", dependencies: ["library"] };
@@ -308,7 +354,7 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       assert.ok(restarted.applyReport(planner, submission).ok);
       assert.equal(restarted.applyReport(planner, { ...submission, sequence: 2 }).ok, false);
       const normalized = { segments: [submission.segments[0], { milestone: "Final", tasks: [second] }] };
-      assert.deepEqual(record.latestPlan(operationId), { version: 1, plan: normalized });
+      assert.deepEqual(record.latestPlan(operationId), { version: 1, attemptId, plan: normalized });
       assert.equal(record.attempt(attemptId)?.outcome, "done");
       assert.equal(record.task(task.id)?.state, "done");
       assert.equal(record.operation(operationId)?.state, "planning");
@@ -321,6 +367,35 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       assert.match(notice.message.text, /Plan version 1/);
       assert.equal(notice.message.file, notice.attachment.name);
       assert.deepEqual(JSON.parse(notice.attachment.text), normalized);
+
+      const director = record.agent(directorId)!;
+      const acceptance = { version: 1 as const, kind: "accept-plan" as const, sequence: 1, operationId, planVersion: 1 };
+      const before = kernel.status();
+      assert.equal(kernel.applyReport(planner, acceptance).ok, false);
+      assert.equal(kernel.applyReport(director, { ...acceptance, planVersion: 2 }).ok, false);
+      assert.deepEqual(kernel.status(), before);
+      assert.ok(kernel.applyReport(director, acceptance).ok);
+      const accepted = kernel.status();
+      assert.equal(accepted.operations![0].state, "running");
+      assert.equal(accepted.operations![0].planVersion, 1);
+      assert.deepEqual(accepted.operations![0].milestones, [{ position: 1, name: "Library" }, { position: 2, name: "Final" }]);
+      const acceptedTasks = accepted.tasks.filter(task => task.planTask);
+      assert.deepEqual(acceptedTasks.map(({ planTask, role, state }) => ({ ...planTask, role, state })), [
+        { key: "library", milestone: 1, repository: "/source", role: "engineer", state: "pending" },
+        { key: "consumer", milestone: 2, repository: "/another", role: "engineer", state: "pending" },
+      ]);
+      assert.deepEqual(record.task(acceptedTasks[1].id)?.planTask?.dependencies, ["library"]);
+      assert.deepEqual(record.readyTasks(), []);
+      assert.equal(kernel.dispatch(acceptedTasks[0].id, []).ok, false);
+      const listed = kernel.listGoals(chief, false, true);
+      assert.ok(listed.ok);
+      assert.deepEqual(listed.value.operations![0].taskCounts, { pending: 2, ready: 0, assigned: 0, done: 0, failed: 0 });
+      const acceptedEvents = record.events();
+      assert.ok(restarted.applyReport(director, acceptance).ok);
+      assert.equal(kernel.applyReport(director, { ...acceptance, sequence: 2 }).ok, false);
+      assert.equal(kernel.applyReport(director, { ...acceptance, kind: "return-plan", sequence: 2, instructions: "Revise it" }).ok, false);
+      assert.deepEqual(kernel.status(), accepted);
+      assert.deepEqual(record.events(), acceptedEvents);
       return;
     }
     const summary = "Need clarification about the proposed scope";
@@ -338,6 +413,18 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
     assert.ok(notice.kind === "notice");
     assert.equal(notice.taskId, task.id);
     assert.equal(notice.text, `Attempt reported ${result}: ${summary}`);
+    if (outcome === "blocked" || outcome === "failed") {
+      assert.ok(kernel.workspaceCreated(workspace.id, { path: workspace.path, gitDir: workspace.gitDir, branch: workspace.branch }).ok);
+      const token = kernel.pendingEffects().find(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === agentId))!;
+      assert.ok(kernel.modelTokenFinished(token.id, { expires: 600_000 }).ok);
+      assert.ok(kernel.hello(planner).ok);
+      const director = record.agent(notices[0].agentId!)!;
+      assert.ok(kernel.applyReport(director, { version: 1, kind: "return-plan", sequence: 1, operationId, instructions: "Try again" }).ok);
+      const retried = kernel.dispatch(task.id, [agentId]);
+      assert.ok(retried.ok);
+      assert.equal(retried.value.agentId, agentId);
+      assert.notEqual(retried.value.id, attemptId);
+    }
   });
 }
 

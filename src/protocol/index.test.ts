@@ -40,6 +40,23 @@ for (const command of [
   assert.throws(() => decode(agentCommand, JSON.stringify({ ...command, sequence: 1 })), ProtocolError);
 });
 
+test("Plan review commands distinguish submission versions from failed-attempt retries", () => {
+  const base = { version, sequence: 1, operationId: "operation" };
+  for (const command of [
+    { ...base, kind: "accept-plan", planVersion: 2 },
+    { ...base, kind: "return-plan", planVersion: 2, instructions: "Split the first Task" },
+    { ...base, kind: "return-plan", instructions: "Try again" },
+  ]) {
+    assert.deepEqual(decodeAgentCommand(JSON.stringify(command)), command);
+    assert.throws(() => decode(userCommand, JSON.stringify(command)), ProtocolError);
+  }
+  for (const command of [
+    { ...base, kind: "accept-plan" },
+    { ...base, kind: "return-plan", planVersion: 0, instructions: "Try again" },
+    { ...base, kind: "return-plan", planVersion: 2, instructions: " " },
+  ]) assert.throws(() => decodeAgentCommand(JSON.stringify(command)), ProtocolError);
+});
+
 test("frames survive split UTF-8 and multiple messages in a reused buffer", async () => {
   const data = Buffer.from('{"agentId":"ż"}\n{}\n');
   const buffer = Buffer.alloc(data.indexOf(0xc5) + 1);

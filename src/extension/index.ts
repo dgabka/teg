@@ -3,9 +3,9 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  agentCommandFrameLimit, agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
+  acceptPlan, agentCommandFrameLimit, agentDelivery, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
   identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOutcome, rerunFailedCI, sameLaunch,
-  sendBackTask, startOperation, submitPlan, validate, version,
+  returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -23,7 +23,8 @@ type Pi = {
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
-      typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan;
+      typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
+      typeof acceptPlan | typeof returnPlan;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -158,7 +159,7 @@ export default async function teg(pi: Pi) {
       });
       pi.registerTool({ name: "list_goals", label: "List Goals", parameters: listGoals,
         description: "List open and ready Goals, their Tasks or Operations, results and delivery, configured Specialist Roles and Operation definitions. " +
-          "If truncated is true, not all entries fit in the reply.",
+          "Operations with accepted Plans show Task counts by state. If truncated is true, not all entries fit in the reply.",
         async execute(_id, input) {
           validate(listGoals, input);
           if (!query) throw new Error("No Teg Conversation is open");
@@ -166,14 +167,33 @@ export default async function teg(pi: Pi) {
         },
       });
     }
-    if (roleKind === "director") pi.registerTool({ name: "escalate_operation", label: "Escalate Operation", parameters: escalateOperation,
-      description: "Escalate a question or blocker about your Operation to Chief.",
-      async execute(_id, input) {
-        if (!submit) throw new Error("No Teg Conversation is open");
-        await submit({ kind: "escalate-operation", ...validate(escalateOperation, input) });
-        return { content: [{ type: "text", text: "Escalation sent to Chief." }] };
-      },
-    });
+    if (roleKind === "director") {
+      pi.registerTool({ name: "escalate_operation", label: "Escalate Operation", parameters: escalateOperation,
+        description: "Escalate a question or blocker about your Operation to Chief.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "escalate-operation", ...validate(escalateOperation, input) });
+          return { content: [{ type: "text", text: "Escalation sent to Chief." }] };
+        },
+      });
+      pi.registerTool({ name: "accept_plan", label: "Accept Plan", parameters: acceptPlan,
+        description: "Accept the latest submitted Plan for your Operation. Give the version of the Plan you read.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "accept-plan", ...validate(acceptPlan, input) });
+          return { content: [{ type: "text", text: "Plan accepted." }] };
+        },
+      });
+      pi.registerTool({ name: "return_plan", label: "Return Plan", parameters: returnPlan,
+        description: "Send your Operation's latest submitted Plan back to the Planner with instructions. " +
+          "Give the Plan version you read, or omit it to retry the current failed or blocked planning attempt.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "return-plan", ...validate(returnPlan, input) });
+          return { content: [{ type: "text", text: "Planning Task returned to the Planner." }] };
+        },
+      });
+    }
     if (roleKind === "specialist") {
       pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
         description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done. " +
@@ -230,7 +250,7 @@ export default async function teg(pi: Pi) {
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
-          "escalate-operation": "Operation escalation", "submit-plan": "Plan" }[command.kind];
+          "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });

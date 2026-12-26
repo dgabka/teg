@@ -11,6 +11,7 @@ import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
 import type { OperationRepositories } from "./operation.ts";
 import { ok, reject } from "./result.ts";
+import { reviewPlan } from "./review-plan.ts";
 import { submitPlan } from "./submit-plan.ts";
 import { createGoal, mentionsInternalReference, sendBackTask } from "./task.ts";
 
@@ -27,7 +28,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" ? "specialist"
-      : input.kind === "escalate-operation" ? "director" : "chief");
+      : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -50,8 +51,9 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId, result.value);
     return result;
   }
-  if (input.kind === "escalate-operation") {
-    const result = escalateOperation(tx, identity, input, options);
+  if (input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan") {
+    const result = input.kind === "escalate-operation" ? escalateOperation(tx, identity, input, options)
+      : reviewPlan(tx, agentId, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }

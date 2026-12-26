@@ -34,7 +34,13 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
         console.log(`    Repository: ${JSON.stringify(repository.address)} | ${repository.deliveryKind} | ${checkout}`);
       }
       for (const gate of operation.nonApplicableGates) console.log(`    Command Gate does not apply: ${JSON.stringify(gate)}`);
-      for (const task of tasks) if (task.operationId === operation.id) printTask(task, "  ");
+      const operationTasks = tasks.filter(task => task.operationId === operation.id);
+      for (const task of operationTasks) if (!task.planTask) printTask(task, "  ");
+      if (operation.planVersion !== undefined) console.log(`    Plan version ${operation.planVersion} accepted`);
+      for (const milestone of operation.milestones ?? []) {
+        console.log(`    Milestone ${milestone.position}: ${JSON.stringify(milestone.name)}`);
+        for (const task of operationTasks) if (task.planTask?.milestone === milestone.position) printTask(task, "    ");
+      }
     }
   }
   console.log("Tasks:");
@@ -45,7 +51,8 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
     const attempt = task.reportedResult || task.outcome
       ? ` | Reported: ${task.reportedResult ?? "—"} | Outcome: ${task.outcome ?? "—"}` : "";
-    print(`  ${task.id}: ${task.state} | Role: ${task.role} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
+    const plan = task.planTask ? ` | Key: ${JSON.stringify(task.planTask.key)} | Repository: ${JSON.stringify(task.planTask.repository)}` : "";
+    print(`  ${task.id}: ${task.state} | Role: ${task.role}${plan} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
     if (task.failureReason) print(`    Attempt failed: ${attemptFailureText[task.failureReason]}`);
     if (task.push) {
       const { branch, commit, state } = task.push;

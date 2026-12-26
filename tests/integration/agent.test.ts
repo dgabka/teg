@@ -493,8 +493,8 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
   }
 });
 
-test("a Planner corrects a rejected 100-Task Plan and the Director reads the complete attachment", {
-  timeout: 25_000, skip: linux,
+test("the Director returns a 100-Task Plan and accepts the revision in the same Planner Conversation", {
+  timeout: 35_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
   t.after(() => rex.close());
@@ -509,10 +509,12 @@ test("a Planner corrects a rejected 100-Task Plan and the Director reads the com
     instructions: `Inspect source area ${i} and document potential follow-up work. `.repeat(3), dependencies: i ? [`review-${i - 1}`] : [] }));
   const segments = [{ tasks }];
   const expected = { segments: [{ milestone: "Final", tasks }] };
+  const revision = "Make the first Task review the shared interface";
+  const revisedTasks = [{ ...tasks[0], instructions: revision }, ...tasks.slice(1)];
+  const revised = { segments: [{ milestone: "Final", tasks: revisedTasks }] };
   assert.ok(Buffer.byteLength(JSON.stringify(segments)) > maxFrameBytes);
-  let directorReadPlan = false;
-  let directorReadError: unknown;
-  const endpoint = await startScriptedModel(Array.from({ length: 16 }, () => (body: string) => {
+  let modelAssertion: unknown;
+  const endpoint = await startScriptedModel(Array.from({ length: 24 }, () => (body: string) => {
     const { input } = JSON.parse(body) as { input: { role?: string; type?: string;
       content?: { text?: string }[]; output?: string }[] };
     const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
@@ -522,6 +524,13 @@ test("a Planner corrects a rejected 100-Task Plan and the Director reads the com
     const brief = input.findLast(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
     if (brief) {
       const attemptId = /^Attempt: (.+)$/m.exec(text(brief))![1];
+      if (last === brief && text(brief).includes(revision)) {
+        try {
+          assert.ok(input.some(entry => entry.output === "Plan submitted to the Director."), "The previous Plan submission is in the Conversation");
+          assert.ok(input.some(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)) && entry !== brief && !text(entry).includes(attemptId)));
+        } catch (error) { modelAssertion = error; }
+        return { tool: "submit_plan", args: { attemptId, segments: [{ tasks: revisedTasks }] } };
+      }
       if (last === brief) return { tool: "report_task_outcome", args: { attemptId, result: "done", summary: "Planned" } };
       if (last.output?.includes("Complete a planning Task with submit_plan")) return { tool: "submit_plan", args: {
         attemptId, segments: [{ tasks: [{ ...tasks[0], role: "unknown" }, ...tasks.slice(1)] }],
@@ -529,13 +538,18 @@ test("a Planner corrects a rejected 100-Task Plan and the Director reads the com
       if (last.output?.includes('Task "review-0": Role is outside')) return { tool: "submit_plan", args: { attemptId, segments } };
       return "Planned";
     }
-    if (input.some(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))) {
-      if (!last.output) return { tool: "read", args: { path: "plan-1.json" } };
-      try {
-        assert.deepEqual(JSON.parse(last.output), expected);
-        directorReadPlan = true;
-      } catch (error) {
-        directorReadError = error;
+    const noticeIndex = input.findLastIndex(entry => entry.role === "user" && /Plan version \d+ submitted\./.test(text(entry)));
+    if (noticeIndex !== -1) {
+      const notice = text(input[noticeIndex]);
+      const [, version, file] = /Plan version (\d+) submitted\.\nAttachment in your private directory: (.+)/.exec(notice)!;
+      const operationId = /^Operation: (.+)$/m.exec(notice)![1];
+      const outputs = input.slice(noticeIndex + 1).filter(entry => entry.type === "function_call_output");
+      if (outputs.length === 0) return { tool: "read", args: { path: file } };
+      if (outputs.length === 1) {
+        try { assert.deepEqual(JSON.parse(outputs[0].output!), version === "1" ? expected : revised); }
+        catch (error) { modelAssertion = error; }
+        return version === "1" ? { tool: "return_plan", args: { operationId, planVersion: 1, instructions: revision } }
+          : { tool: "accept_plan", args: { operationId, planVersion: 2 } };
       }
     }
     return "Noted";
@@ -561,15 +575,21 @@ test("a Planner corrects a rejected 100-Task Plan and the Director reads the com
     await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
     await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
     await waitFor(() => {
-      if (directorReadError) throw directorReadError;
-      return directorReadPlan && record.agentStatuses().filter(agent => agent.state === "stopped").length === 2;
-    },
-      "The Director did not read the Plan or the Agents did not settle");
+      if (modelAssertion) throw modelAssertion;
+      return record.operationStatuses()[0]?.state === "running";
+    }, "The Director did not accept the revised Plan");
     const [operation] = record.operationStatuses();
     assert.equal(record.operationStatuses().length, 1);
-    assert.deepEqual(record.latestPlan(operation.id), { version: 1, plan: expected });
-    assert.equal(record.events().filter(event => event.kind === "task-assigned").length, 1);
-    assert.equal(record.taskStatuses()[0].outcome, "done");
+    const [planning, ...accepted] = record.taskStatuses();
+    assert.equal(planning.outcome, "done");
+    assert.equal(accepted.length, 100);
+    assert.ok(accepted.every(task => task.state === "pending" && task.agentId === null));
+    assert.deepEqual(record.latestPlan(operation.id), { version: 2, attemptId: planning.attemptId, plan: revised });
+    assert.deepEqual(record.events().filter(event => event.kind === "task-assigned").map(({ agentId }) => agentId),
+      [planning.agentId, planning.agentId]);
+    const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+    assert.match(stdout, /Plan version 2 accepted\n\s+Milestone 1: "Final"\n\s+\S+: pending \| Role: planner \| Key: "review-0"/);
+    assert.ok(stdout.includes(`Key: "review-0" | Repository: ${JSON.stringify(source)}`));
   } finally {
     await daemon.close();
     record.close();

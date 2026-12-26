@@ -37,6 +37,7 @@ import { settledAttemptFailures } from "./migrations/031-settled-attempt-failure
 import { operations } from "./migrations/032-operations.ts";
 import { planningTasks } from "./migrations/033-planning-tasks.ts";
 import { plans } from "./migrations/034-plans.ts";
+import { acceptPlans } from "./migrations/035-accept-plans.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -65,6 +66,7 @@ export type Workspace = { path: string; gitDir: string; branch: string };
 export type Task = {
   id: string; role: string; instructions: string; attemptId: string | null; state: TaskState;
   operationId?: string; workRepositoryId?: number; planning?: true;
+  planTask?: { key: string; milestone: number; dependencies: string[] };
 };
 type WorkRepository = {
   id: number; state: TaskState | null; branch: string | null; repository: string | null; source: string;
@@ -195,13 +197,16 @@ export function openRecord(path: string) {
       spec: { ...JSON.parse(launch_spec) as Omit<LaunchSpec, "sessionId">, sessionId: conversation_id } };
   }
   function task(id: string): Task | undefined {
-    const row = db.prepare(`SELECT id, role, instructions, attempt_id AS attemptId, state, operation_id, work_repository_id, planning
-      FROM tasks WHERE id = ?`).get(id) as
-      (Omit<Task, "operationId" | "workRepositoryId" | "planning"> & { operation_id: string | null; work_repository_id: number | null; planning: 0 | 1 }) | undefined;
+    const row = db.prepare(`SELECT id, role, instructions, attempt_id AS attemptId, state, operation_id, work_repository_id, planning,
+      plan_key, milestone_position, plan_dependencies FROM tasks WHERE id = ?`).get(id) as
+      (Omit<Task, "operationId" | "workRepositoryId" | "planning" | "planTask"> & { operation_id: string | null; work_repository_id: number | null; planning: 0 | 1 } &
+        ({ plan_key: null; milestone_position: null; plan_dependencies: null } |
+          { plan_key: string; milestone_position: number; plan_dependencies: string })) | undefined;
     if (!row) return;
-    const { operation_id, work_repository_id, planning, ...task } = row;
+    const { operation_id, work_repository_id, planning, plan_key, milestone_position, plan_dependencies, ...task } = row;
     return { ...task, ...(operation_id !== null && { operationId: operation_id }),
-      ...(work_repository_id !== null && { workRepositoryId: work_repository_id }), ...(planning === 1 && { planning: true }) };
+      ...(work_repository_id !== null && { workRepositoryId: work_repository_id }), ...(planning === 1 && { planning: true }),
+      ...(plan_key !== null && { planTask: { key: plan_key, milestone: milestone_position, dependencies: JSON.parse(plan_dependencies) as string[] } }) };
   }
   function readWorkRepository(key: "id" | "task_id" | "goal_id", value: number | string): WorkRepository | undefined {
     // For Chief-managed work, the Task's state is the state of the work.
@@ -233,16 +238,20 @@ export function openRecord(path: string) {
       .map(({ id, address }) => ({ ...workRepositoryById(id)!, address }));
   }
   function latestPlan(operationId: string) {
-    const row = db.prepare("SELECT version, plan FROM plans WHERE operation_id = ? ORDER BY version DESC LIMIT 1")
-      .get(operationId) as { version: number; plan: string } | undefined;
-    if (row) return { version: row.version, plan: JSON.parse(row.plan) as Plan };
+    const row = db.prepare("SELECT version, attempt_id AS attemptId, plan FROM plans WHERE operation_id = ? ORDER BY version DESC LIMIT 1")
+      .get(operationId) as { version: number; attemptId: string; plan: string } | undefined;
+    if (row) return { ...row, plan: JSON.parse(row.plan) as Plan };
   }
   function operationStatuses(): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, o.state,
-      json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates
+      json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
       FROM operations o JOIN goals g ON g.id = o.goal_id ORDER BY o.rowid`).all() as
-      (Omit<OperationStatus, "repositories" | "nonApplicableGates"> & { non_applicable_gates: string })[])
-      .map(({ non_applicable_gates, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
+      (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones"> &
+        { non_applicable_gates: string; planVersion: number | null })[])
+      .map(({ non_applicable_gates, planVersion, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
+        ...(planVersion !== null && { planVersion, milestones: (db.prepare(
+          "SELECT position, name FROM milestones WHERE operation_id = ? ORDER BY position").all(row.id) as { position: number; name: string }[])
+          .map(({ position, name }) => ({ position, name })) }),
         repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
           w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
           LEFT JOIN events e ON e.work_repository_id = w.id AND e.kind = 'checkout-failed'
@@ -332,7 +341,11 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase, taskWorkRepository, operationWorkRepositories,
+    stopPhase, taskWorkRepository, operationWorkRepositories, latestPlan,
+    planningTask(operationId: string) {
+      const row = db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND planning = 1").get(operationId);
+      if (row) return task(row.id as string);
+    },
     lastMessageSent({ agentId, launchNumber }: LaunchIdentity) {
       return db.prepare(`SELECT message_id FROM events WHERE agent_id = ? AND launch_number = ? AND kind = 'message-sent'
         ORDER BY sequence DESC LIMIT 1`).get(agentId, launchNumber)?.message_id as string | undefined;
@@ -420,6 +433,9 @@ export function openRecord(path: string) {
       db.prepare("UPDATE goals SET state = 'open' WHERE task_id = ?").run(taskId);
       db.prepare("UPDATE work_repositories SET delivered_checkout = NULL WHERE task_id = ?").run(taskId);
     },
+    clearTaskAssignment(taskId: string) {
+      db.prepare("UPDATE tasks SET attempt_id = NULL WHERE id = ?").run(taskId);
+    },
     finishTask(taskId: string, state: "done" | "failed", commit?: string) {
       if (commit !== undefined) db.prepare("UPDATE work_repositories SET result_commit = ? WHERE task_id = ?").run(commit, taskId);
       db.prepare("UPDATE tasks SET state = ? WHERE id = ?").run(state, taskId);
@@ -488,6 +504,12 @@ export function openRecord(path: string) {
         SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ? FROM plans WHERE operation_id = ? RETURNING version`)
         .get(operationId, attemptId, JSON.stringify(plan), operationId)!.version as number;
     },
+    acceptPlan(operationId: string, planVersion: number) {
+      db.prepare("UPDATE operations SET state = 'running', accepted_plan_version = ? WHERE id = ?").run(planVersion, operationId);
+    },
+    insertMilestone(operationId: string, position: number, name: string) {
+      db.prepare("INSERT INTO milestones (operation_id, position, name) VALUES (?, ?, ?)").run(operationId, position, name);
+    },
     operationsReadyForPlanning() {
       return db.prepare(`SELECT o.id AS operationId FROM operations o
         WHERE o.state = 'planning'
@@ -554,9 +576,11 @@ export function openRecord(path: string) {
     setDeliveredCheckout(workRepositoryId: number, checkout: string) {
       db.prepare("UPDATE work_repositories SET delivered_checkout = ? WHERE id = ?").run(checkout, workRepositoryId);
     },
-    insertTask({ id, role, instructions, state, operationId, workRepositoryId, planning }: Omit<Task, "attemptId">) {
-      db.prepare(`INSERT INTO tasks (id, role, instructions, state, operation_id, work_repository_id, planning)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(id, role, instructions, state, operationId ?? null, workRepositoryId ?? null, Number(planning === true));
+    insertTask({ id, role, instructions, state, operationId, workRepositoryId, planning, planTask }: Omit<Task, "attemptId">) {
+      db.prepare(`INSERT INTO tasks (id, role, instructions, state, operation_id, work_repository_id, planning,
+        milestone_position, plan_key, plan_dependencies) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, role, instructions, state, operationId ?? null, workRepositoryId ?? null, Number(planning === true),
+          planTask?.milestone ?? null, planTask?.key ?? null, planTask ? JSON.stringify(planTask.dependencies) : null);
     },
     insertWorkRepository(taskId: string | null, { goalId, repository, source, branch, startCommit, deliveryKind, address }:
       Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string; address?: string }) {
@@ -761,7 +785,10 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 31) db.exec(operations);
       if (typeof version === "number" && version >= 0 && version <= 32) db.exec(planningTasks);
       if (typeof version === "number" && version >= 0 && version <= 33) db.exec(plans);
-      else if (version !== 34) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 34) {
+        db.exec(acceptPlans);
+        if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
+      } else if (version !== 35) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -833,15 +860,16 @@ export function openRecord(path: string) {
           AND json_extract(result, '$.url') IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(taskId)?.url as string | undefined;
     },
     taskStatuses: () => db.prepare(`SELECT t.id, t.state, t.role, a.agent_id AS agentId, t.operation_id AS operationId,
-      t.attempt_id AS attemptId, w.base_branch AS baseBranch, w.start_commit AS startCommit,
+      t.attempt_id AS attemptId, t.plan_key AS planKey, t.milestone_position AS milestone, w.repository,
+      w.base_branch AS baseBranch, w.start_commit AS startCommit,
       w.result_commit AS resultCommit, e.error AS checkoutError,
       json_extract(a.reported, '$.result') AS reportedResult, a.outcome, a.failure_reason AS failureReason FROM tasks t
       LEFT JOIN work_repositories w ON w.task_id = t.id OR w.id = t.work_repository_id
       LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN events e ON e.task_id = t.id AND e.kind = 'checkout-failed' ORDER BY t.rowid`).all()
-      .map(({ checkoutError, failureReason, operationId, ...row }) => ({ ...row,
+      .map(({ checkoutError, failureReason, operationId, planKey, milestone, repository, ...row }) => ({ ...row,
         ...(checkoutError !== null && { resultCommit: null, checkoutError }), ...(failureReason !== null && { failureReason }),
-        ...(operationId !== null && { operationId }),
+        ...(operationId !== null && { operationId }), ...(planKey !== null && { planTask: { key: planKey, milestone, repository } }),
       })) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed

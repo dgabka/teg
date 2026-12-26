@@ -54,7 +54,7 @@ export const modelCombination = Type.Object({
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
-  Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"),
+  Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"), Type.Literal("plan-not-pending"), Type.Literal("plan-version-mismatch"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
@@ -96,6 +96,8 @@ const planTask = Type.Object({ key: id, role: id, instructions: Type.String(), d
 const segments = Type.Array(Type.Object({ milestone: Type.Optional(nonblank), tasks: Type.Array(planTask) }, exact));
 export const submitPlan = Type.Object({ attemptId: id, segments }, exact);
 export type Plan = { segments: { milestone: string; tasks: Static<typeof planTask>[] }[] };
+export const acceptPlan = Type.Object({ operationId: id, planVersion: positiveLimit }, exact);
+export const returnPlan = Type.Object({ operationId: id, planVersion: Type.Optional(positiveLimit), instructions: nonblank }, exact);
 const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
 const operationStarted = Type.Union([
   Type.Object({ goalId: id, operationId: id, nonApplicableGates: Type.Array(nonblank) }, exact),
@@ -103,7 +105,8 @@ const operationStarted = Type.Union([
 ]);
 export type OperationStarted = Static<typeof operationStarted>;
 const operationOverview = Type.Object({
-  id, goalId: id, title: Type.String(), definition: nonblank, directorId: id, state: Type.Literal("planning"),
+  id, goalId: id, title: Type.String(), definition: nonblank, directorId: id,
+  state: Type.Union([Type.Literal("planning"), Type.Literal("running")]), planVersion: Type.Optional(positiveLimit),
   repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, baseBranch: Type.Union([Type.String(), Type.Null()]),
     startCommit: Type.Union([commitId, Type.Null()]), deliveryKind: Type.Union([Type.Literal("local"), Type.Literal("github")]),
     checkoutError: Type.Optional(checkoutError) }, exact)),
@@ -138,6 +141,8 @@ const baseMessages = {
     sequence, ...startOperation.properties }, exact),
   directorEscalateOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("escalate-operation"),
     sequence, ...escalateOperation.properties }, exact),
+  directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
+  directorReturnPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("return-plan"), sequence, ...returnPlan.properties }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
     sequence, ...sendBackTask.properties }, exact),
   chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
@@ -156,9 +161,13 @@ const baseMessages = {
       delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
       deliveryError: Type.Optional(Type.String()),
     }, exact)),
-    operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank) }, exact))),
+    operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank),
+      milestones: Type.Optional(Type.Array(Type.Object({ position: positiveLimit, name: nonblank }, exact))),
+    }, exact))),
     tasks: Type.Array(Type.Object({
       id, role: Type.String(), state: taskState, operationId: Type.Optional(id),
+      planTask: Type.Optional(Type.Object({ key: id, milestone: positiveLimit,
+        repository: Type.Union([repositoryFields.address, Type.Null()]) }, exact)),
       agentId: Type.Union([id, Type.Null()]), attemptId: Type.Union([id, Type.Null()]),
       baseBranch: Type.Union([Type.String(), Type.Null()]), startCommit: Type.Union([commitId, Type.Null()]),
       resultCommit: Type.Union([commitId, Type.Null()]), checkoutError: Type.Optional(checkoutError),
@@ -247,7 +256,9 @@ const baseMessages = {
   rejection: Type.Object({ version: Type.Literal(version), kind: Type.Literal("reject"), reason: rejectionReason }, exact),
 };
 const status = baseMessages.statusReply.properties;
-const { failureReason: _, operationId: _operationId, ...chiefTaskStatus } = status.tasks.items.properties;
+const { failureReason: _, operationId: _operationId, planTask: _planTask, ...chiefTaskStatus } = status.tasks.items.properties;
+const count = Type.Integer({ minimum: 0 });
+const taskCounts = Type.Object({ pending: count, ready: count, assigned: count, done: count, failed: count }, exact);
 // Leaves out errors and failing results, which could fill the frame.
 const chiefPullRequest = Type.Object({
   state: Type.Union([Type.Literal("pending"), Type.Literal("draft"), Type.Literal("ready"), Type.Literal("retrying"), Type.Literal("stopped")]),
@@ -262,7 +273,7 @@ export const messages = {
   goalsReply: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goals-reply"),
     roles: Type.Array(Type.String()), truncated: Type.Boolean(),
     operationDefinitions: Type.Optional(Type.Array(operationDefinitionSummary)),
-    operations: Type.Optional(Type.Array(operationOverview)),
+    operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, taskCounts: Type.Optional(taskCounts) }, exact))),
     goals: Type.Array(Type.Object({ ...status.goals.items.properties,
       state: Type.Union([Type.Literal("open"), Type.Literal("ready")]),
       task: Type.Object({ ...chiefTaskStatus, pullRequest: Type.Optional(chiefPullRequest) }, exact), summary: Type.Union([Type.String(), Type.Null()]),
@@ -285,7 +296,7 @@ export const agentDelivery = Type.Union([
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
-  messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan,
+  messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

@@ -73,8 +73,12 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
       }
       if (reply.operations) {
-        for (const { nonApplicableGates: _, ...operation } of record.operationStatuses()) {
-          reply.operations.push(operation);
+        for (const { nonApplicableGates: _, milestones: _milestones, ...operation } of record.operationStatuses()) {
+          const taskCounts = { pending: 0, ready: 0, assigned: 0, done: 0, failed: 0 };
+          if (operation.state === "running") {
+            for (const task of tasks.values()) if (task.operationId === operation.id && task.planTask) taskCounts[task.state]++;
+          }
+          reply.operations.push({ ...operation, ...(operation.state === "running" && { taskCounts }) });
           if (tooLarge()) { reply.operations.pop(); reply.truncated = true; break; }
         }
       }
