@@ -1,7 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import type { StdioOptions } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +17,7 @@ function gitEnv(baseEnv = process.env) {
 
 const gitFlags = ["-c", "core.hooksPath=/dev/null"];
 function gitFailure(args: string[], code: unknown) {
-  const operation = args[0] === "-C" ? args[2] : args[0].startsWith("--git-dir=") ? args[1] : args[0];
+  const operation = args.find((arg, index) => !arg.startsWith("-") && args[index - 1] !== "-C" && args[index - 1] !== "-c");
   // Git diagnostics can contain the source URL and its credentials.
   return Object.assign(new Error(`Git ${operation} failed (${code})`), { code });
 }
@@ -247,6 +248,97 @@ async function writeIdentity(config: string[], { name, email }: { name: string; 
   await run([...config, "--replace-all", "--", "user.email", email], undefined, env);
 }
 
+function savedWorkspaceRefs(branch: string) {
+  return `refs/teg/workspace-saved/${createHash("sha256").update(branch).digest("hex")}`;
+}
+
+async function regularText(path: string) {
+  if ((await lstat(path)).isFile()) return (await readFile(path, "utf8")).replace(/\r?\n$/, "");
+}
+
+const workspaceMismatch = "Workspace does not match the recorded worktree";
+
+async function workspaceAdmin(location: string, common: string) {
+  // Check both directions without using the Workspace's Git discovery or config.
+  if (!(await lstat(location)).isDirectory()) return;
+  const dotGit = join(location, ".git");
+  const pointer = await regularText(dotGit);
+  if (!pointer?.startsWith("gitdir: ")) return;
+  const target = pointer.slice(8);
+  const admin = resolve(location, target);
+  if (!target || dirname(admin) !== join(common, "worktrees") ||
+    await realpath(isAbsolute(target) ? target : `${location}/${target}`) !== admin || !(await lstat(admin)).isDirectory()) return;
+  const commonPointer = await regularText(join(admin, "commondir"));
+  const backlink = await regularText(join(admin, "gitdir"));
+  if ((commonPointer !== "../.." && commonPointer !== common) || !backlink || resolve(admin, backlink) !== dotGit ||
+    await exists(join(admin, "config.worktree"))) return;
+  return admin;
+}
+
+async function moveCleanWorkspace({ gitDir, path, branch, kernelDir, commit }: Parameters<Git["moveWorkspace"]>[0]):
+  ReturnType<Git["moveWorkspace"]> {
+  const refuse = (...changes: string[]) => ({ moved: false as const, changes });
+  const common = await realpath(gitDir);
+  const location = join(await realpath(dirname(path)), basename(path));
+  const admin = await workspaceAdmin(location, common).catch(error => {
+    if (!["ENOENT", "ENOTDIR", "ELOOP", "ERR_INVALID_ARG_VALUE"].includes(error.code)) throw error;
+  });
+  if (!admin) return refuse(workspaceMismatch);
+
+  const checkout = `--git-dir=${common}`;
+  const ref = `refs/heads/${branch}`;
+  const listed = (await run([checkout, "worktree", "list", "--porcelain", "-z"])).split("\0\0");
+  const holders = listed.map(entry => entry.split("\0")).filter(entry => entry.includes(`branch ${ref}`));
+  if (holders.length !== 1 || holders[0][0] !== `worktree ${location}`) return refuse(workspaceMismatch);
+  const workspace = [`--git-dir=${admin}`, `--work-tree=${location}`, "--no-optional-locks", "-c", "core.fsmonitor=false",
+    "-c", "core.untrackedCache=false", "-c", "core.ignoreStat=false", "-c", "core.sparseCheckout=false"];
+  const head = await copyGit([...workspace, "symbolic-ref", "--quiet", "HEAD"]).catch(error => {
+    if (error.code !== 1) throw error;
+  });
+  if (head !== ref) return refuse(workspaceMismatch);
+
+  const hidden: string[] = [];
+  const index = (await copyGit([...workspace, "ls-files", "-v", "--stage", "-z"], undefined, true)).split("\0").filter(Boolean);
+  for (const entry of index) {
+    const name = Buffer.from(entry.slice(entry.indexOf("\t") + 1), "latin1");
+    if (/^[a-zS] /.test(entry)) hidden.push(`Index hides changes: ${name}`);
+    if (entry.slice(2, 8) === "160000") {
+      // Do not inspect a nested repository's status outside the sandbox.
+      const module = Buffer.concat([Buffer.from(`${location}/`), name]);
+      const info = await lstat(module).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (info && (!info.isDirectory() || (await readdir(module)).length)) {
+        return refuse(`Workspace contains a populated submodule: ${name}`);
+      }
+    }
+  }
+  const status = await copyGit([...workspace, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+    "--ignore-submodules=dirty", "--no-renames"]);
+  const changes = status.split("\0").filter(Boolean).concat(hidden);
+  if (changes.length) return { moved: false, changes };
+
+  const old = await copyGit([...workspace, "rev-parse", "--verify", "HEAD"]);
+  if (old === commit) return { moved: true };
+  if (!await hasCommit(checkout, commit)) {
+    if (!await exists(kernelDir) || !await hasCommit(`--git-dir=${kernelDir}`, commit)) return refuse("Target commit is unavailable");
+    const failed = await refusal([checkout, "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-maintenance",
+      "--no-write-fetch-head", "--", pathToFileURL(kernelDir).href, commit]);
+    if (failed) return refuse(failed);
+  }
+  const ancestor = await copyGit([checkout, "merge-base", "--is-ancestor", old, commit]).then(() => true, error => {
+    if (error.code === 1) return false;
+    throw error;
+  });
+  if (!ancestor) await copyGit([checkout, "update-ref", "--no-deref", `${savedWorkspaceRefs(branch)}/${old}`, old]);
+  // Materialize the target before advancing the branch, and never force over ignored files.
+  // An interruption before reattaching leaves a dirty or detached Workspace that a retry refuses.
+  const failed = await refusal([...workspace, "checkout", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", commit]) ??
+    await refusal([checkout, "update-ref", "--no-deref", ref, commit, old]) ??
+    await refusal([...workspace, "symbolic-ref", "HEAD", ref]);
+  return failed ? refuse(failed) : { moved: true };
+}
+
 async function removeCleanWorkspace({ gitDir, path, branch }: Parameters<Git["removeWorkspace"]>[0]): ReturnType<Git["removeWorkspace"]> {
   const checkout = `--git-dir=${gitDir}`;
   const parent = await realpath(dirname(path)).catch(error => {
@@ -283,6 +375,8 @@ async function removeCleanWorkspace({ gitDir, path, branch }: Parameters<Git["re
     const refused = await refusal([checkout, "branch", "-D", "--", branch]);
     if (refused) return { removed: false, changes: [`Workspace removed, but its branch remains: ${refused}`] };
   }
+  const saved = (await run([checkout, "for-each-ref", "--format=delete %(refname)", `${savedWorkspaceRefs(branch)}/`])).split("\n").filter(Boolean);
+  if (saved.length) await run([checkout, "update-ref", "--stdin", "--no-deref"], `${saved.join("\n")}\n`);
   return { removed: true };
 }
 
@@ -381,6 +475,17 @@ export const git: Omit<Git, "fetchCheckout" | "pushBranch"> &
       await run([...inCheckout, "config", "--local", "--replace-all", `includeIf.gitdir:./worktrees/${pattern}.path`, include]);
     }
     return { path, gitDir, branch };
+  },
+  async moveWorkspace(request) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(request.commit)) throw new Error("Workspace requires an exact commit ID");
+    try {
+      return await moveCleanWorkspace(request);
+    } catch (error) {
+      const { code, message } = error as NodeJS.ErrnoException;
+      if (typeof code === "number" || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { moved: false, changes: [message] };
+      if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(code ?? "")) return { moved: false, changes: [workspaceMismatch] };
+      throw error;
+    }
   },
   async removeWorkspace(workspace) {
     try {

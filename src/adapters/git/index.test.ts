@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import type { AddressInfo, Server } from "node:net";
@@ -133,7 +133,33 @@ test("Workspace removal deletes only clean or ignored-only Workspaces and their 
   }
 });
 
-test("a clean Workspace that Git refuses to remove is kept with the reason", async t => {
+test("a clean Workspace moves to an exact commit and keeps ignored files on retry", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, author, first, push } = await bareRepository(root);
+  const commit = await push("next");
+  fixtureGit(author, "mv", "file.txt", "renamed.txt");
+  fixtureGit(author, "commit", "-m", "Rename file");
+  fixtureGit(author, "push", source, "main");
+  const target = fixtureGit(author, "rev-parse", "HEAD");
+  const gitDir = join(root, "checkout.git");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  const workspace = await git.createWorkspace({ gitDir, path: join(root, "workspace"), branch: "teg/task/agent", commit: first });
+  await mkdir(join(gitDir, "info"), { recursive: true });
+  await writeFile(join(gitDir, "info", "exclude"), "ignored.txt\n");
+  await writeFile(join(workspace.path, "ignored.txt"), "keep me");
+  for (const [oid, file] of [[commit, "file.txt"], [target, "renamed.txt"], [target, "renamed.txt"]]) {
+    assert.deepEqual(await git.moveWorkspace({ ...workspace, kernelDir: join(root, "unused.git"), commit: oid }), { moved: true });
+    assert.equal(fixtureGit(workspace.path, "symbolic-ref", "HEAD"), `refs/heads/${workspace.branch}`);
+    assert.equal(fixtureGit(workspace.path, "rev-parse", "HEAD"), oid);
+    assert.equal(fixtureGit(workspace.path, "status", "--porcelain"), "");
+    assert.deepEqual((await readdir(workspace.path)).sort(), [".git", "ignored.txt", file].sort());
+    assert.equal(await readFile(join(workspace.path, file), "utf8"), "next");
+    assert.equal(await readFile(join(workspace.path, "ignored.txt"), "utf8"), "keep me");
+  }
+});
+
+test("Workspace removal reports Git refusals, and moves refuse populated submodules", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { source, author, first } = await bareRepository(root);
@@ -149,7 +175,10 @@ test("a clean Workspace that Git refuses to remove is kept with the reason", asy
   const create = (name: string) => git.createWorkspace({ gitDir, path: join(root, name), branch: `teg/task/${name}`, commit });
 
   const withModule = await create("submodule");
+  const move = { ...withModule, kernelDir: join(root, "unused.git"), commit };
+  assert.deepEqual(await git.moveWorkspace(move), { moved: true });
   fixtureGit(withModule.path, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+  assert.deepEqual(await git.moveWorkspace(move), { moved: false, changes: ["Workspace contains a populated submodule: module"] });
   const locked = await create("locked");
   fixtureGit(gitDir, "worktree", "lock", "--reason", "still needed", locked.path);
   const damaged = await create("damaged");
@@ -392,13 +421,138 @@ async function listen(t: { after(run: () => unknown): void }, server: Server) {
 async function remoteFixture(t: { after(run: () => unknown): void }) {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { source, first } = await bareRepository(root);
+  const { source, author, first } = await bareRepository(root);
   const gitDir = join(root, "checkout.git");
   const kernelDir = join(root, "kernel.git");
   await git.fetchCheckout({ source, repository: source, gitDir });
   assert.equal((await git.copyCommit({ id: "start", gitDir, kernelDir, commit: first, base: first })).status, "accepted");
-  return { root, source, gitDir, push: { kernelDir, branch: "fix/file", commit: first, lastPushed: null } };
+  return { root, source, author, gitDir, push: { kernelDir, branch: "fix/file", commit: first, lastPushed: null } };
 }
+
+test("Workspace moves fetch an unrelated commit and keep every displaced tip until removal", async t => {
+  const { root, author, gitDir, push: { kernelDir, commit: base } } = await remoteFixture(t);
+  const workspace = await git.createWorkspace({ gitDir, path: join(root, "workspace"), branch: "teg/task/agent", commit: base });
+  const orphan = async (name: string) => {
+    fixtureGit(author, "switch", "--orphan", name);
+    await writeFile(join(author, name), name);
+    fixtureGit(author, "add", name);
+    fixtureGit(author, "commit", "-m", name);
+    fixtureGit(author, "push", kernelDir, name);
+    return fixtureGit(author, "rev-parse", "HEAD");
+  };
+  fixtureGit(workspace.path, "commit", "--allow-empty", "-m", "Workspace work");
+  const old = fixtureGit(workspace.path, "rev-parse", "HEAD");
+  const first = await orphan("orphan-one");
+  const second = await orphan("orphan-two");
+  for (const [commit, name] of [[first, "orphan-one"], [second, "orphan-two"]]) {
+    assert.throws(() => fixtureGit(gitDir, "cat-file", "-t", commit));
+    const request = { ...workspace, kernelDir, commit };
+    assert.deepEqual(await git.moveWorkspace(request), { moved: true });
+    assert.deepEqual(await git.moveWorkspace(request), { moved: true });
+    assert.equal(fixtureGit(workspace.path, "rev-parse", "HEAD"), commit);
+    assert.equal(fixtureGit(workspace.path, "status", "--porcelain"), "");
+    assert.deepEqual((await readdir(workspace.path)).sort(), [".git", name]);
+    assert.equal(await readFile(join(workspace.path, name), "utf8"), name);
+  }
+  fixtureGit(gitDir, "gc", "--prune=now");
+  const saved = [old, first].map(commit => fixtureGit(gitDir, "for-each-ref", "--points-at", commit, "--format=%(refname)"));
+  for (const [i, tip] of [old, first].entries()) {
+    assert.match(saved[i], /^refs\//);
+    assert.equal(fixtureGit(gitDir, "rev-parse", saved[i]), tip);
+  }
+  assert.deepEqual(await git.removeWorkspace(workspace), { removed: true });
+  assert.deepEqual(await git.removeWorkspace(workspace), { removed: true });
+  for (const ref of saved) assert.equal(fixtureGit(gitDir, "for-each-ref", ref), "");
+});
+
+test("Workspace moves refuse dirty files without changing anything, even at the target commit", async t => {
+  const { root, source, author, gitDir, push: { kernelDir, commit } } = await remoteFixture(t);
+  fixtureGit(author, "commit", "--allow-empty", "-m", "Next");
+  fixtureGit(author, "push", source, "main");
+  const target = fixtureGit(author, "rev-parse", "HEAD");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  for (const [kind, change] of [["modified", " M file.txt"], ["staged", "M  file.txt"], ["untracked", "?? extra"],
+    ["assume-unchanged", "Index hides changes: file.txt"], ["skip-worktree", "Index hides changes: file.txt"]]) {
+    const path = join(root, kind);
+    const workspace = await git.createWorkspace({ gitDir, path, branch: kind, commit });
+    if (kind === "assume-unchanged" || kind === "skip-worktree") fixtureGit(path, "update-index", `--${kind}`, "file.txt");
+    await writeFile(join(path, kind === "untracked" ? "extra" : "file.txt"), kind);
+    if (kind === "staged") fixtureGit(path, "add", "file.txt");
+    const admin = fixtureGit(path, "rev-parse", "--absolute-git-dir");
+    const original = await files(path);
+    const index = await readFile(join(admin, "index"));
+    for (const oid of [target, commit]) {
+      assert.deepEqual(await git.moveWorkspace({ ...workspace, kernelDir, commit: oid }), { moved: false, changes: [change] });
+      assert.equal(fixtureGit(path, "rev-parse", "HEAD"), commit);
+      assert.deepEqual(await files(path), original);
+      assert.deepEqual(await readFile(join(admin, "index")), index);
+    }
+  }
+});
+
+test("Workspace moves refuse redirected Git metadata before running Git in the Workspace", async t => {
+  const { root, source, gitDir, push: { kernelDir, commit } } = await remoteFixture(t);
+  // No Git invocation should reach the foreign configuration.
+  const trace = join(root, "trace");
+  const previous = process.env.GIT_TRACE2_EVENT;
+  fixtureGit(source, "config", "core.fsmonitor", join(root, "unused-monitor"));
+  const other = await git.createWorkspace({ gitDir, path: join(root, "other"), branch: "other", commit });
+  for (const kind of ["gitfile", "commondir", "symlink", "other-worktree"]) {
+    const path = join(root, kind);
+    const workspace = await git.createWorkspace({ gitDir, path, branch: kind, commit });
+    const admin = fixtureGit(path, "rev-parse", "--absolute-git-dir");
+    if (kind === "gitfile") await writeFile(join(path, ".git"), `gitdir: ${source}\n`);
+    if (kind === "commondir") await writeFile(join(admin, "commondir"), `${source}\n`);
+    if (kind === "other-worktree") await writeFile(join(path, ".git"), await readFile(join(other.path, ".git")));
+    if (kind === "symlink") {
+      await rm(join(path, ".git"));
+      await symlink(source, join(path, ".git"));
+    }
+    await rm(trace, { force: true });
+    process.env.GIT_TRACE2_EVENT = trace;
+    try {
+      assert.deepEqual(await git.moveWorkspace({ ...workspace, kernelDir, commit }),
+        { moved: false, changes: ["Workspace does not match the recorded worktree"] });
+      await assert.rejects(stat(trace), { code: "ENOENT" });
+    } finally {
+      if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+      else process.env.GIT_TRACE2_EVENT = previous;
+    }
+    assert.equal(fixtureGit(gitDir, "rev-parse", workspace.branch), commit);
+  }
+});
+
+test("a Workspace move preserves ignored collisions and refuses to overwrite an interrupted move", async t => {
+  const { root, gitDir, push: { kernelDir, commit: base } } = await remoteFixture(t);
+  const path = join(root, "workspace");
+  const workspace = await git.createWorkspace({ gitDir, path, branch: "agent", commit: base });
+  await writeFile(join(path, "added.txt"), "tracked at target");
+  fixtureGit(path, "add", "added.txt");
+  fixtureGit(path, "commit", "-m", "Add file");
+  const commit = fixtureGit(path, "rev-parse", "HEAD");
+  fixtureGit(path, "reset", "--hard", base);
+  await mkdir(join(gitDir, "info"), { recursive: true });
+  await writeFile(join(gitDir, "info", "exclude"), "added.txt\n");
+  await writeFile(join(path, "added.txt"), "ignored work");
+  const request = { ...workspace, kernelDir, commit };
+  const collision = await git.moveWorkspace(request);
+  assert.ok(!collision.moved);
+  assert.match(collision.changes.join("\n"), /added\.txt/);
+  assert.equal(await readFile(join(path, "added.txt"), "utf8"), "ignored work");
+  assert.equal(fixtureGit(path, "rev-parse", "HEAD"), base);
+
+  await rm(join(path, "added.txt"));
+  const lock = join(gitDir, "refs", "heads", "agent.lock");
+  await writeFile(lock, "");
+  const interrupted = await git.moveWorkspace(request);
+  assert.ok(!interrupted.moved);
+  assert.match(interrupted.changes.join("\n"), /agent\.lock/);
+  await rm(lock);
+  const retry = await git.moveWorkspace(request);
+  assert.ok(!retry.moved);
+  assert.equal(fixtureGit(gitDir, "rev-parse", "refs/heads/agent"), base);
+  assert.equal(await readFile(join(path, "added.txt"), "utf8"), "tracked at target");
+});
 
 test("remote commands in a terminal fail without prompting for HTTPS or SSH credentials", { timeout: 60_000 }, async t => {
   const { root, push } = await remoteFixture(t);

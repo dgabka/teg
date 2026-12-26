@@ -20,6 +20,9 @@ export interface Git {
     Promise<{ baseBranch: string; head: string; identity: GitIdentity } | { error: Exclude<CheckoutError, "missing-start-commit"> }>;
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string; identity?: GitIdentity }):
     Promise<{ path: string; gitDir: string; branch: string }>;
+  /** The caller must stop the Agent before moving its Workspace. */
+  moveWorkspace(request: Workspace & { kernelDir: string; commit: string }):
+    Promise<{ moved: true } | { moved: false; changes: string[] }>;
   removeWorkspace(workspace: Workspace): Promise<WorkspaceRemoval>;
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
   deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery | { error: string }>;
