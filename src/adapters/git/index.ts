@@ -543,6 +543,27 @@ export const git: Omit<Git, "fetchCheckout" | "pushBranch"> &
     if (result.status === "accepted") await copyGit([destination, "update-ref", ref, commit]);
     return result;
   },
+  async exportCommit({ kernelDir, commit, path }) {
+    const source = `--git-dir=${kernelDir}`;
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(source, commit)) {
+      throw new Error("Export requires an exact commit from the kernel repository");
+    }
+    if (!(await lstat(path)).isDirectory() || (await readdir(path)).length) throw new Error("Export requires an empty directory");
+    const metadata = await mkdtemp(join(dirname(resolve(path)), ".export-"));
+    const env = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+      GIT_ATTR_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1" };
+    const exportGit = (...args: string[]) => run(args, undefined, env);
+    try {
+      // Borrow objects without touching the kernel repository or putting Git metadata in the copy.
+      await exportGit("clone", "--bare", "--shared", "--template=", "--", resolve(kernelDir), metadata);
+      // Materialize blob contents without checkout conversions, even if the commit declares them.
+      await mkdir(join(metadata, "info"), { recursive: true });
+      await writeFile(join(metadata, "info", "attributes"), "* -text -crlf -filter -ident -working-tree-encoding\n");
+      const repo = [`--git-dir=${metadata}`, `--work-tree=${resolve(path)}`];
+      await exportGit(...repo, "read-tree", commit);
+      await exportGit(...repo, "checkout-index", "--all");
+    } finally { await rm(metadata, { recursive: true, force: true }); }
+  },
   async readWorkflows({ kernelDir, commit }) {
     const destination = `--git-dir=${kernelDir}`;
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) || !await hasCommit(destination, commit)) {

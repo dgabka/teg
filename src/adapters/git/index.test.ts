@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import type { AddressInfo, Server } from "node:net";
@@ -343,6 +343,36 @@ test("the kernel repository retains an unreferenced commit for repeatable branch
     assert.deepEqual(await git.deliverBranch(delivery), { gitDir, branch: blocked, commit });
   }
   await assert.rejects(git.deliverBranch({ kernelDir, gitDir, branch, commit: "a".repeat(40) }), /exact commit from the kernel repository/);
+});
+
+test("export writes the exact kernel commit, including export-ignored files, without Git metadata", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { source, author, first, push } = await bareRepository(root);
+  const gitDir = join(root, "checkout.git");
+  const kernelDir = join(root, "kernel.git");
+  const path = join(root, "copy");
+  await mkdir(join(author, "bin"));
+  await writeFile(join(author, ".gitattributes"), "bin/verify export-ignore text eol=crlf\n");
+  await writeFile(join(author, "bin", "verify"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await symlink("bin/verify", join(author, "verify"));
+  fixtureGit(author, "add", ".");
+  const commit = await push("accepted");
+  await git.fetchCheckout({ source, repository: source, gitDir });
+  assert.equal((await git.copyCommit({ id: "verify", gitDir, kernelDir, commit, base: first })).status, "accepted");
+  const later = await push("later");
+  assert.deepEqual(await git.fetchCheckout({ source, repository: source, gitDir }), { baseBranch: "main", head: later, identity });
+  await rm(gitDir, { recursive: true });
+  await mkdir(path);
+
+  await assert.rejects(() => git.exportCommit({ kernelDir, commit: "HEAD", path }), /exact commit/);
+  await git.exportCommit({ kernelDir, commit, path });
+  assert.deepEqual((await readdir(path)).sort(), [".gitattributes", "bin", "file.txt", "verify"]);
+  assert.equal(await readFile(join(path, "file.txt"), "utf8"), "accepted");
+  assert.equal(await readFile(join(path, "verify"), "utf8"), "#!/bin/sh\nexit 0\n");
+  assert.ok((await stat(join(path, "bin", "verify"))).mode & 0o100);
+  assert.ok((await lstat(join(path, "verify"))).isSymbolicLink());
+  await assert.rejects(() => git.exportCommit({ kernelDir, commit, path }), /empty directory/);
 });
 
 test("forge delivery pushes only the accepted commit, replays without updating, and leases the branch", async t => {

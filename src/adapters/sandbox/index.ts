@@ -1,7 +1,8 @@
-import { execFile } from "node:child_process";
-import { access, constants, realpath } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { access, chmod, constants, lstat, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import type { SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { Sandbox } from "../../kernel/index.ts";
@@ -29,7 +30,7 @@ const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
 const literal = (path: string) => ({ path, literal: true as const });
 let active = false;
 
-export async function buildSandbox(spec: LaunchSpec, argv: string[], channelEnv: Record<string, string>, signal?: AbortSignal) {
+export async function buildSandbox(spec: Pick<LaunchSpec, "confinement">, argv: string[], channelEnv: Record<string, string>, signal?: AbortSignal) {
   const loaded = runtimeVersion();
   if (loaded !== pinnedVersion) throw new Error(`Sandbox runtime ${loaded ?? "unavailable"}, expected ${pinnedVersion}`);
   const { SandboxManager } = await import("@anthropic-ai/sandbox-runtime");
@@ -76,8 +77,91 @@ export async function buildSandbox(spec: LaunchSpec, argv: string[], channelEnv:
   }
 }
 
+// EOF stops the sandbox's main command. Bubblewrap then tears down its PID namespace,
+// including descendants that started a new session or closed their output descriptors.
+const supervise = `
+  trap 'exit 124' TERM
+  exec 3<&0
+  (IFS= read -r unused <&3; kill -TERM "$$") &
+  exec 3<&-
+  /bin/sh -c "$1" </dev/null &
+  wait "$!"
+`;
+
+async function removeCopy(path: string) {
+  const remove = () => rm(path, { recursive: true, force: true });
+  try { await remove(); }
+  catch (error) {
+    if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    // The sandbox is gone; restore access to directories without following its symlinks.
+    async function unlock(directory: string) {
+      await chmod(directory, 0o700);
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        if (entry.isDirectory()) await unlock(join(directory, entry.name));
+      }
+    }
+    if (!(await lstat(path)).isDirectory()) throw error;
+    await unlock(path);
+    await remove();
+  }
+}
+
 export const sandbox: Sandbox = {
   runtimeVersion,
+  async run({ path, hidden, command, timeoutMs, signal }) {
+    let temporary: string | undefined;
+    try {
+      signal.throwIfAborted();
+      const stop = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+      temporary = await mkdtemp(join(tmpdir(), "teg-command-"));
+      const home = await realpath(temporary);
+      const cwd = await realpath(path);
+      const confinement = {
+        env: { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: home },
+        hidden: [...new Set([homedir(), userInfo().homedir, ...hidden])], readOnly: [],
+        writable: [cwd, home], writeProtected: [], localSockets: false,
+      };
+      try {
+        stop.throwIfAborted();
+        const built = await buildSandbox({ confinement }, ["/bin/sh", "-c", supervise, "sh", command], {}, stop);
+        try {
+          stop.throwIfAborted();
+          const child = spawn("sh", ["-c", `exec 2>&1; exec ${built.command}`], {
+            env: built.env, cwd, stdio: ["pipe", "pipe", "ignore"],
+          });
+          const cancel = () => child.stdin.end();
+          child.stdin.on("error", () => {}); // The command may exit while its control pipe is closing.
+          stop.addEventListener("abort", cancel, { once: true });
+          let partial = "";
+          let tail: string[] = [];
+          child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+            const lines = chunk.split("\n");
+            if (lines.length === 1) { partial += chunk; return; }
+            lines[0] = partial + lines[0];
+            partial = lines.pop()!;
+            tail = tail.concat(lines).slice(-200);
+          });
+          try {
+            const [exitCode, killed] = await once(child, "close");
+            signal.throwIfAborted();
+            const output = tail.slice(partial ? -199 : -200).map(line => `${line}\n`).join("") + partial;
+            if (stop.aborted) return { timedOut: true, tail: output };
+            if (exitCode === null) throw new Error(`Sandbox command was killed (${killed})`);
+            return { exitCode, tail: output };
+          } finally {
+            stop.removeEventListener("abort", cancel);
+            child.stdin.destroy();
+          }
+        } finally { built.cleanup(); }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (stop.aborted) return { timedOut: true, tail: "" };
+        throw error;
+      }
+    } finally {
+      await Promise.all([removeCopy(path), temporary && removeCopy(temporary)]);
+    }
+  },
   async probe(spec, argv, expectedChecks) {
     const timeout = 15_000;
     const started = performance.now();

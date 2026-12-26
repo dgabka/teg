@@ -4,6 +4,9 @@ import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, Mode
 export interface Sandbox {
   runtimeVersion(): string | null;
   probe(spec: LaunchSpec, argv: string[], expectedChecks: readonly string[]): Promise<string[]>;
+  /** Consumes and removes the disposable copy at path, even on failure. Abort rejects with signal.reason. */
+  run(request: { path: string; hidden: readonly string[]; command: string; timeoutMs: number; signal: AbortSignal }):
+    Promise<({ exitCode: number } | { timedOut: true }) & { tail: string }>;
 }
 
 export interface Host {
@@ -26,6 +29,8 @@ export interface Git {
   copyCommit(request: { id: string; gitDir: string; kernelDir: string; commit: string; base: string }): Promise<CopyCommitResult>;
   deliverBranch(request: BranchDelivery & { kernelDir: string }): Promise<BranchDelivery | { error: string }>;
   pushBranch(request: PushBranch & { kernelDir: string }): Promise<PushResult>;
+  /** The caller supplies an empty directory reserved for this copy. */
+  exportCommit(request: { kernelDir: string; commit: string; path: string }): Promise<void>;
   readWorkflows(request: { kernelDir: string; commit: string }): Promise<(string | null)[]>;
 }
 

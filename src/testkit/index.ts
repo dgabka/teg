@@ -85,8 +85,9 @@ export function fakeForge() {
   } };
 }
 
-export const fakeSandbox = (probe: Sandbox["probe"] = async () => []): Sandbox => ({
-  runtimeVersion: () => "test-runtime", probe,
+export const fakeSandbox = (probe: Sandbox["probe"] = async () => [],
+  run: Sandbox["run"] = async () => ({ exitCode: 0, tail: "" })): Sandbox => ({
+  runtimeVersion: () => "test-runtime", probe, run,
 });
 
 export function passStartupProbe(kernel: Kernel) {
