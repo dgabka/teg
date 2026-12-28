@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "youtrack": {
+      "url": "https://dgabka.youtrack.cloud/mcp",
+      "headers": {
+        "Authorization": "Bearer ${YOUTRACK_TOKEN}"
+      },
+      "description": "Search and update issues in the YouTrack tracker."
+    }
+  }
+}
