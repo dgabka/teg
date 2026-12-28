@@ -384,6 +384,22 @@ export function openRecord(path: string) {
       WHERE m.provider = ? AND m.block_effect_id IS NULL AND e.kind IN ('model-token-issued', 'model-token-failed')
       ORDER BY e.sequence DESC LIMIT ?`).all(provider, limit) as { at: number; error: string | null }[];
   }
+  function launchCompletions(id: string, limit: number) {
+    return db.prepare(`SELECT at, error FROM events WHERE model_effect_id = ? AND kind IN ('model-token-issued', 'model-token-failed')
+      ORDER BY sequence DESC LIMIT ?`).all(id, limit) as { at: number; error: string | null }[];
+  }
+  function waitingOperationLaunches(id?: string) {
+    return db.prepare(`SELECT m.id, agents.id AS agentId, agents.role, o.id AS operationId, o.goal_id AS goalId,
+        m.result IS NOT NULL AS failed
+      FROM agents JOIN effects b ON b.agent_id = agents.id AND b.launch_number = agents.launch_number
+      JOIN model_effects m ON m.block_effect_id = b.id
+      JOIN operations o ON o.id = agents.operation_id OR o.director_id = agents.id
+      WHERE b.block_id IS NULL AND (m.result IS NULL OR json_extract(m.result, '$.error') IS NOT NULL)
+        AND (? IS NULL OR m.id = ?) AND (${assigned} OR ${pendingMessages})
+        AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id)
+      ORDER BY agents.rowid`).all(id ?? null, id ?? null) as
+      { id: string; agentId: string; role: string; operationId: string; goalId: string; failed: 0 | 1 }[];
+  }
   function launchModelStatus({ agentId, launchNumber }: LaunchIdentity) {
     const row = db.prepare(`SELECT m.result FROM model_effects m JOIN effects b ON b.id = m.block_effect_id
       WHERE b.agent_id = ? AND b.launch_number = ?`).get(agentId, launchNumber);
@@ -393,7 +409,7 @@ export function openRecord(path: string) {
   }
   const tx = {
     agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase, taskWorkRepository, operationWorkRepositories, latestPlan,
+    stopPhase, taskWorkRepository, operationWorkRepositories, latestPlan, waitingOperationLaunches, launchCompletions,
     planningTask(operationId: string) {
       const row = db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND planning = 1").get(operationId);
       if (row) return task(row.id as string);
@@ -951,7 +967,7 @@ export function openRecord(path: string) {
   }
   return {
     agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
-    stopPhase, latestPlan, planVersion,
+    stopPhase, latestPlan, planVersion, waitingOperationLaunches, launchCompletions,
     repositorySources: () => (db.prepare("SELECT DISTINCT source FROM work_repositories ORDER BY source").all() as { source: string }[])
       .map(row => row.source),
     forgeLogTails: (id: string) => forgeFailure(id)?.tails,
@@ -1031,7 +1047,7 @@ export function openRecord(path: string) {
       })) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
-        FROM agents ORDER BY rowid`).all() as (Status["agents"][number] & { provider: ModelProvider; launchFailed: 0 | 1 })[];
+        FROM agents ORDER BY rowid`).all() as (Omit<Status["agents"][number], "launchRetry"> & { provider: ModelProvider; launchFailed: 0 | 1 })[];
       const errors = new Map<ModelProvider, string | null>();
       return agents.map(({ provider, launchFailed, ...agent }): Status["agents"][number] => {
         if (!errors.has(provider)) errors.set(provider, renewalCompletions(provider, 1)[0]?.error ?? null);

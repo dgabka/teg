@@ -231,6 +231,7 @@ const baseMessages = {
       state: Type.Union([Type.Literal("starting"), Type.Literal("idle"), Type.Literal("working"),
         Type.Literal("waiting-on-user"), Type.Literal("stopped"), Type.Literal("retired")]),
       launchError: Type.Optional(Type.Literal("model-login-failed")),
+      launchRetry: Type.Optional(Type.Object({ error: Type.String(), nextAt: Type.Integer() }, exact)),
       renewalError: Type.Optional(Type.String()),
     }, exact)),
     keptWorkspaces: Type.Array(Type.Object({ agentId: id, path: absolutePath, branch: Type.String(),

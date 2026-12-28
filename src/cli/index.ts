@@ -99,7 +99,8 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
   }
   console.log("Agents:");
   for (const agent of agents) {
-    const error = agent.launchError ? ` | Error: ${agent.launchError}` : "";
+    const error = agent.launchRetry ? ` | Login error: ${agent.launchRetry.error} | Next try: ${new Date(agent.launchRetry.nextAt).toISOString()}`
+      : agent.launchError ? ` | Error: ${agent.launchError}` : "";
     const renewal = agent.renewalError === undefined ? "" : ` | Renewal error: ${agent.renewalError}`;
     console.log(`  ${agent.agentId}: ${agent.state} | Launch: ${agent.launchNumber}${error} | Role kind: ${agent.roleKind}${renewal}`);
   }

@@ -702,6 +702,67 @@ test("model login failure settles an automatically dispatched Task and its deliv
   } finally { await restarted.close(); }
 });
 
+test("status shows a Director's login backoff and shutdown leaves its interrupted retry pending", { timeout: 10_000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([mkdir(paths.runtime), mkdir(dirname(paths.record), { recursive: true })]);
+  const { source } = await bareRepository(root);
+  const clock = fakeClock(42);
+  const roles = new Map([["chief", { kind: "chief" as const, env: {} }],
+    ["director", { kind: "director" as const, provider: "github-copilot", env: {} }], ["engineer", { kind: "specialist" as const, env: {} }]]);
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2, gates: [] };
+  const entered = Promise.withResolvers<void>();
+  const interrupted = Promise.withResolvers<{ error: string }>();
+  let calls = 0;
+  const { modelLogin } = fakeModelLogin(async ({ provider }) => {
+    if (provider === "github-copilot") {
+      if (++calls === 1) return { error: "login unavailable" };
+      if (calls === 2) { entered.resolve(); return interrupted.promise; }
+    }
+    return { expires: clock.now() + 600_000 };
+  });
+  const wiring = { ...options(paths), clock, roles, operationDefinitions: [definition], modelLogin, host: fakeHost().host };
+  const director = readRecord(paths, record => {
+    const kernel = createKernel(record, { ...wiring, newId: randomUUID,
+      workspaceDirectory: (_repo, agentId) => join(root, "workspace", agentId), agentDirectory: id => join(wiring.agentsDirectory, id) });
+    passStartupProbe(kernel);
+    assert.ok(kernel.ensureChief([]).ok);
+    const [chief] = record.agentStatuses();
+    const started = kernel.applyReport(chief, { version, kind: "start-operation", sequence: 1, title: "Check the project",
+      definition: definition.name, instructions: "Prepare a Plan", repositories: [{ address: source }] },
+    { repositories: [{ source, repository: source }], gateRepositories: {} });
+    assert.ok(started.ok && started.value && "operationId" in started.value);
+    return record.operation(started.value.operationId)!.directorId;
+  });
+  const daemon = await startDaemon(wiring);
+  let closing: Promise<void> | undefined;
+  try {
+    const { stdout } = await status(paths);
+    assert.ok(stdout.includes(`${director}: stopped | Launch: 1 | Login error: login unavailable | Next try: 1970-01-01T00:00:05.042Z`), stdout);
+    clock.advance(4_999);
+    await daemon.renewModelTokens();
+    assert.equal(calls, 1);
+    clock.advance(1);
+    const running = daemon.renewModelTokens();
+    assert.equal(await Promise.race([entered.promise.then(() => "entered"), running.then(() => "finished")]), "entered");
+    closing = daemon.close();
+    interrupted.resolve({ error: "interrupted login" });
+    await running;
+  } finally { await (closing ?? daemon.close()); }
+
+  readRecord(paths, record => {
+    assert.deepEqual(record.events().filter(event => event.kind === "model-token-failed").map(event => event.error), ["login unavailable"]);
+    assert.ok(record.pendingEffects().some(effect => effect.kind === "model-token" && effect.targets.some(target => target.agentId === director)));
+  });
+  const restarted = await startDaemon(wiring);
+  try {
+    assert.equal(calls, 3);
+    assert.ok(restarted.agent(director)?.blockId);
+    assert.doesNotMatch((await status(paths)).stdout, /Login error|Next try/);
+  } finally { await restarted.close(); }
+});
+
 test("two running Agents due before expiry share one renewal command", async t => {
   const root = await mkdtemp(testRootPrefix());
   t.after(() => rm(root, { recursive: true, force: true }));

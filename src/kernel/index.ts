@@ -10,7 +10,7 @@ import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { preparePlanningTasks } from "./commands/operation.ts";
 import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
 import type { OperationRepositories } from "./commands/operation.ts";
-import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens } from "./commands/model-token.ts";
+import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens, retryLaunchLogins, waitingLaunchRetries } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
@@ -37,13 +37,17 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
   return {
     status: (): Status => {
       const operations = record.operationStatuses();
+      const retries = new Map(waitingLaunchRetries(record).map(({ agentId, retry }) => [agentId, retry]));
       return {
         ...(operations.length && { operations }),
         goals: record.goalStatuses(), tasks: record.taskStatuses().map(task => {
           const push = record.pushStatus(task.id);
           const pullRequest = record.pullRequestStatus(task.id);
           return { ...task, ...(push && { push }), ...(pullRequest && { pullRequest }) };
-        }), agents: record.agentStatuses(),
+        }), agents: record.agentStatuses().map(agent => {
+          const launchRetry = retries.get(agent.agentId);
+          return launchRetry ? { ...agent, launchRetry } : agent;
+        }),
         keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
       };
     },
@@ -106,8 +110,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     launchesAllowed,
     pendingEffects: () => record.pendingEffects(options.clock.now()),
     requestIdleStops: () => record.transaction(tx => requestIdleStops(tx, options)),
-    resumeWaitingAgents: (connected: readonly string[]) => record.transaction(tx => launchesAllowed()
-      ? resumeWaitingAgents(tx, connected, options) : reject("sandbox-probe-failed")),
+    resumeWaitingAgents: (connected: readonly string[]) => record.transaction(tx => {
+      if (!launchesAllowed()) return reject("sandbox-probe-failed");
+      retryLaunchLogins(tx, connected, options.clock);
+      return resumeWaitingAgents(tx, connected, options);
+    }),
     stopBlockClosed: (identity: LaunchIdentity) => record.transaction(tx => stopBlockClosed(tx, identity, options)),
     stopDisconnected: (identity: LaunchIdentity) => record.transaction(tx => stopDisconnected(tx, identity, options)),
     requestSandboxProbe() {

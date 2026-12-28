@@ -2,13 +2,40 @@ import type { LaunchIdentity, RejectionReason } from "../../protocol/index.ts";
 import type { Agent, CreateBlockEffect, ModelProvider, ModelTokenEffect, ModelTokenResult, Tx } from "../../record/index.ts";
 import type { Clock } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
-import { requestTaskNotice } from "./notice.ts";
+import { requestOperationNotice, requestTaskNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
 
 // Pi starts refreshing OAuth credentials itself at five minutes. Export with a
 // larger minimum, and start renewal while there is still time to retry.
 const renewBeforeMs = 6 * 60_000;
 export const minimumValidityMs = 7 * 60_000;
+
+// Seven consecutive failures reach the cap (5, 10, 20, 40, 80, 160, 300 seconds).
+const backoffHistory = 7;
+function loginBackoff(completions: { at: number; error: string | null }[]) {
+  const latest = completions[0];
+  if (!latest || latest.error === null) return;
+  const success = completions.findIndex(completion => completion.error === null);
+  const failures = success < 0 ? completions.length : success;
+  return { error: latest.error, nextAt: latest.at + Math.min(300_000, 5_000 * 2 ** (failures - 1)) };
+}
+
+export function waitingLaunchRetries(record: Pick<Tx, "waitingOperationLaunches" | "launchCompletions">) {
+  return record.waitingOperationLaunches().flatMap(launch => {
+    const retry = loginBackoff(record.launchCompletions(launch.id, backoffHistory));
+    return retry ? [{ ...launch, retry }] : [];
+  });
+}
+
+export function retryLaunchLogins(tx: Tx, connected: readonly string[], clock: Clock) {
+  const at = clock.now();
+  for (const { id, agentId, failed, retry } of waitingLaunchRetries(tx)) {
+    if (!failed || retry.nextAt > at || connected.includes(agentId)) continue;
+    // Retry authentication for the same launch; the Agent's process has not started.
+    tx.retryModelToken(id);
+    tx.appendEvent({ kind: "model-token-requested", modelEffectId: id, at });
+  }
+}
 
 function request(tx: Tx, effect: ModelTokenEffect, at: number) {
   tx.requestModelToken(effect);
@@ -37,11 +64,8 @@ export function renewModelTokens(tx: Tx, running: readonly string[], clock: Cloc
   const now = clock.now();
   for (const [provider, agents] of providers) {
     if (!agents.some(agent => (agent.modelExpires ?? 0) <= now + renewBeforeMs) || tx.hasPendingRenewal(provider)) continue;
-    // Seven consecutive failures reach the cap (5, 10, 20, 40, 80, 160, 300 seconds).
-    const completions = tx.renewalCompletions(provider, 7);
-    const success = completions.findIndex(completion => completion.error === null);
-    const failures = success < 0 ? completions.length : success;
-    if (failures && now < completions[0].at + Math.min(300_000, 5_000 * 2 ** (failures - 1))) continue;
+    const retry = loginBackoff(tx.renewalCompletions(provider, backoffHistory));
+    if (retry && now < retry.nextAt) continue;
     const targets: LaunchIdentity[] = agents.map(({ agentId, launchNumber }) => ({ agentId, launchNumber }));
     request(tx, { id: newId(), kind: "model-token", provider, targets, blockEffectId: null }, now);
   }
@@ -66,7 +90,7 @@ export function prepareAuthenticatedBlock(tx: Tx, id: string, clock: Clock) {
 function settleFailedAssignment(tx: Tx, agentId: string, at: number, options: KernelOptions) {
   // An outcome already reported by a previous launch can still finish independently.
   const attempt = tx.unreportedAssignment(agentId);
-  if (!attempt) return;
+  if (!attempt || tx.task(attempt.taskId)?.operationId !== undefined) return;
   tx.finishOutcome(attempt.id, "failed");
   tx.finishTask(attempt.taskId, "failed");
   tx.cancelTaskDelivery(agentId, attempt.id, at);
@@ -90,7 +114,16 @@ export function modelTokenFinished(tx: Tx, id: string, result: ModelTokenResult,
   if ("error" in result && effect.blockEffectId !== null) {
     const block = tx.effect(effect.blockEffectId);
     if (block?.blockId === null && tx.agent(block.agentId)?.launchNumber === block.launchNumber) {
-      settleFailedAssignment(tx, block.agentId, at, options);
+      const [waiting] = tx.waitingOperationLaunches(id);
+      if (waiting) {
+        const [previous] = tx.launchCompletions(id, 1);
+        if (previous?.error == null) {
+          const detail = `Model login failed for ${waiting.role}: ${result.error}. Waiting to retry; check the user's Pi login.`;
+          requestOperationNotice(tx, { goalId: waiting.goalId, operationId: waiting.operationId }, detail, options);
+          const assignment = tx.unreportedAssignment(block.agentId);
+          if (assignment) requestTaskNotice(tx, assignment.taskId, detail, options);
+        }
+      } else settleFailedAssignment(tx, block.agentId, at, options);
     }
   }
   const marker = { modelEffectId: id, at };
