@@ -1,6 +1,6 @@
 # Teg requirements
 
-Testable requirements for the behaviour described in [VISION.md](VISION.md). Terms are defined in [GLOSSARY.md](GLOSSARY.md), and the reasons behind each choice are in [adr/](adr/).
+Testable requirements for Teg's behaviour. See the [walkthrough](WALKTHROUGH.md) for an example, the [glossary](GLOSSARY.md) for terms and [ADRs](adr/) for design rationale.
 
 ## Platforms and scope
 

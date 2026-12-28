@@ -11,7 +11,16 @@ How Teg proves the behaviour in [REQUIREMENTS.md](REQUIREMENTS.md). Every requir
 | Agent integration | Launch, message delivery, steering, attach and detach, stop and resume, rotation | Real Pi with the Teg extension in a private Rex server, driven by a scripted local model endpoint |
 | Sandbox conformance | ISO-1 to ISO-8 on each platform | A probe inside the real sandbox, at the pinned runtime version, that attempts every forbidden action through the shell, an extension and an MCP tool, and every permitted Git action. Agents are launched at different times, so that a later Agent's worktree entry is covered. The kernel runs the same probe at start. |
 | Git and forge | Worktrees, combining commits, delivery without duplicates | Local bare repositories, and recorded forge responses |
-| Scenarios | The four workflows under "Success in practice" in [VISION.md](VISION.md), and the run in [WALKTHROUGH.md](WALKTHROUGH.md) | The whole system with the scripted model |
+| Scenarios | The workflows below and the run in [WALKTHROUGH.md](WALKTHROUGH.md) | The whole system with the scripted model |
+
+## Scenario targets
+
+| Scenario | Expected outcome |
+| --- | --- |
+| Recall a decision | Asked why a library was chosen months ago, Chief finds the rationale and original proposal without the Conversation that produced them. |
+| Fix a defect | A Specialist investigates failing CI, fixes failures caused by the change and retries transient failures within Limits. An unavailable runner blocks delivery. |
+| Deliver a frontend feature | A Director coordinates implementation, independent review and QA. After the user asks an Engineer to change the empty state, the Director ensures Specialists repeat the affected checks against the final change. |
+| Return after interruption | Chief checks surviving Agents and external results, resumes safe work without duplicating merge requests and leaves deliberately paused work untouched. |
 
 ## Failure injection
 

@@ -1,7 +1,9 @@
 ---
-description: Implement a ticket
-argument-hint: "<ticket>"
+description: Implement a scoped change
+argument-hint: "<ORCH-ID or scoped request>"
 ---
-Implement the specified ticket only: $ARGUMENTS
+Implement only the specified work: $ARGUMENTS
 
-Read AGENTS.md and referenced docs. Use `tdd` where useful. Add or update tests, run relevant validation and produce one logical commit after review of the diff. Stop on specification or architecture conflicts; do not broaden scope. Report outcome, validation and deviations/blockers in 100 words or fewer.
+Read `AGENTS.md` and the relevant engineering docs. For an ORCH issue, follow the YouTrack instructions in `AGENTS.md` and check dependencies, acceptance criteria and requirement mappings before implementation.
+
+Use `tdd` where useful. Add or update tests as needed, run relevant validation, review the diff and use `teg-commit` for one logical commit unless the user directs otherwise. Stop on specification or architecture conflicts; do not broaden scope. Report outcome, verified requirement IDs, validation and deviations/blockers in 100 words or fewer.

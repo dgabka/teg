@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { githubForge } from "./index.ts";
 
-// Replay fixtures based on RESEARCH.md's GitHub probes and the GitHub REST examples.
+// Replay fixtures model observed GitHub Actions and Checks responses and GitHub REST API examples.
 const slug = "octocat/Hello-World";
 const repositoryUrl = `https://github.com/${slug}`;
 const commit = "827efc6d56897b048c772eb4087f854f46256132";

@@ -8,7 +8,7 @@ For example, ask Teg to implement an issue. Specialists work in isolated Git wor
 
 Teg uses Pi to run agents and Rex to interact with them. It keeps a **Record** of execution separate from agent conversations, so it can recover after interruptions and show what changed, what stalled, and what needs your attention. Chief also retains decisions and their rationale for later recall.
 
-Start with the [walkthrough](docs/WALKTHROUGH.md) to see the intended Goal workflow. See the [vision](docs/VISION.md) for authority and delivery rules, or the [architecture](docs/ARCHITECTURE.md) for the system design.
+Start with the [walkthrough](docs/WALKTHROUGH.md) to see the intended Goal workflow. The [requirements](docs/REQUIREMENTS.md) define authority and delivery rules; the [architecture](docs/ARCHITECTURE.md) explains the system design. For local checks and review, see [development](docs/DEVELOPMENT.md).
 
 ## Deliver a GitHub pull request on Linux
 

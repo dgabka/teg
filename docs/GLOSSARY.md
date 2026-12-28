@@ -1,6 +1,6 @@
 # Teg
 
-Teg is a persistent personal assistant and agent orchestrator, described in [VISION.md](VISION.md). This glossary fixes the words for its work, its agents and what it knows.
+Teg is a persistent personal assistant and agent orchestrator. This glossary defines the terms used in the [requirements](REQUIREMENTS.md).
 
 ## Language
 
