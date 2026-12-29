@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Agent, Task, Tx, WorkspaceMove } from "../../record/index.ts";
 import { ensureVerdictTasks, recordMilestoneBases, verifyMilestone } from "./command-gate.ts";
+import { requestOperationOutcome } from "./delivery.ts";
 import { dispatch } from "./dispatch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -172,6 +173,7 @@ export function finishPlanSegment(tx: Tx, task: Task, options: KernelOptions) {
   if (!needsRound) recordMilestoneBases(tx, task.operationId, milestone);
   tx.reachMilestone(task.operationId, milestone.position, !needsRound);
   if (needsRound) verifyMilestone(tx, task.operationId, milestone, options);
+  else requestOperationOutcome(tx, task.operationId, options);
   const passed = tx.currentMilestone(task.operationId)?.position !== milestone.position;
   const cancelled = tx.planTasks(task.operationId).some(candidate => candidate.planTask!.milestone === milestone.position && candidate.state === "cancelled");
   requestTaskNotice(tx, task.id, `Milestone ${JSON.stringify(milestone.name)}: all Tasks ${cancelled ? "done or cancelled" : "done"}; ${passed ? "passed" : "waiting for Gates"}.`, options);

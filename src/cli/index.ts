@@ -32,6 +32,11 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
         const checkout = repository.checkoutError ? `Checkout failed: ${repository.checkoutError}`
           : repository.startCommit ? `${repository.baseBranch} at ${repository.startCommit}` : "Checkout pending";
         console.log(`    Repository: ${JSON.stringify(repository.address)} | ${repository.deliveryKind} | ${checkout}`);
+        if (repository.localBranch) {
+          const { branch, commit, checkout, error } = repository.localBranch;
+          console.log(`      Local branch: ${branch} at ${commit} | ${checkout ?? (error ? error + "; retry scheduled" : "pending")}`);
+        }
+        printForgeDelivery(repository, line => console.log("  " + line));
       }
       for (const gate of operation.nonApplicableGates) console.log(`    Command Gate does not apply: ${JSON.stringify(gate)}`);
       const operationTasks = tasks.filter(task => task.operationId === operation.id);
@@ -93,6 +98,9 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
     const plan = task.planTask ? ` | Key: ${JSON.stringify(task.planTask.key)} | Repository: ${JSON.stringify(task.planTask.repository)}` : "";
     print(`  ${task.id}: ${task.state} | Role: ${task.role}${plan} | Agent: ${task.agentId ?? "—"} | Attempt: ${task.attemptId ?? "—"} | Result commit: ${task.resultCommit ?? "—"}${error}${attempt} | Base branch: ${task.baseBranch ?? "—"} | Start commit: ${task.startCommit ?? "—"}`);
     if (task.failureReason) print(`    Attempt failed: ${attemptFailureText[task.failureReason]}`);
+    printForgeDelivery(task, print);
+  }
+  function printForgeDelivery(task: Pick<Status["tasks"][number], "push" | "pullRequest">, print: (line: string) => void) {
     if (task.push) {
       const { branch, commit, state } = task.push;
       const detail = { pending: "pending", pushed: "pushed", retrying: "Git push failed; retry scheduled",

@@ -226,10 +226,14 @@ test("checkout preparation fetches the address's default branch instead of using
   assert.equal(fixtureGit(gitDir, "cat-file", "-t", head), "commit");
   assert.equal(fixtureGit(gitDir, "cat-file", "-t", localHead), "commit");
 
+  assert.equal(await git.checkBranch({ repository, branch }), "available");
+  assert.equal(await git.checkBranch({ repository: join(root, "gone.git"), branch }), "repository-unavailable");
   fixtureGit(repository, "branch", branch, head);
+  assert.equal(await git.checkBranch({ repository, branch }), "branch-in-use");
   assert.deepEqual(await git.fetchCheckout({ source, repository, branch, gitDir }), { error: "remote-branch-in-use" });
   fixtureGit(repository, "branch", "docs/guide/typo", head);
   for (const conflicting of ["docs", "docs/guide", "docs/guide/typo/more"]) {
+    assert.equal(await git.checkBranch({ repository, branch: conflicting }), "branch-in-use");
     assert.deepEqual(await git.fetchCheckout({ source, repository, branch: conflicting, gitDir }), { error: "remote-branch-in-use" }, conflicting);
   }
   for (const separate of ["doc", "docs/guides", "docs/guide/typos"]) {

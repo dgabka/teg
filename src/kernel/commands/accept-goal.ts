@@ -8,6 +8,8 @@ export function acceptGoal(tx: Tx, { goalId, commit }: AcceptGoalRequest, option
   if (!goal) return reject("unknown-goal");
   if (goal.state === "accepted") return reject("goal-already-accepted");
   if (goal.state !== "ready") return reject("goal-not-ready");
+  // A Task's single-commit approval cannot authorize an Operation.
+  if (tx.operationIdForGoal(goalId)) return reject("commit-required");
   if (goal.commitId === null) {
     if (commit !== undefined) return reject("unexpected-commit");
   } else {

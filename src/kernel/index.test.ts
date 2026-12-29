@@ -35,7 +35,8 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
 
 function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalReport, { kind: "submit-plan" }>["segments"],
   gates: NonNullable<KernelOptions["operationDefinitions"]>[number]["gates"] = [], path?: string,
-  library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout, instructions = "Prepare a Plan", reviewCycleLimit = 2) {
+  library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout, instructions = "Prepare a Plan", reviewCycleLimit = 2,
+  addresses = ["/source", "/another"]) {
   const { record, roles, options } = setup(t, [], false, undefined, undefined, path);
   roles.set("lead", { kind: "chief", env: {} });
   roles.set("director", { kind: "director", env: {} });
@@ -47,7 +48,6 @@ function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalR
   passStartupProbe(kernel);
   assert.ok(kernel.ensureChief([]).ok);
   const [chief] = record.agentStatuses();
-  const addresses = ["/source", "/another"];
   const started = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 1, definition: definition.name,
     title: "Improve source", instructions, repositories: addresses.map(address => ({ address })) },
     { gateRepositories: {}, repositories: addresses.map(address => ({ source: address, repository: address })) });
@@ -57,7 +57,7 @@ function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalR
     if (effect.kind !== "fetch-checkout") continue;
     assert.ok("workRepositoryId" in effect);
     const repository = record.workRepositoryById(effect.workRepositoryId)!.source;
-    const checkout = repository === "/source" ? library : { gitDir: "/checkouts/another.git", startCommit: "2".repeat(40) };
+    const checkout = repository === addresses[0] ? library : { gitDir: "/checkouts/another.git", startCommit: "2".repeat(40) };
     assert.ok(kernel.checkoutFinished(effect.id, { ...preparedCheckout, ...checkout, repository }).ok);
   }
   assert.ok(kernel.preparePlanningTasks().ok);
@@ -75,6 +75,132 @@ function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalR
 
 const planTask = (key: string, dependencies: string[] = [], repository?: string) => ({
   key, role: "engineer", instructions: `Work on ${key}`, dependencies, ...(repository && { repository }),
+});
+
+test("the Director can add final work instead of reporting; an unchanged Operation needs only the new outcome", t => {
+  const { kernel, operationId, directorId, tasks, record } = acceptedPlan(t, [{ tasks: [planTask("check")] }],
+    [{ kind: "command", name: "Tests", command: "true" }]);
+  const director = { agentId: directorId, launchNumber: 1 };
+  const report = { version: 1, sequence: 2, kind: "report-operation-outcome", operationId, planVersion: 1,
+    summary: "No changes needed", deliveries: [] } satisfies JournalReport;
+  const [operation] = kernel.status().operations!;
+  const notices = () => kernel.pendingEffects().filter(effect => effect.kind === "send-message" &&
+    effect.agentId === directorId && effect.message.kind === "operation-notice" && effect.message.text.includes("report_operation_outcome"));
+  const pass = () => {
+    const gates = kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
+    assert.equal(gates.length, 2);
+    for (const gate of gates) assert.ok(kernel.commandGateFinished(gate.id, gate.commit, { exitCode: 0, tail: "" }).ok);
+  };
+  assert.ok(kernel.applyReport(director, { version: 1, sequence: 2, kind: "amend-plan", operationId, planVersion: 1,
+    changes: [{ kind: "cancel-task", key: "check" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(kernel.applyReport(director, { ...report, sequence: 3, planVersion: 2 }).ok, false);
+  assert.equal(notices().length, 0);
+  pass();
+  assert.equal(notices().length, 1);
+  assert.ok(kernel.applyReport(director, { version: 1, sequence: 3, kind: "amend-plan", operationId, planVersion: 2,
+    changes: [{ kind: "add-task", at: { segment: 1 }, task: planTask("extra") }] }).ok);
+  const final = { ...report, sequence: 4, planVersion: 3 };
+  assert.equal(kernel.applyReport(director, final).ok, false);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const task = tasks()[1];
+  assert.ok(kernel.reportOutcome({ agentId: task.agentId!, launchNumber: 1 }, { attemptId: task.attemptId!, result: "done", summary: "Done" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  // No head moved: the new round can carry the earlier command evidence.
+  assert.equal(kernel.status().operations![0].milestones![0].round?.number, 2);
+  assert.equal(notices().length, 2);
+  assert.equal(kernel.applyReport(director, { ...report, sequence: 4 }).ok, false);
+  assert.ok(kernel.applyReport(director, final).ok);
+  assert.ok(kernel.applyReport(director, final).ok);
+  assert.equal(record.operation(operationId)!.state, "ready");
+  assert.equal(record.transaction(tx => ({ ok: true, goal: tx.goalById(operation.goalId) })).goal?.state, "ready");
+  assert.equal(kernel.pendingEffects().some(effect => effect.kind === "deliver-branch" || effect.kind === "push-branch"), false);
+});
+
+test("Operation delivery reserves all names together and waits for both verified pull requests", t => {
+  const addresses = ["https://github.com/acme/library", "https://github.com/acme/client"];
+  const { kernel, operationId, directorId, tasks, record } = acceptedPlan(t, [
+    { tasks: addresses.map((address, i) => planTask("task" + i, [], address)) },
+  ], [{ kind: "command", name: "Tests", command: "true" }], undefined, undefined, undefined, undefined, addresses);
+  const director = { agentId: directorId, launchNumber: 1 };
+  const heads = ["3".repeat(40), "4".repeat(40)];
+  for (const [i, commit] of heads.entries()) {
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    for (const move of kernel.pendingEffects().filter(effect => effect.kind === "move-workspace")) {
+      assert.ok(kernel.workspaceMoved(move.id, { moved: true }).ok);
+    }
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    const task = tasks()[i];
+    const { identity, messageId } = startAssignedAgent(kernel, task.agentId!, i + 1);
+    assert.ok(kernel.reportOutcome(identity, { attemptId: task.attemptId!, result: "done", summary: "Done", commit }).ok);
+    const [copy] = kernel.pendingEffects().filter(effect => effect.kind === "copy-commit");
+    assert.ok(kernel.copyCommitFinished(copy.id, acceptedCopy).ok);
+    if (!i) {
+      assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
+      assert.ok(kernel.requestIdleStops().ok);
+      assert.ok(kernel.stopBlockClosed(identity).ok);
+      assert.ok(kernel.stopDisconnected(identity).ok);
+    }
+  }
+  const deliveries = addresses.map((repository, i) => ({ repository, branch: "fix/api", title: "Repair API " + i, description: "Fix " + i }));
+  const report = { version: 1, kind: "report-operation-outcome", sequence: 2, operationId, planVersion: 1,
+    summary: "Updated both", deliveries } satisfies JournalReport;
+  const branches = deliveries.map(({ repository, branch }) => ({ repository, branch, status: "available" as const }));
+  assert.equal(kernel.applyReport(director, report, { branches }).ok, false);
+  const gates = kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
+  assert.deepEqual(gates.map(gate => gate.commit), heads);
+  for (const gate of gates) assert.ok(kernel.commandGateFinished(gate.id, gate.commit, { exitCode: 0, tail: "" }).ok);
+  assert.deepEqual(kernel.operationBranches(director, report), branches.map(({ repository, branch }) => ({ repository, branch })));
+  const [first, second] = deliveries;
+  for (const entries of [[first], [first, first], [first, { ...second, branch: "bad..ref" }],
+    [first, { ...second, title: tasks()[0].id }], [first, { ...second, branch: "feature/" + operationId }],
+    [first, { ...second, description: tasks()[0].attemptId! }], [first, { ...second, description: "Teg" }]]) {
+    assert.equal(kernel.applyReport(director, { ...report, deliveries: entries }, { branches }).ok, false);
+  }
+  for (const status of ["branch-in-use", "repository-unavailable"] as const) {
+    assert.deepEqual(kernel.applyReport(director, report, { branches: [branches[0], { ...branches[1], status }] }),
+      { ok: false, reason: status, detail: addresses[1] });
+  }
+  assert.ok(kernel.createGoal({ title: "Other", role: "engineer", instructions: "Other",
+    repository: { source: second.repository, repository: second.repository, branch: "taken" } }).ok);
+  assert.equal(kernel.applyReport(director, { ...report, deliveries: [first, { ...second, branch: "taken" }] },
+    { branches: [branches[0], { ...branches[1], branch: "taken" }] }).ok, false);
+  assert.equal(kernel.pendingEffects().some(effect => effect.kind === "push-branch"), false);
+  assert.ok(kernel.applyReport(director, report, { branches }).ok);
+  assert.ok(kernel.applyReport(director, report).ok);
+  assert.deepEqual(kernel.operationBranches(director, report), []);
+  const pushes = kernel.pendingEffects().filter(effect => effect.kind === "push-branch");
+  assert.deepEqual(pushes.map(push => push.commit), heads);
+  const { goalId } = record.operation(operationId)!;
+  const goal = () => record.transaction(tx => ({ ok: true, goal: tx.goalById(goalId) })).goal!;
+  for (const push of pushes) assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
+  const drafts = kernel.pendingEffects().filter(effect => effect.kind === "deliver-pull-request");
+  assert.deepEqual(drafts.map(({ repository, title, body }) => [repository, title, body]),
+    deliveries.map(({ repository, title, description }) => [repository, title, description]));
+  for (const [i, draft] of drafts.entries()) {
+    const pr = { number: 1, nodeId: "pr-" + i, url: draft.repository + "/pull/1" };
+    assert.ok(kernel.pullRequestFinished(draft.id, pr).ok);
+    assert.ok(kernel.workflowsInspected(draft.id, i ? ["on: push"] : []).ok);
+  }
+  assert.ok(kernel.pullRequestDraftFinished(drafts[0].id, false, { draft: false }).ok);
+  assert.equal(goal().state, "open");
+  assert.equal(record.operation(operationId)!.state, "delivering");
+  assert.deepEqual(kernel.status().operations![0].repositories.map(repo => repo.pullRequest?.state), ["ready", "draft"]);
+  for (let i = 0; i < 2; i++) {
+    const read = record.pendingEffects().find(effect => effect.kind === "read-ci")!;
+    assert.equal(read.commit, heads[1]);
+    assert.ok(kernel.ciReadFinished(read.id, read.readAt, { commit: read.commit,
+      results: [{ name: "Test", status: "passed", url: "https://ci.example/test" }] }).ok);
+  }
+  assert.equal(goal().state, "open");
+  assert.ok(kernel.pullRequestDraftFinished(drafts[1].id, false, { draft: false }).ok);
+  assert.equal(goal().state, "ready");
+  assert.equal(record.operation(operationId)!.state, "ready");
+  const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+  const ready = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === chief.agentId &&
+    effect.message.kind === "operation-notice" ? [effect.message.text] : []);
+  assert.equal(ready.length, 1);
+  for (const address of addresses) assert.ok(ready[0].includes(address + "/pull/1"));
 });
 
 test("an accepted Plan dispatches one dependency-ready Task in Plan order and stops for a blocker", t => {

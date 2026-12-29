@@ -20,7 +20,7 @@ export function mentionsInternalReference(text: string, ids: readonly string[]) 
   return mentionsTeg.test(text) || ids.some(id => lower.includes(id.toLowerCase()));
 }
 
-function validBranch(branch: string) {
+export function validBranch(branch: string) {
   // The rules for refs/heads/<branch>, plus Git's restrictions on branch shorthand.
   // eslint-disable-next-line no-control-regex -- Git forbids ASCII control characters and spaces in refs.
   const invalid = /[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{/;

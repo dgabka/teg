@@ -9,7 +9,8 @@ import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } fro
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { preparePlanningTasks } from "./commands/operation.ts";
 import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
-import type { OperationRepositories } from "./commands/operation.ts";
+import { prepareDeliveries } from "./commands/delivery.ts";
+import type { ReportPreflight } from "./commands/report-outcome.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens, retryLaunchLogins, waitingLaunchRetries } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
@@ -18,7 +19,7 @@ import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-pr
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateGoal } from "./commands/task.ts";
 import type { KernelOptions, Launch } from "./commands/launch.ts";
-import type { CIReadResult, Git } from "./ports.ts";
+import type { CIReadResult } from "./ports.ts";
 
 export { parseConfiguration } from "./configuration.ts";
 export type { OperationDefinition } from "./configuration.ts";
@@ -80,7 +81,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
       }
       if (reply.operations) {
-        for (const { nonApplicableGates: _, milestones: _milestones, state, ...operation } of record.operationStatuses()) {
+        for (const { nonApplicableGates: _, milestones: _milestones, state, ...operation } of record.operationStatuses(false)) {
           // Older extensions only understand the planning/running projection.
           const legacyState = state === "planning" ? "planning" : "running";
           const taskCounts = { pending: 0, ready: 0, assigned: 0, done: 0, failed: 0 };
@@ -141,7 +142,13 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => ok(launchesAllowed() && tx.agent(agentId)?.launchNumber === launchNumber &&
         input.sequence > (tx.lastAppliedReport(agentId) ?? 0) &&
         (options.operationDefinitions?.some(definition => definition.name === input.definition) ?? false))).value,
-    applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: Awaited<ReturnType<Git["identify"]>> | OperationRepositories) =>
+    operationBranches: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "report-operation-outcome" }>) =>
+      record.transaction(tx => {
+        if (tx.agent(agentId)?.launchNumber !== launchNumber || input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return ok([]);
+        const prepared = prepareDeliveries(tx, agentId, input);
+        return ok(prepared.ok ? prepared.value.map(({ repository, branch }) => ({ repository, branch })) : []);
+      }).value,
+    applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: ReportPreflight) =>
       record.transaction(tx => applyReport(tx, identity, input, options, identified, launchesAllowed())),
     operationReceiptFile(result: Extract<OperationStarted, { nonApplicableGatesFile: string }>) {
       const operation = record.operation(result.operationId);

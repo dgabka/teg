@@ -380,6 +380,22 @@ async function removeCleanWorkspace({ gitDir, path, branch }: Parameters<Git["re
   return { removed: true };
 }
 
+async function advertisedRefs(repository: string, branch: string | undefined, exchangeMs: number, abort?: AbortSignal) {
+  const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
+  // Git cannot store both a branch and a directory of branches under that name.
+  const conflicts = (name: string) => goalRef !== undefined &&
+    (name === goalRef || name.startsWith(`${goalRef}/`) || goalRef.startsWith(`${name}/`));
+  const parents = branch?.split("/").slice(0, -1).map((_, index, parts) => `refs/heads/${parts.slice(0, index + 1).join("/")}`) ?? [];
+  const refs = await remote(["ls-remote", "--symref", "--", repository, "HEAD",
+    ...(goalRef ? [goalRef, `${goalRef}/*`, ...parents] : [])], exchangeMs, abort);
+  if (!refs.ok) return unavailable;
+  const advertised = refs.stdout.split("\n").map(line => line.split("\t"));
+  if (advertised.some(([value, name]) => name && conflicts(name) && !value.startsWith("ref: "))) {
+    return { error: "remote-branch-in-use" as const };
+  }
+  return { advertised };
+}
+
 type Limited<Method extends (request: never) => unknown> =
   (request: Parameters<Method>[0], options?: RemoteOptions) => ReturnType<Method>;
 
@@ -400,19 +416,14 @@ export const git: Omit<Git, "fetchCheckout" | "pushBranch"> &
     if (typeof originPath === "object") return originPath;
     return { source, repository: originPath ?? origin };
   },
+  async checkBranch({ repository, branch }) {
+    const refs = await advertisedRefs(repository, branch, remoteLimits.exchangeMs);
+    return refs.error === "remote-branch-in-use" ? "branch-in-use" : refs.error ?? "available";
+  },
   async fetchCheckout({ gitDir, source, repository, branch, fetchFromAddress }, { exchangeMs, transferMs, abort }: RemoteOptions = remoteLimits) {
-    const goalRef = branch === undefined ? undefined : `refs/heads/${branch}`;
-    // Git cannot store both a branch and a directory of branches under that name.
-    const conflicts = (name: string) => goalRef !== undefined &&
-      (name === goalRef || name.startsWith(`${goalRef}/`) || goalRef.startsWith(`${name}/`));
-    const parents = branch?.split("/").slice(0, -1).map((_, index, parts) => `refs/heads/${parts.slice(0, index + 1).join("/")}`) ?? [];
-    const refs = await remote(["ls-remote", "--symref", "--", repository, "HEAD",
-      ...(goalRef ? [goalRef, `${goalRef}/*`, ...parents] : [])], exchangeMs, abort);
-    if (!refs.ok) return unavailable;
-    const advertised = refs.stdout.split("\n").map(line => line.split("\t"));
-    if (advertised.some(([value, name]) => name && conflicts(name) && !value.startsWith("ref: "))) {
-      return { error: "remote-branch-in-use" };
-    }
+    const refs = await advertisedRefs(repository, branch, exchangeMs, abort);
+    if (refs.error) return refs;
+    const { advertised } = refs;
     const baseBranch = advertised.find(([value, name]) => name === "HEAD" && value.startsWith("ref: refs/heads/"))
       ?.[0].slice("ref: refs/heads/".length);
     const head = advertised.find(([value, name]) => name === "HEAD" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value))?.[0];

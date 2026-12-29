@@ -1,15 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { encode, maxFrameBytes, version } from "../../protocol/index.ts";
-import type { ForgeGateFailure, Notice, RerunFailedCI, TaskMessage, WaiveForgeGateRequest } from "../../protocol/index.ts";
+import type { ForgeGateFailure, Notice, OperationMessage, RerunFailedCI, TaskMessage, WaiveForgeGateRequest } from "../../protocol/index.ts";
 import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx } from "../../record/index.ts";
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 
-function currentResult(work: ReturnType<Tx["workRepositoryById"]>, commit: string) {
-  return work?.state === "done" && work.resultCommit === commit;
+export function currentResult(work: ReturnType<Tx["workRepositoryById"]>, commit: string) {
+  // Operation branches are reserved only after the final Milestone and outcome.
+  return work?.resultCommit === commit && (work.state === "done" || (work.state === null && work.branch !== null));
 }
 
 export function currentDelivery(tx: Tx, { id, workRepositoryId, commit }: { id: string; workRepositoryId: number; commit: string }) {
@@ -20,6 +21,7 @@ export function currentDelivery(tx: Tx, { id, workRepositoryId, commit }: { id: 
 export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest, options: KernelOptions) {
   const goal = tx.goalById(goalId);
   if (!goal) return reject("unknown-goal");
+  if (!goal.taskId) return reject("forge-gate-unavailable");
   const work = tx.workRepositoryForGoal(goalId);
   const push = work && tx.latestPush(work.id);
   if (push?.result?.status !== "pushed" || push.request.commit !== commit || !currentResult(work, commit)) {
@@ -163,18 +165,21 @@ export function forgeLogsFetched(tx: Tx, id: string, tails: ForgeLogTails, optio
   if (!failure) return reject("invalid-message");
   if (failure.tails !== null) return ok(undefined);
   tx.finishForgeLogs(id, tails);
-  const supervisor = tx.chief();
   const goal = tx.goalForRepository(failure.request.workRepositoryId);
-  if (supervisor && goal?.taskId) {
-    const { message, files } = withForgeFailure<Notice>(
-      { version, kind: "notice", id: options.newId(), taskId: goal.taskId, goalId: goal.id, text: "" },
+  if (!goal) return ok(undefined);
+  const operationId = tx.operationIdForGoal(goal.id);
+  const supervisor = operationId ? tx.agent(tx.operation(operationId)!.directorId) : tx.chief();
+  if (supervisor) {
+    const base = { version, id: options.newId(), goalId: goal.id, text: "" } as const;
+    const { message, files } = withForgeFailure<Notice | OperationMessage>(operationId
+      ? { ...base, kind: "operation-notice", operationId } : { ...base, kind: "notice", taskId: goal.taskId! },
       supervisor.spec.agentDir, failure.request, tails);
     tx.requestMessage(supervisor.agentId, message, files);
   }
   return ok(undefined);
 }
 
-export function withForgeFailure<T extends Notice | TaskMessage>(base: T, directory: string, failure: FetchForgeLogs, tails: ForgeLogTails) {
+export function withForgeFailure<T extends Notice | OperationMessage | TaskMessage>(base: T, directory: string, failure: FetchForgeLogs, tails: ForgeLogTails) {
   const prefix = `forge-${encodeURIComponent(base.id)}`;
   const logName = (jobId: number) => `${prefix}-${jobId}.log`;
   const files: ForgeMessageFiles = { failureId: failure.id,
@@ -188,7 +193,7 @@ export function withForgeFailure<T extends Notice | TaskMessage>(base: T, direct
     ...(description === undefined ? [] : [`  Description: ${description}`]),
     ...(failingJobs ?? []).map(job => `  ${job.name} (job ${job.id}): ${tails[job.id] == null ? "log unavailable" : join(directory, logName(job.id))}`),
   ])].join("\n");
-  const append = (text: string): T => base.kind === "notice" ? { ...base, text } : { ...base, instructions: `${base.instructions}\n\n${text}` };
+  const append = (text: string): T => base.kind !== "task-message" ? { ...base, text } : { ...base, instructions: `${base.instructions}\n\n${text}` };
   const fits = (message: T) => Buffer.byteLength(encode(message)) - 1 <= maxFrameBytes;
   let message = append(report);
   if (!fits(message)) {

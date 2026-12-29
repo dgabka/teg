@@ -4,6 +4,7 @@ import type { JournalReport, ReportVerdict, WaiveMilestoneGateRequest } from "..
 import type { CommandGateResult, Tx, VerdictResult } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestOperationNotice } from "./notice.ts";
+import { requestOperationOutcome } from "./delivery.ts";
 import { repositoryKey } from "./operation.ts";
 import { ok, reject } from "./result.ts";
 import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
@@ -32,7 +33,7 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
   // Done Tasks cannot move or be edited, so this also detects a fix that produced no commit.
   const doneTasks = segmentTasks(tx, operationId, position).filter(task => task.state === "done").length;
   if (unchanged && latest.doneTasks === doneTasks && !repeat) {
-    if (latest.state === "passed") tx.passVerifiedMilestone(operationId, position);
+    if (latest.state === "passed") passVerifiedMilestone(tx, operationId, milestone, options);
     return;
   }
   if (latest && stopAtReviewCycleLimit(tx, operationId, milestone, latest.number,
@@ -243,6 +244,7 @@ function passVerifiedMilestone(tx: Tx, operationId: string, { position, name }: 
   if (round?.state !== "passed" || hasOpenTasks(tx, operationId, position) ||
     !isDeepStrictEqual(round.heads, repositoryHeads(tx.operationWorkRepositories(operationId)))) return;
   tx.passVerifiedMilestone(operationId, position);
+  requestOperationOutcome(tx, operationId, options);
   if (tx.gateWaivers(operationId, position, round.heads).length) {
     const { directorId, goalId } = tx.operation(operationId)!;
     requestOperationNotice(tx, { operationId, goalId }, `Milestone ${JSON.stringify(name)} passed with user-waived Gates.`, options, directorId);

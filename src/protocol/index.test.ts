@@ -73,6 +73,19 @@ test("a Plan amendment accepts only typed changes and requires a version", () =>
   ]) assert.throws(() => decodeAgentCommand(JSON.stringify(invalid)), ProtocolError);
 });
 
+test("a Director reports exactly the publication fields, never a commit or a delivery mode", () => {
+  const delivery = { repository: "/source", branch: "fix/file", title: "Fix file", description: "Repair the file" };
+  const report = { version, sequence: 2, kind: "report-operation-outcome", operationId: "operation", planVersion: 1, summary: "Done" };
+  for (const deliveries of [[], [delivery]]) {
+    const line = JSON.stringify({ ...report, deliveries });
+    assert.deepEqual(decodeAgentCommand(line), { ...report, deliveries });
+    assert.throws(() => decode(userCommand, line), ProtocolError);
+  }
+  for (const fields of [{ branch: undefined }, { description: "" }, { commit: "a".repeat(40) }, { keepLocal: true }]) {
+    assert.throws(() => decodeAgentCommand(JSON.stringify({ ...report, deliveries: [{ ...delivery, ...fields }] })), ProtocolError);
+  }
+});
+
 test("a Gate repeat is journaled with an optional Director note", () => {
   const command = { version, sequence: 2, kind: "repeat-failed-gates", operationId: "operation" };
   for (const fields of [{}, { note: "Check for a flaky test" }]) {

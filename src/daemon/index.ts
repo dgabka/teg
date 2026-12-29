@@ -100,7 +100,10 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
         if (!reply.ok) { reject(reply.reason); return; }
         socket.write(encode(reply.value));
       } else if (command.kind !== "message-ack") {
-        const identified = result.value === "chief" && command.kind === "start-operation" && kernel.needsOperationIdentification(hello, command)
+        const identified = result.value === "director" && command.kind === "report-operation-outcome"
+          ? { branches: await Promise.all(kernel.operationBranches(hello, command).map(async target =>
+            ({ ...target, status: await git.checkBranch(target) }))) }
+          : result.value === "chief" && command.kind === "start-operation" && kernel.needsOperationIdentification(hello, command)
           ? await identifyOperation(command) : result.value === "chief" && command.kind === "create-goal" && command.repository
             ? await git.identify(command.repository.address) : undefined;
         if (socket.destroyed) return;

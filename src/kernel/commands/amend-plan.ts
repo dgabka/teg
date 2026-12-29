@@ -8,12 +8,19 @@ export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalRepo
   const { operationId, planVersion, changes } = input;
   const operation = tx.operation(operationId);
   if (operation?.directorId !== directorId) return reject("invalid-message");
-  const current = tx.currentMilestone(operationId);
-  if ((operation.state !== "running" && operation.state !== "verifying") || !current) return reject("invalid-plan", "The Operation has no open segment.");
+  const reopening = operation.state === "delivering" && !tx.operationOutcome(operationId);
+  if (!reopening && !tx.currentMilestone(operationId)) return reject("invalid-plan", "The Operation has no open segment.");
   const accepted = tx.latestPlan(operationId)!;
   if (accepted.version !== planVersion) return reject("plan-version-mismatch");
   const { segments } = accepted.plan;
   const oldSegmentCount = segments.length;
+  if (reopening) {
+    if (changes.some(change => change.kind !== "add-task" || change.at.segment !== oldSegmentCount)) {
+      return reject("invalid-plan", "Only Tasks in the final segment can be added before reporting the outcome.");
+    }
+    tx.reopenFinalMilestone(operationId, oldSegmentCount, operation.definition.gates.length > 0);
+  }
+  const current = tx.currentMilestone(operationId)!;
   const stored = new Map(tx.planTasks(operationId).map(task => [task.planTask!.key, task]));
   const changed = new Set<string>();
   const invalid = (key: string, detail: string) => reject("invalid-plan", `Task ${JSON.stringify(key)}: ${detail}`);

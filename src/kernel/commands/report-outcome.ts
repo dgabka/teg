@@ -7,7 +7,9 @@ import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { amendPlan } from "./amend-plan.ts";
 import { finishVerdictTask, recordVerdict, repeatFailedGates } from "./command-gate.ts";
-import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
+import { finishOperationDelivery, reportOperationOutcome, requestDelivery } from "./delivery.ts";
+import type { BranchChecks } from "./delivery.ts";
+import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
@@ -24,21 +26,29 @@ function authorize(tx: Tx, { agentId, launchNumber }: LaunchIdentity, role: "chi
   return role === "any" || agent.roleKind === role ? ok(undefined) : reject("invalid-message");
 }
 
+export type ReportPreflight = Awaited<ReturnType<Git["identify"]>> | OperationRepositories | BranchChecks;
+
 export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions,
-  identified?: Awaited<ReturnType<Git["identify"]>> | OperationRepositories, launchesAllowed = false) {
+  identified?: ReportPreflight, launchesAllowed = false) {
   try { validate(journalReport, input); }
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
   if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"
       : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ||
-        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" ? "director" : "chief");
+        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
   if (previous) return isDeepStrictEqual(previous.report, input) ? ok(previous.result) : reject("invalid-message");
   // Rejected entries may leave gaps; only exact replays can go backwards.
   if (input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return reject("invalid-message");
+  if (input.kind === "report-operation-outcome") {
+    const result = reportOperationOutcome(tx, agentId, input, identified && "branches" in identified ? identified : undefined, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
+    return result;
+  }
+  if (identified && "branches" in identified) return reject("invalid-message");
   if (input.kind === "create-goal") {
     const { title, role, instructions, repository } = input;
     if (repository && (!identified || "repositories" in identified)) return reject("invalid-message");
@@ -118,7 +128,7 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
   }
   const work = tx.taskWorkRepository(task);
   if (commit !== undefined && (!work?.checkout || !work.resultCommit)) return reject("invalid-message");
-  if (result === "done" && work?.deliveryKind === "github") {
+  if (result === "done" && !task.planTask && work?.deliveryKind === "github") {
     const goal = tx.goalForTask(task.id);
     const ids = referenceIds(tx, task.id, goal?.id);
     if (mentionsInternalReference(report.summary, ids)) return reject("pull-request-summary-mentions-teg-or-id");
@@ -152,9 +162,10 @@ function referenceIds(tx: Tx, taskId: string, goalId: string | undefined) {
 type Goal = NonNullable<ReturnType<Tx["goalById"]>>;
 
 function goalReady(tx: Tx, goal: Goal, result: string, options: KernelOptions) {
+  if (goal.taskId === null) return finishOperationDelivery(tx, tx.operationIdForGoal(goal.id)!, options);
   tx.readyGoal(goal.id);
   tx.appendEvent({ kind: "goal-ready", goalId: goal.id, at: options.clock.now() });
-  if (goal.taskId !== null) requestTaskNotice(tx, goal.taskId, `Goal ready; ${result}`, options);
+  requestTaskNotice(tx, goal.taskId, `Goal ready; ${result}`, options);
 }
 
 function localBranchReady(tx: Tx, goal: Goal, { workRepositoryId, branch, gitDir }: BranchDelivery & { workRepositoryId: number },
@@ -204,7 +215,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
     const identity = work.checkout?.identity;
     const matches = (actual: { name: string; email: string }) => actual.name === identity?.name && actual.email === identity?.email;
     const goalId = task.operationId ? tx.operation(task.operationId)?.goalId : goal?.id;
-    const ids = [...referenceIds(tx, taskId, goalId), ...tx.operationIds()];
+    const ids = task.operationId ? [...tx.goalWorkIds(), ...tx.attemptAndAgentIds()] : [...referenceIds(tx, taskId, goalId), ...tx.operationIds()];
     for (const { author, committer, message } of result.commits) {
       if (!matches(author) || !matches(committer)) { status = "invalid-commit-identity"; break; }
       if (mentionsInternalReference(message, ids)) { status = "invalid-commit-message"; break; }
@@ -225,19 +236,7 @@ export function copyCommitFinished(tx: Tx, id: string, result: CopyCommitResult,
     const { id: workRepositoryId, branch } = work;
     const github = work.deliveryKind === "github";
     if (commit === base && (github || tx.latestBranchDelivery(workRepositoryId))) finishWithoutNewCommit(tx, goal, workRepositoryId, options);
-    else if (github) {
-      const previous = tx.latestPush(workRepositoryId);
-      if (previous?.result?.status !== "remote-branch-changed") {
-        // A queued revision runs only after its predecessor has been recorded as pushed.
-        tx.requestGit({ kind: "push-branch", id: options.newId(), workRepositoryId, repository, branch, commit,
-          lastPushed: previous?.request.commit ?? null, after: previous?.request.id ?? null });
-        tx.requestReturnToDraft(workRepositoryId);
-      }
-    } else {
-      // A late retry of the previous commit would move the branch back.
-      tx.supersedeBranchDelivery(workRepositoryId);
-      tx.requestGit({ kind: "deliver-branch", id: options.newId(), workRepositoryId, repository, gitDir, branch, commit });
-    }
+    else requestDelivery(tx, { workRepositoryId, repository, branch, gitDir, commit, github }, options);
   }
   return ok(undefined);
 }
@@ -256,14 +255,15 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
     tx.appendEvent({ kind: "branch-pushed", workRepositoryId, at });
     const baseBranch = tx.workRepositoryById(workRepositoryId)?.baseBranch;
     const goal = tx.goalForRepository(workRepositoryId);
-    const body = tx.acceptedSummary(workRepositoryId, commit);
-    if (!goal?.taskId || !baseBranch || body === undefined) throw new Error("Pushed commit has no delivery metadata");
-    const ids = referenceIds(tx, goal.taskId, goal.id);
+    const title = effect.request.pullRequest?.title ?? goal?.title;
+    const body = effect.request.pullRequest?.body ?? tx.acceptedSummary(workRepositoryId, commit);
+    if (!goal || !baseBranch || title === undefined || body === undefined) throw new Error("Pushed commit has no delivery metadata");
+    const ids = goal.taskId ? referenceIds(tx, goal.taskId, goal.id) : [...tx.goalWorkIds(), ...tx.attemptAndAgentIds()];
     // A push requested before pull request delivery was introduced may carry an unchecked summary.
-    const blocked = mentionsInternalReference(goal.title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
+    const blocked = mentionsInternalReference(title, ids) || mentionsInternalReference(body, ids) || body.includes("\0")
       ? { error: "Pull request title or summary contains an internal reference or invalid text" } : undefined;
     tx.requestPullRequest({ kind: "deliver-pull-request", id, workRepositoryId, repository, branch, baseBranch,
-      commit, title: goal.title, body }, at, blocked);
+      commit, title, body }, at, blocked);
     if (blocked) tx.appendEvent({ kind: "pull-request-failed", workRepositoryId, at, ...blocked });
   } else {
     if (result.status === "remote-branch-changed") tx.stopPushes(workRepositoryId, result);
@@ -361,10 +361,10 @@ export function branchDelivered(tx: Tx, id: string, result: BranchDelivery | { e
   const work = tx.workRepositoryById(workRepositoryId);
   tx.finishGit(id, result);
   // Delivery may finish after Chief has already sent the Task back.
-  if (work?.state !== "done") return ok(undefined);
+  if (!currentResult(work, commit)) return ok(undefined);
   // Earlier kernels could make the Goal ready while its delivery was still being retried.
   const goal = tx.goalForRepository(workRepositoryId);
-  if (work.resultCommit !== commit || !goal || goal.state === "accepted") return reject("invalid-message");
+  if (!goal || goal.state === "accepted") return reject("invalid-message");
   localBranchReady(tx, goal, effect.request, options);
   return ok(undefined);
 }

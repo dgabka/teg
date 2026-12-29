@@ -59,7 +59,8 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("no-milestone-round"), Type.Literal("gate-round-running"), Type.Literal("unknown-gate"),
   Type.Literal("gate-not-failed"), Type.Literal("gate-already-waived"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
-  Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
+  Type.Literal("invalid-branch"), Type.Literal("branch-in-use"), Type.Literal("repository-unavailable"),
+  Type.Literal("operation-not-deliverable"), Type.Literal("invalid-deliveries"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
   Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit"), Type.Literal("ci-not-rerunnable"),
   Type.Literal("forge-gate-unavailable"), Type.Literal("forge-gate-waiting"), Type.Literal("forge-gate-pending"),
@@ -118,6 +119,11 @@ export const amendPlan = Type.Object({ operationId: id, planVersion: positiveLim
 ]), { minItems: 1 }) }, exact);
 export const repeatFailedGates = Type.Object({ operationId: id, note: Type.Optional(nonblank) }, exact);
 export const acceptPlan = Type.Object({ operationId: id, planVersion: positiveLimit }, exact);
+export const reportOperationOutcome = Type.Object({
+  operationId: id, planVersion: positiveLimit, summary: nonblank,
+  deliveries: Type.Array(Type.Object({ repository: repositoryFields.address, branch: nonblank, title: nonblank,
+    description: Type.String({ pattern: "\\S", maxLength: 1000 }) }, exact)),
+}, exact);
 export const returnPlan = Type.Object({ operationId: id, planVersion: Type.Optional(positiveLimit), instructions: nonblank }, exact);
 const attachmentName = Type.String({ pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" });
 const operationStarted = Type.Union([
@@ -178,6 +184,24 @@ const rerunStatus = { forgeRerun: Type.Optional(Type.Union([
   Type.Object({ state: Type.Literal("started"), at: Type.Integer(), error: Type.Optional(Type.String()) }, exact),
   Type.Object({ state: Type.Literal("refused"), error: Type.String() }, exact),
 ])) };
+const forgeDeliveryStatus = {
+  push: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
+    state: Type.Union([Type.Literal("pending"), Type.Literal("pushed"), Type.Literal("retrying"), Type.Literal("stopped")]),
+  }, exact)),
+  pullRequest: Type.Optional(Type.Union([
+    Type.Object({ state: Type.Literal("pending") }, exact),
+    Type.Object({ state: Type.Literal("draft"), url: Type.String(),
+      forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])),
+      forgeGateError: Type.Optional(Type.String()), ...rerunStatus,
+    }, exact),
+    Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure, ...rerunStatus }, exact),
+    Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
+    Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
+    Type.Object({ state: Type.Union([Type.Literal("draft"), Type.Literal("ready")]), url: Type.String(), ...waivedGate, ...rerunStatus }, exact),
+    Type.Object({ state: Type.Literal("retrying"), error: Type.String(), ...waivedGate, ...rerunStatus }, exact),
+    Type.Object({ state: Type.Literal("stopped"), error: Type.String() }, exact),
+  ])),
+};
 const baseMessages = {
   statusRequest: Type.Object({ version: Type.Literal(version), kind: Type.Literal("status-request") }, exact),
   createGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("create-goal"),
@@ -193,6 +217,8 @@ const baseMessages = {
   directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
   directorReturnPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("return-plan"), sequence, ...returnPlan.properties }, exact),
   directorAmendPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("amend-plan"), sequence, ...amendPlan.properties }, exact),
+  directorReportOperationOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-operation-outcome"),
+    sequence, ...reportOperationOutcome.properties }, exact),
   directorRepeatFailedGates: Type.Object({ version: Type.Literal(version), kind: Type.Literal("repeat-failed-gates"), sequence,
     ...repeatFailedGates.properties }, exact),
   chiefSendBackTask: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-back-task"),
@@ -221,7 +247,11 @@ const baseMessages = {
       deliveryError: Type.Optional(Type.String()),
     }, exact)),
     operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank),
-      state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering")]),
+      state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering"), Type.Literal("ready")]),
+      repositories: Type.Array(Type.Object({ ...operationOverview.properties.repositories.items.properties, ...forgeDeliveryStatus,
+        localBranch: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
+          checkout: Type.Optional(absolutePath), error: Type.Optional(Type.String()) }, exact)),
+      }, exact)),
       milestones: Type.Optional(Type.Array(milestoneStatus)),
     }, exact))),
     tasks: Type.Array(Type.Object({
@@ -234,22 +264,7 @@ const baseMessages = {
       reportedResult: Type.Union([reportResult, Type.Null()]),
       outcome: Type.Union([reportResult, copyRejection, Type.Null()]),
       failureReason: Type.Optional(attemptFailure),
-      push: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
-        state: Type.Union([Type.Literal("pending"), Type.Literal("pushed"), Type.Literal("retrying"), Type.Literal("stopped")]),
-      }, exact)),
-      pullRequest: Type.Optional(Type.Union([
-        Type.Object({ state: Type.Literal("pending") }, exact),
-        Type.Object({ state: Type.Literal("draft"), url: Type.String(),
-          forgeGate: Type.Optional(Type.Union([Type.Literal("waiting"), Type.Literal("pending"), Type.Literal("passed")])),
-          forgeGateError: Type.Optional(Type.String()), ...rerunStatus,
-        }, exact),
-        Type.Object({ state: Type.Literal("draft"), url: Type.String(), forgeGate: Type.Literal("failed"), forgeGateFailure, ...rerunStatus }, exact),
-        Type.Object({ state: Type.Literal("ready"), url: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
-        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), forgeGate: Type.Optional(Type.Literal("passed")), ...rerunStatus }, exact),
-        Type.Object({ state: Type.Union([Type.Literal("draft"), Type.Literal("ready")]), url: Type.String(), ...waivedGate, ...rerunStatus }, exact),
-        Type.Object({ state: Type.Literal("retrying"), error: Type.String(), ...waivedGate, ...rerunStatus }, exact),
-        Type.Object({ state: Type.Literal("stopped"), error: Type.String() }, exact),
-      ])),
+      ...forgeDeliveryStatus,
     }, exact)),
     agents: Type.Array(Type.Object({
       ...identitySchema.properties, roleKind,
@@ -364,7 +379,7 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
-  messages.directorAmendPlan, messages.directorRepeatFailedGates, messages.reportVerdict,
+  messages.directorAmendPlan, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates, messages.reportVerdict,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
@@ -434,7 +449,7 @@ export function encode(message: object): string {
 export const maxLaunchFrameBytes = 1024 * 1024;
 
 export function agentCommandFrameLimit(kind: Static<typeof agentCommand>["kind"]) {
-  return kind === "submit-plan" ? maxLaunchFrameBytes : maxFrameBytes;
+  return kind === "submit-plan" || kind === "report-operation-outcome" ? maxLaunchFrameBytes : maxFrameBytes;
 }
 
 export function decodeAgentCommand(line: string) {

@@ -19,6 +19,7 @@ type RepositoryUnavailable = { error: "repository-unavailable" };
 
 export interface Git {
   identify(source: string): Promise<{ source: string; repository: string } | RepositoryUnavailable>;
+  checkBranch(request: { repository: string; branch: string }): Promise<"available" | "repository-unavailable" | "branch-in-use">;
   fetchCheckout(request: { source: string; repository: string; branch?: string; gitDir: string; fetchFromAddress?: boolean }):
     Promise<{ baseBranch: string; head: string; identity: GitIdentity } | { error: Exclude<CheckoutError, "missing-start-commit"> }>;
   createWorkspace(request: { path: string; gitDir: string; branch: string; commit: string; identity?: GitIdentity }):
