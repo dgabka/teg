@@ -35,7 +35,7 @@
 - When an `ORCH-<number>` issue defines or informs the work, read it and any relevant linked issues using the [project-local youtrack-cli skill](.agents/skills/youtrack-cli/SKILL.md) or YouTrack MCP. If access is unavailable, ask for the relevant context before proceeding with issue-scoped work. No lookup is needed for non-tracker work.
 - Before implementation, read the applicable rows in `docs/REQUIREMENTS.md`. Check the issue’s Requirements field against its scope, including exclusions. Flag missing mappings; stop on conflicting contracts. Update requirements and tests together for approved contract changes. Report the IDs verified and any gaps.
 - For authorized commits, use [teg-commit](.agents/skills/teg-commit/SKILL.md) instead of the global commit skill. Work directly on `main` without ticket branches or PRs.
-- `/implement ORCH-<number>` authorizes only the assignment and state changes in [Implement and validate](docs/DEVELOPMENT.md#implement-and-validate) for that issue. All other YouTrack writes require explicit authorization.
+- `/implement ORCH-<number>` authorizes changes only to Assignee, State, Implementation model and Reasoning effort as specified in [Implement and validate](docs/DEVELOPMENT.md#implement-and-validate) for that issue. All other YouTrack writes require explicit authorization.
 
 ## Completion reports
 

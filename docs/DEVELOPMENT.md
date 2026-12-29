@@ -15,7 +15,17 @@ Teg runs TypeScript directly on Node 24, with no build step. Use Linux for the f
 
 1. **Check the checkout.** Record `git rev-parse HEAD` and `git status --short --branch --untracked-files=all` before edits or tracker writes. Work directly on `main`, without a ticket branch, push or PR. If off `main` or any staged, unstaged or untracked files exist, stop and report the branch and paths. Do not switch branches, stash or discard changes.
 2. **Confirm scope.** Read the relevant [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md) and [ADRs](adr/). Before writing or moving code, read [CODEBASE.md](CODEBASE.md) for module boundaries and the command-and-effect pattern. For a ticket, check its dependencies, acceptance criteria and requirement mappings.
-3. **Claim the ticket.** For `/implement ORCH-<number>`, verify the authenticated YouTrack account is `Pi_Agent`. If another assignee owns the issue or its state is neither `Open` nor `In Progress`, stop and ask. For an unassigned Open issue, run `youtrack issue command "$issue" 'Assignee Pi_Agent State In Progress'`. Omit any field already set correctly. Quote the whole command, not the state name: braces are search syntax. Read back both fields before editing. Skip tracker steps for unticketed work.
+3. **Claim the ticket.** For `/implement ORCH-<number>`, verify the authenticated YouTrack account is `Pi_Agent`. If another assignee owns the issue or its state is neither `Open` nor `In Progress`, stop and ask. Skip tracker steps for unticketed work.
+
+   Read `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL` from the session doing the implementation, not a planner or reviewer. Use the model ID without the provider prefix. **Add** the model to the existing set; **replace** the reasoning effort with the latest implementation level. If a value is missing or unsupported, leave that field unchanged and report the gap rather than guessing.
+
+   For an unassigned Open issue with both metadata fields to update:
+
+   ```sh
+   youtrack issue command "$issue" "Assignee Pi_Agent State In Progress add Implementation model $PI_MODEL Reasoning effort $PI_REASONING_LEVEL"
+   ```
+
+   Omit unchanged or unavailable clauses. Quote the whole command without braces around state names. Preview the resulting query with `youtrack issue command suggest` and check each parsed command for errors. If no changes are needed, skip the write. Before editing, read back and verify Assignee (`Pi_Agent`), State (`In Progress`), the complete model set and reasoning effort against the expected values.
 4. Implement the smallest verifiable slice within scope and add or update tests as needed. Use a disposable spike to resolve consequential unknowns; escalate conflicts with an approved contract to the maintainer.
 5. Start with the narrowest relevant test, for example `node --test src/adapters/forge-github/ci.test.ts`. Run `npm run typecheck`, `npm run lint` and `npm test` for code changes. Run `npm run test:protocol:bun` when changing the protocol. See [TESTING.md](TESTING.md) for test layers and manual checks.
 6. **Reconcile the checkout.** Before staging, confirm `main` still points to the recorded commit. Repeat the status check, review both staged and unstaged diffs and inspect new files. Account for all changes, including test and tool output. If any change is unexplained, stop and report it rather than assuming it predates the run. Preserve it for review.
