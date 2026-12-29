@@ -55,7 +55,7 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
   Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"), Type.Literal("use-report-verdict"), Type.Literal("plan-not-pending"), Type.Literal("plan-version-mismatch"),
-  Type.Literal("gate-repeat-refused"),
+  Type.Literal("gate-repeat-refused"), Type.Literal("milestone-not-stopped"), Type.Literal("limit-not-increased"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
@@ -130,9 +130,16 @@ const operationOverview = Type.Object({
     startCommit: Type.Union([commitId, Type.Null()]), deliveryKind: Type.Union([Type.Literal("local"), Type.Literal("github")]),
     checkoutError: Type.Optional(checkoutError) }, exact)),
 }, exact);
+export const reviewCycleStopCause = Type.Union([Type.Literal("failed-round"), Type.Literal("open-tasks")]);
+export const reviewCycleStopText = {
+  "failed-round": "Gate verification failed",
+  "open-tasks": "Fix Tasks require another round",
+} as const;
 const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
   state: Type.Union([Type.Literal("pending"), Type.Literal("reached"), Type.Literal("passed")]),
   bases: Type.Optional(Type.Array(Type.Object({ repository: repositoryFields.address, base: commitId }, exact))),
+  reviewCycleStop: Type.Optional(Type.Object({ cause: reviewCycleStopCause, limit: positiveLimit,
+    commits: Type.Array(commitId, { minItems: 1 }) }, exact)),
   round: Type.Optional(Type.Object({ number: positiveLimit,
     state: Type.Union([Type.Literal("running"), Type.Literal("passed"), Type.Literal("failed")]),
     heads: Type.Array(Type.Object({ repository: repositoryFields.address, commit: commitId }, exact)),
@@ -193,6 +200,9 @@ const baseMessages = {
   goalAccepted: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-accepted"), goalId: id }, exact),
   waiveForgeGate: Type.Object({ version: Type.Literal(version), kind: Type.Literal("waive-forge-gate"), goalId: id, commit: commitId }, exact),
   forgeGateWaived: Type.Object({ version: Type.Literal(version), kind: Type.Literal("forge-gate-waived"), goalId: id, commit: commitId }, exact),
+  raiseLimit: Type.Object({ version: Type.Literal(version), kind: Type.Literal("raise-limit"), goalId: id,
+    cycles: positiveLimit, commits: Type.Array(commitId) }, exact),
+  limitRaised: Type.Object({ version: Type.Literal(version), kind: Type.Literal("limit-raised"), goalId: id, cycles: positiveLimit }, exact),
   statusReply: Type.Object({
     version: Type.Literal(version), kind: Type.Literal("status-reply"),
     goals: Type.Array(Type.Object({
@@ -324,7 +334,9 @@ export const messages = {
   }, exact),
 };
 export type GoalsReply = Static<typeof messages.goalsReply>;
-export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal, messages.waiveForgeGate]);
+export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal, messages.waiveForgeGate, messages.raiseLimit]);
+export const raiseLimitResponse = Type.Union([messages.limitRaised, messages.rejection]);
+export type RaiseLimitRequest = Omit<Static<typeof messages.raiseLimit>, "kind" | "version" | "commits"> & { commits: readonly string[] };
 export const waiveForgeGateResponse = Type.Union([messages.forgeGateWaived, messages.rejection]);
 export type WaiveForgeGateRequest = Omit<Static<typeof messages.waiveForgeGate>, "kind" | "version">;
 export const acceptGoalResponse = Type.Union([messages.goalAccepted, messages.rejection]);

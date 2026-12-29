@@ -298,6 +298,76 @@ for (const repeatWithoutFix of [true, false]) test(repeatWithoutFix
   assert.equal(kernel.applyReport(director, { ...repeat, sequence: 6 }).ok, false);
 });
 
+for (const lastRoundPasses of [false, true]) test(lastRoundPasses
+  ? "the last passing round stops for an open fix Task"
+  : "the second failed round stops until the user raises the Limit", t => {
+  const { kernel, record, settings, operationId, directorId, tasks } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("later")] },
+  ], [{ kind: "command", name: "Tests", command: "true", repository: "/source" }]);
+  const director = { agentId: directorId, launchNumber: 1 };
+  const amend = (sequence: number, planVersion: number, changes: Extract<JournalReport, { kind: "amend-plan" }>["changes"]) =>
+    kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence, operationId, planVersion, changes });
+  const repeat = (sequence: number) => kernel.applyReport(director, { version: 1, kind: "repeat-failed-gates", sequence, operationId });
+  const finish = (number: number, exitCode: number) => {
+    const run = kernel.pendingEffects().find(effect => effect.kind === "run-command-gate")!;
+    assert.equal(run.round, number);
+    assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode, tail: "" }).ok);
+  };
+  const operation = () => kernel.status().operations![0];
+  const first = () => operation().milestones![0];
+  const fix = { kind: "add-task", task: planTask("fix"), at: { segment: 1 } } as const;
+  assert.ok(amend(2, 1, [{ kind: "cancel-task", key: "first" }]).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  finish(1, 1);
+  assert.ok(repeat(3).ok);
+  if (lastRoundPasses) assert.ok(amend(4, 2, [fix]).ok);
+  finish(2, lastRoundPasses ? 0 : 1);
+  assert.equal(first().round?.number, 2);
+  assert.equal(first().reviewCycleStop?.cause, lastRoundPasses ? "open-tasks" : "failed-round");
+  const chiefId = kernel.status().agents.find(agent => agent.roleKind === "chief")!.agentId;
+  assert.deepEqual(kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.message.kind === "operation-notice" &&
+    effect.message.text.includes("review-cycle Limit") ? [effect.agentId] : []).sort(), [chiefId, directorId].sort());
+  if (!lastRoundPasses) {
+    assert.equal(repeat(4).ok, false);
+    assert.ok(amend(4, 2, [fix]).ok);
+  }
+  assert.ok(amend(5, 3, [{ kind: "cancel-task", key: "fix" },
+    { ...fix, task: planTask("fix-a") }, { ...fix, task: planTask("fix-b", ["fix-a"]) }]).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(tasks().map(task => task.state), ["cancelled", "pending", "cancelled", "pending", "pending"]);
+  assert.equal(first().round?.number, 2);
+  assert.equal(operation().milestones![1].round, undefined);
+  const commits = first().round!.heads.map(head => head.commit).reverse();
+  const raise = { goalId: operation().goalId, cycles: 3, commits };
+  const restarted = createKernel(record, settings);
+  passStartupProbe(restarted);
+  for (const [input, reason] of [[{ ...raise, commits: commits.slice(1) }, "commit-required"],
+    [{ ...raise, commits: [commits[0], commits[0]] }, "commit-mismatch"],
+    [{ ...raise, cycles: 1 }, "limit-not-increased"], [{ ...raise, cycles: 2 }, "limit-not-increased"]] as const) {
+    assert.deepEqual(restarted.raiseLimit(input), { ok: false, reason });
+  }
+  assert.equal(first().reviewCycleStop?.limit, 2);
+  assert.ok(restarted.raiseLimit(raise).ok);
+  assert.deepEqual(restarted.raiseLimit(raise), { ok: false, reason: "milestone-not-stopped" });
+  assert.ok(restarted.dispatchPlanTasks().ok);
+  const assigned = tasks().find(task => task.planTask!.key === "fix-a")!;
+  assert.equal(assigned.state, "assigned");
+  assert.equal(tasks()[1].state, "pending");
+  assert.ok(restarted.pendingEffects().some(effect => effect.kind === "send-message" && effect.agentId === directorId &&
+    effect.message.kind === "operation-notice" && effect.message.text.includes("raised the review-cycle Limit from 2 to 3")));
+  assert.ok(amend(6, 4, [{ kind: "cancel-task", key: "fix-b" }]).ok);
+  const { identity } = startAssignedAgent(restarted, assigned.agentId!);
+  assert.ok(restarted.reportOutcome(identity, { attemptId: assigned.attemptId!, result: "done", summary: "Checked" }).ok);
+  assert.ok(restarted.dispatchPlanTasks().ok);
+  assert.equal(first().round?.number, 3);
+  if (!lastRoundPasses) finish(3, 0);
+  assert.equal(first().state, "passed");
+  assert.equal(operation().milestones![1].round, undefined);
+  assert.ok(amend(7, 5, [{ kind: "cancel-task", key: "later" }]).ok);
+  assert.ok(restarted.dispatchPlanTasks().ok);
+  assert.equal(operation().milestones![1].round?.number, 1);
+});
+
 test("a command pass cannot satisfy a verdict Gate", t => {
   const { kernel, operationId, directorId } = acceptedPlan(t, [{ tasks: [planTask("first")] }], [
     { kind: "command", name: "Tests", command: "true", repository: "/source" },

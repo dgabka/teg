@@ -5,6 +5,7 @@ import { dispatch } from "./dispatch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
 import { ok, reject } from "./result.ts";
+import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
 import { workspaceSources } from "./task.ts";
 
 export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
@@ -18,6 +19,7 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       return retry ? [retry] : [];
     }));
     for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
+      if (milestone.stopCause) break;
       const round = milestone.state === "reached" ? tx.latestGateRound(operationId, milestone.position) : undefined;
       if (round?.state === "running") {
         const dispatched = dispatchVerdicts(tx, operationId, milestone.position, round, options);
@@ -25,7 +27,11 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
         break;
       }
       const segment = plan.segments[milestone.position - 1].tasks.map(({ key }) => byKey.get(key)!);
-      if (segment.every(task => task.state === "done" || task.state === "cancelled")) {
+      const complete = segment.every(task => task.state === "done" || task.state === "cancelled");
+      // A Record upgraded at a finished round may not have a recorded stop yet.
+      if (round && (round.state === "failed" || !complete) && stopAtReviewCycleLimit(tx, operationId, milestone, round.number,
+        round.state === "failed" ? "failed-round" : "open-tasks", options)) break;
+      if (complete) {
         if (milestone.state === "reached") {
           verifyMilestone(tx, operationId, milestone, options);
           if (tx.currentMilestone(operationId)?.position === milestone.position &&

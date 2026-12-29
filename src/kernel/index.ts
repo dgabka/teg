@@ -1,5 +1,5 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
-import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
+import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, RaiseLimitRequest, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CommandGateResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
@@ -13,6 +13,7 @@ import type { OperationRepositories } from "./commands/operation.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens, retryLaunchLogins, waitingLaunchRetries } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
 import { ok, reject } from "./commands/result.ts";
+import { raiseLimit } from "./commands/review-cycle-limit.ts";
 import { requestSandboxProbe, sandboxProbeFinished } from "./commands/sandbox-probe.ts";
 import { checkoutFinished, createGoal, requestWorkspace, workspaceCreated } from "./commands/task.ts";
 import type { CreateGoal } from "./commands/task.ts";
@@ -127,6 +128,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     createGoal: (input: CreateGoal) => record.transaction(tx => createGoal(tx, input, options)),
     acceptGoal: (input: AcceptGoalRequest) => record.transaction(tx => acceptGoal(tx, input, options)),
     waiveForgeGate: (input: WaiveForgeGateRequest) => record.transaction(tx => waiveForgeGate(tx, input, options)),
+    raiseLimit: (input: RaiseLimitRequest) => record.transaction(tx => raiseLimit(tx, input, options)),
     agentBlockClosed: (agentId: string) => record.transaction(tx => agentBlockClosed(tx, agentId, options)),
     agentDisconnected: (agentId: string) => record.transaction(tx => agentDisconnected(tx, agentId, options)),
     workspaceRemovalFinished: (id: string, result: WorkspaceRemoval) =>

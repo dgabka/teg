@@ -232,7 +232,7 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
   const roles = new Map([["chief", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }],
     ["engineer", { kind: "specialist" as const, env: {} }]]);
   const https = "https://example.test/owner/project";
-  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 1,
     gates: [{ kind: "command" as const, name: "Exact head", command: "first", repository: https },
       { kind: "command" as const, name: "Slow check", command: "second", repository: https, timeoutMs: 200 },
       { kind: "command" as const, name: "Other repository", command: "false", repository: `${https}-other` }] };
@@ -328,6 +328,18 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
     assert.match(stdout, /Command Gate "Exact head": passed/);
     assert.match(stdout, /Command Gate "Slow check": failed \(time limit reached\)/);
     assert.match(stdout, /Command Gate does not apply: "Other repository"/);
+    assert.match(stdout, /Stopped at the review-cycle Limit \(cycles used: 1; Limit: 1\): Gate verification failed/);
+    const { goalId } = started.value;
+    assert.ok(stdout.includes(`teg raise-limit ${goalId} 2 ${first}`));
+    await assert.rejects(cli(paths, "raise-limit", goalId, "2"), { code: 1, stderr: "teg: commit-required\n" });
+    await assert.rejects(cli(paths, "raise-limit", goalId, "2", moved), { code: 1, stderr: "teg: commit-mismatch\n" });
+    assert.match((await cli(paths, "raise-limit", goalId, "2", first)).stdout, /review-cycle Limit raised to 2/);
+    await assert.rejects(cli(paths, "raise-limit", goalId, "3", first), { code: 1, stderr: "teg: milestone-not-stopped\n" });
+    assert.doesNotMatch((await status(paths)).stdout, /Stopped at the review-cycle Limit/);
+    using audit = new DatabaseSync(paths.record, { readOnly: true });
+    const raises = audit.prepare("SELECT operation_id, previous_limit, new_limit, author, at, commits FROM review_cycle_raises").all();
+    assert.deepEqual(raises.map(row => ({ ...row })), [{ operation_id: operationId, previous_limit: 1, new_limit: 2,
+      author: "user", at: clock.now(), commits: JSON.stringify([first]) }]);
   } finally { resumed.destroy(); await restarted.close(); }
 });
 
@@ -494,7 +506,7 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
-  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT\n" });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg raise-limit GOAL CYCLES COMMIT...\n" });
 });
 
 test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {

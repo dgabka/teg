@@ -25,14 +25,14 @@ export function requestTaskNotice(tx: Tx, taskId: string, text: string, options:
   }));
 }
 
-export function requestOperationNotice(tx: Tx, work: { goalId: string; operationId: string }, text: string, options: KernelOptions) {
-  const chief = tx.chief();
+export function requestOperationNotice(tx: Tx, work: { goalId: string; operationId: string }, text: string, options: KernelOptions,
+  agentId = tx.chief()?.agentId ?? null) {
   const message = { version, kind: "operation-notice", id: options.newId(), ...work, text } as const;
   if (Buffer.byteLength(encode(message)) - 1 <= maxFrameBytes) {
-    tx.requestMessage(chief?.agentId ?? null, validate(messages.operationNotice, message));
+    tx.requestMessage(agentId, validate(messages.operationNotice, message));
   } else {
     const file = `operation-notice-${message.id}.txt`;
-    tx.requestMessage(chief?.agentId ?? null, validate(messages.operationNotice, { ...message, file, text: "Read the attached Operation notice." }),
+    tx.requestMessage(agentId, validate(messages.operationNotice, { ...message, file, text: "Read the attached Operation notice." }),
       { name: file, text });
   }
 }

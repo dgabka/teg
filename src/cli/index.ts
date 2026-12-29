@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { acceptGoalResponse, attemptFailureText, createGoalResponse, encode, lines, messages, receive, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
+import { acceptGoalResponse, attemptFailureText, createGoalResponse, encode, lines, messages, raiseLimitResponse, receive, reviewCycleStopText, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -45,6 +45,12 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
         const { round } = milestone;
         if (!round) continue;
         console.log(`      Round ${round.number}: ${round.state} (${round.number} ${round.number === 1 ? "round" : "rounds"} total)`);
+        if (milestone.reviewCycleStop) {
+          const { cause, limit, commits } = milestone.reviewCycleStop;
+          console.log(`      Stopped at the review-cycle Limit (cycles used: ${round.number}; Limit: ${limit}): ${reviewCycleStopText[cause]}.`);
+          const next = Math.max(limit, round.number) + 1;
+          if (Number.isSafeInteger(next)) console.log(`        teg raise-limit ${operation.goalId} ${next} ${commits.join(" ")}`);
+        }
         for (const { repository, commit } of round.heads) console.log(`        Head: ${JSON.stringify(repository)} at ${commit}`);
         for (const gate of round.waitingForVerdicts) console.log(`        Verdict Gate ${JSON.stringify(gate)}: waiting`);
         for (const { gate, result } of round.verdicts ?? []) if (result) {
@@ -141,6 +147,13 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "waive-forge-gate", goalId, commit }, waiveForgeGateResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId}: forge Gate waived for ${reply.commit}`);
+    } else if (command === "raise-limit" && args.length >= 2) {
+      const [goalId, count, ...commits] = args;
+      const cycles = /^[0-9]+$/.test(count) ? Number(count) : NaN;
+      if (!Number.isSafeInteger(cycles) || cycles < 1) throw new Error("CYCLES must be a positive integer");
+      const reply = await request({ version, kind: "raise-limit", goalId, cycles, commits }, raiseLimitResponse);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      console.log(`Goal ${reply.goalId}: review-cycle Limit raised to ${reply.cycles}`);
     } else if (command === "dev-create-task" && (args.length === 4 || args.length === 5)) {
       const [role, address] = args;
       const [branch, instructions] = args.slice(-2);
@@ -154,7 +167,7 @@ if (import.meta.main) {
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT");
+      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg raise-limit GOAL CYCLES COMMIT...");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

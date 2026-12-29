@@ -5,6 +5,7 @@ import type { CommandGateResult, Tx, VerdictResult } from "../../record/index.ts
 import type { KernelOptions } from "./launch.ts";
 import { repositoryKey } from "./operation.ts";
 import { ok, reject } from "./result.ts";
+import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
 
 const defaultTimeoutMs = 30 * 60 * 1000;
 type Milestone = NonNullable<ReturnType<Tx["currentMilestone"]>>;
@@ -16,7 +17,7 @@ export function recordMilestoneBases(tx: Tx, operationId: string, milestone: Mil
 export function verifyMilestone(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions, repeat?: { note?: string }) {
   const { position } = milestone;
   const latest = tx.latestGateRound(operationId, position);
-  if (latest?.state === "running") return;
+  if (milestone.stopCause || latest?.state === "running") return;
   const repositories = tx.operationWorkRepositories(operationId);
   const heads = repositories.map(({ repository, resultCommit }) => ({ repository: repository!, commit: resultCommit! }));
   // Done Tasks cannot move or be edited, so this also detects a fix that produced no commit.
@@ -26,6 +27,8 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     if (latest.state === "passed") tx.passVerifiedMilestone(operationId, position);
     return;
   }
+  if (latest && stopAtReviewCycleLimit(tx, operationId, milestone, latest.number,
+    latest.state === "failed" ? "failed-round" : "open-tasks", options)) return;
   recordMilestoneBases(tx, operationId, milestone);
   const carriedPasses = new Set(unchanged ? latest.carriedPasses : []);
   if (unchanged) {
@@ -67,8 +70,12 @@ export function repeatFailedGates(tx: Tx, directorId: string, { operationId, not
   options: KernelOptions) {
   if (tx.operation(operationId)?.directorId !== directorId) return reject("invalid-message");
   const milestone = tx.currentMilestone(operationId);
-  if (milestone?.state !== "reached" || tx.latestGateRound(operationId, milestone.position)?.state !== "failed") {
+  const round = milestone && tx.latestGateRound(operationId, milestone.position);
+  if (milestone?.state !== "reached" || round?.state !== "failed") {
     return reject("gate-repeat-refused", "The current Milestone has no finished failed round.");
+  }
+  if (milestone.stopCause || round.number >= tx.reviewCycleLimit(operationId)) {
+    return reject("gate-repeat-refused", "The review-cycle Limit has stopped this Milestone.");
   }
   if (hasOpenTasks(tx, operationId, milestone.position)) return reject("gate-repeat-refused", "A fix Task is still open.");
   verifyMilestone(tx, operationId, milestone, options, { note });
@@ -147,7 +154,8 @@ function verdictPassed(result: VerdictResult) {
   return "decision" in result && result.decision === "accept";
 }
 
-function finishGateRound(tx: Tx, operationId: string, { position, name }: Milestone, options: KernelOptions) {
+function finishGateRound(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions) {
+  const { position, name } = milestone;
   const round = tx.latestGateRound(operationId, position)!;
   const verdicts = tx.verdictTasks(operationId, position, round.number);
   if (verdicts.length !== round.verdictGates.length || verdicts.some(verdict => !verdict.evidence) || round.unresolvedRepositories.length) return;
@@ -158,7 +166,9 @@ function finishGateRound(tx: Tx, operationId: string, { position, name }: Milest
   tx.finishGateRound(operationId, position, round.number, passed);
   const { goalId, directorId } = tx.operation(operationId)!;
   tx.appendEvent({ kind: "gate-round-finished", goalId, at: options.clock.now() });
-  if (passed) passVerifiedMilestone(tx, operationId, position);
+  if (!passed || hasOpenTasks(tx, operationId, position)) {
+    stopAtReviewCycleLimit(tx, operationId, milestone, round.number, passed ? "open-tasks" : "failed-round", options);
+  } else passVerifiedMilestone(tx, operationId, position);
   if (passed && !verdicts.length) return;
   const id = options.newId();
   const file = `gate-round-${id}.txt`;
@@ -182,7 +192,7 @@ function finishGateRound(tx: Tx, operationId: string, { position, name }: Milest
 
 function passVerifiedMilestone(tx: Tx, operationId: string, position: number) {
   const round = tx.latestGateRound(operationId, position);
-  if (round?.state !== "passed" || hasOpenTasks(tx, operationId, position)) return;
+  if (round?.state !== "passed") return;
   const repositories = tx.operationWorkRepositories(operationId);
   if (repositories.length === round.heads.length && repositories.every(work =>
     round.heads.some(head => head.repository === work.repository && head.commit === work.resultCommit))) {

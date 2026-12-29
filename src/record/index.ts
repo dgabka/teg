@@ -43,6 +43,7 @@ import { planAmendments } from "./migrations/037-plan-amendments.ts";
 import { commandGates } from "./migrations/038-command-gates.ts";
 import { gateRepeats } from "./migrations/039-gate-repeats.ts";
 import { verdictGates } from "./migrations/040-verdict-gates.ts";
+import { reviewCycleLimits } from "./migrations/041-review-cycle-limits.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -139,6 +140,7 @@ type Goal = { id: string; taskId: string | null; title: string; state: Status["g
 type OperationStatus = NonNullable<Status["operations"]>[number];
 type Milestone = NonNullable<OperationStatus["milestones"]>[number];
 type GateRound = NonNullable<Milestone["round"]>;
+type ReviewCycleStopCause = NonNullable<Milestone["reviewCycleStop"]>["cause"];
 export type CommandGateEffect = { kind: "run-command-gate"; id: string; operationId: string; position: number; round: number;
   gate: string; repository: string; commit: string; command: string; timeoutMs: number };
 export type CommandGateResult = ({ exitCode: number } | { timedOut: true }) & { tail: string };
@@ -291,8 +293,15 @@ export function openRecord(path: string) {
       verdictGates: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[],
       doneTasks: row.done_tasks, carriedPasses: JSON.parse(row.carried_passes) as string[], directorNote: row.director_note };
   }
-  function milestoneRow({ bases, ...row }: { position: number; name: string; state: Milestone["state"]; bases: string | null }) {
-    return { ...row, ...(bases !== null && { bases: JSON.parse(bases) as NonNullable<Milestone["bases"]> }) };
+  const milestoneColumns = "position, name, state, bases, review_cycle_stop AS stopCause";
+  function milestoneRow({ bases, stopCause, ...row }: { position: number; name: string; state: Milestone["state"];
+    bases: string | null; stopCause: ReviewCycleStopCause | null }) {
+    return { ...row, ...(stopCause !== null && { stopCause }),
+      ...(bases !== null && { bases: JSON.parse(bases) as NonNullable<Milestone["bases"]> }) };
+  }
+  function reviewCycleLimit(operationId: string) {
+    return db.prepare(`SELECT COALESCE((SELECT MAX(new_limit) FROM review_cycle_raises WHERE operation_id = o.id),
+      json_extract(o.definition, '$.reviewCycleLimit')) AS cycles FROM operations o WHERE o.id = ?`).get(operationId)!.cycles as number;
   }
   function operationStatuses(): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, ${operationState} AS state,
@@ -302,8 +311,8 @@ export function openRecord(path: string) {
         { non_applicable_gates: string; planVersion: number | null })[])
       .map(({ non_applicable_gates, planVersion, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
         ...(planVersion !== null && { planVersion, milestones: (db.prepare(
-          "SELECT position, name, state, bases FROM milestones WHERE operation_id = ? ORDER BY position")
-          .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(milestone => {
+          `SELECT ${milestoneColumns} FROM milestones WHERE operation_id = ? ORDER BY position`)
+          .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(({ stopCause, ...milestone }) => {
           const latest = latestGateRound(row.id, milestone.position);
           if (!latest) return milestone;
           const { doneTasks: _, directorNote: _note, carriedPasses, verdictGates, ...round } = latest;
@@ -314,7 +323,8 @@ export function openRecord(path: string) {
             const { tail: _, ...result } = evidence.result;
             return { gate, repository, commit, evidence: { at: evidence.at, result } };
           });
-          return { ...milestone, round: { ...round, runs,
+          return { ...milestone, ...(stopCause && { reviewCycleStop: { cause: stopCause, limit: reviewCycleLimit(row.id),
+            commits: operationWorkRepositories(row.id).map(work => work.resultCommit!) } }), round: { ...round, runs,
             waitingForVerdicts: verdictGates.filter(gate => !verdicts.some(verdict => verdict.gate === gate && verdict.result)),
             ...(verdicts.length > 0 && { verdicts }), ...(carriedPasses.length > 0 && { carriedPasses }) } };
         }) }),
@@ -603,8 +613,22 @@ export function openRecord(path: string) {
     runningOperations() {
       return db.prepare("SELECT id FROM operations WHERE state = 'running' ORDER BY rowid").all().map(row => row.id as string);
     },
+    operationIdForGoal(goalId: string) {
+      return db.prepare("SELECT id FROM operations WHERE goal_id = ?").get(goalId)?.id as string | undefined;
+    },
+    reviewCycleLimit,
+    stopForReviewCycleLimit(operationId: string, position: number, cause: ReviewCycleStopCause) {
+      return db.prepare(`UPDATE milestones SET review_cycle_stop = ? WHERE operation_id = ? AND position = ?
+        AND state = 'reached' AND review_cycle_stop IS NULL`).run(cause, operationId, position).changes === 1;
+    },
+    recordReviewCycleRaise(operationId: string, position: number, raise: { previous: number; cycles: number; at: number; commits: string[] }) {
+      db.prepare(`INSERT INTO review_cycle_raises (operation_id, position, previous_limit, new_limit, author, at, commits)
+        VALUES (?, ?, ?, ?, 'user', ?, ?)`)
+        .run(operationId, position, raise.previous, raise.cycles, raise.at, JSON.stringify(raise.commits));
+      db.prepare("UPDATE milestones SET review_cycle_stop = NULL WHERE operation_id = ? AND position = ?").run(operationId, position);
+    },
     currentMilestone(operationId: string) {
-      const row = db.prepare("SELECT position, name, state, bases FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1")
+      const row = db.prepare(`SELECT ${milestoneColumns} FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1`)
         .get(operationId) as Parameters<typeof milestoneRow>[0] | undefined;
       if (row) return milestoneRow(row);
     },
@@ -997,7 +1021,8 @@ export function openRecord(path: string) {
       }
       if (typeof version === "number" && version >= 0 && version <= 38) db.exec(gateRepeats);
       if (typeof version === "number" && version >= 0 && version <= 39) db.exec(verdictGates);
-      else if (version !== 40) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 40) db.exec(reviewCycleLimits);
+      else if (version !== 41) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
