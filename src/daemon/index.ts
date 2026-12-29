@@ -228,6 +228,13 @@ function listenForUser(path: string, kernel: Kernel,
       if (result.ok) void runEffects().catch(crash);
       return;
     }
+    if (command.kind === "waive-milestone-gate") {
+      const result = kernel.waiveMilestoneGate(command);
+      if (socket.writable) socket.end(encode(result.ok ? { version, kind: "milestone-gate-waived", ...result.value }
+        : { version, kind: "reject", reason: result.reason }));
+      if (result.ok) void runEffects().catch(crash);
+      return;
+    }
     if (command.kind === "raise-limit") {
       const result = kernel.raiseLimit(command);
       if (socket.writable) socket.end(encode(result.ok ? { version, kind: "limit-raised", ...result.value }

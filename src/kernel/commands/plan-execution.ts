@@ -19,7 +19,13 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       return retry ? [retry] : [];
     }));
     for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
-      if (milestone.stopCause) break;
+      if (milestone.stopCause) {
+        if (milestone.stopCause === "open-tasks") {
+          verifyMilestone(tx, operationId, milestone, options);
+          if (tx.currentMilestone(operationId)?.position !== milestone.position) continue;
+        }
+        break;
+      }
       const round = milestone.state === "reached" ? tx.latestGateRound(operationId, milestone.position) : undefined;
       if (round?.state === "running") {
         const dispatched = dispatchVerdicts(tx, operationId, milestone.position, round, options);

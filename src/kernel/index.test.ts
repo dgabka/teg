@@ -35,12 +35,12 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
 
 function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalReport, { kind: "submit-plan" }>["segments"],
   gates: NonNullable<KernelOptions["operationDefinitions"]>[number]["gates"] = [], path?: string,
-  library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout, instructions = "Prepare a Plan") {
+  library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout, instructions = "Prepare a Plan", reviewCycleLimit = 2) {
   const { record, roles, options } = setup(t, [], false, undefined, undefined, path);
   roles.set("lead", { kind: "chief", env: {} });
   roles.set("director", { kind: "director", env: {} });
   roles.set("planner", { kind: "specialist", env: {} });
-  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2, gates };
+  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit, gates };
   const settings = { ...options, newId: randomUUID, operationDefinitions: [definition],
     workspaceDirectory: (repo: string, agentId: string) => `/workspaces${repo}/${agentId}` };
   const kernel = createKernel(record, settings);
@@ -165,7 +165,7 @@ test("a segment with only a cancelled Task still reaches its Gate", t => {
   assert.deepEqual(notices(), ['Milestone "First": all Tasks done or cancelled; waiting for Gates.']);
 });
 
-test("a command Gate requires exact evidence and a fix invalidates all Gate passes", t => {
+for (const repository of ["/source", "/another"]) test(`a fix in ${repository} invalidates Gate passes and waivers`, t => {
   const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [
     { milestone: "First", tasks: [planTask("unused")] }, { tasks: [planTask("later")] },
   ], [{ kind: "command", name: "Tests", command: "true" }, { kind: "command", name: "Lint", command: "true", repository: "/another" }]);
@@ -192,11 +192,14 @@ test("a command Gate requires exact evidence and a fix invalidates all Gate pass
   assert.equal(notice.attachments?.[1].text, "a failed test");
   assert.ok(kernel.dispatchPlanTasks().ok);
   assert.equal(tasks()[1].state, "pending");
-  const status = () => kernel.status().operations![0].milestones![0];
+  const operation = () => kernel.status().operations![0];
+  const status = () => operation().milestones![0];
   assert.equal(status().round?.state, "failed");
   const bases = status().bases;
   assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 3,
-    operationId, planVersion: 2, changes: [{ kind: "add-task", task: planTask("fix", [], "/source"), at: { segment: 1 } }] }).ok);
+    operationId, planVersion: 2, changes: [{ kind: "add-task", task: planTask("fix", [], repository), at: { segment: 1 } }] }).ok);
+  assert.ok(kernel.waiveMilestoneGate({ goalId: operation().goalId, gate: "Tests", commits: [first.commit, second.commit] }).ok);
+  assert.equal(status().state, "reached");
   assert.ok(kernel.dispatchPlanTasks().ok);
   const fix = tasks()[2];
   const { identity } = startAssignedAgent(kernel, fix.agentId!);
@@ -206,9 +209,9 @@ test("a command Gate requires exact evidence and a fix invalidates all Gate pass
   assert.ok(kernel.dispatchPlanTasks().ok);
   assert.equal(tasks()[1].state, "pending");
   const newRuns = kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
-  assert.deepEqual(newRuns.map(run => [run.round, run.gate, run.repository, run.commit]), [
-    [2, "Tests", "/source", commit], [2, "Tests", "/another", second.commit], [2, "Lint", "/another", lint.commit],
-  ]);
+  assert.deepEqual(newRuns.map(run => [run.round, run.gate, run.repository, run.commit]), runs.map(run =>
+    [2, run.gate, run.repository, run.repository === repository ? commit : run.commit]));
+  assert.equal(status().round?.waivers, undefined);
   for (const run of newRuns) assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: 0, tail: "" }).ok);
   assert.equal(status().state, "passed");
   assert.deepEqual(status().bases, bases);
@@ -259,6 +262,7 @@ for (const repeatWithoutFix of [true, false]) test(repeatWithoutFix
   : "a fix Task without a new commit repeats only failed Gates", t => {
   const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("unused")] }], [
     { kind: "command", name: "Tests", command: "true" }, { kind: "command", name: "Lint", command: "true" },
+    { kind: "command", name: "Style", command: "false" },
   ]);
   const director = { agentId: directorId, launchNumber: 1 };
   const repeat = { version: 1, kind: "repeat-failed-gates", sequence: 2, operationId, note: "Check for a flaky test" } as const;
@@ -270,8 +274,10 @@ for (const repeatWithoutFix of [true, false]) test(repeatWithoutFix
   assert.equal(kernel.applyReport(director, { ...repeat, sequence: 3 }).ok, false);
   const runs = () => kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
   for (const run of runs()) assert.ok(kernel.commandGateFinished(run.id, run.commit, {
-    exitCode: run.gate === "Tests" && run.repository === "/source" ? 1 : 0, tail: "",
+    exitCode: run.gate === "Style" || (run.gate === "Tests" && run.repository === "/source") ? 1 : 0, tail: "",
   }).ok);
+  const [{ goalId, milestones }] = kernel.status().operations!;
+  assert.ok(kernel.waiveMilestoneGate({ goalId, gate: "Style", commits: milestones![0].round!.heads.map(head => head.commit) }).ok);
   assert.ok(amend(3, 2, [{ kind: "add-task", task: planTask("fix"), at: { segment: 1 } }]).ok);
   assert.equal(tasks()[1].state, "pending");
   assert.equal(kernel.applyReport(director, { ...repeat, sequence: 4 }).ok, false);
@@ -295,6 +301,7 @@ for (const repeatWithoutFix of [true, false]) test(repeatWithoutFix
   assert.equal(operation.state, "delivering");
   assert.equal(operation.milestones![0].round?.number, 2);
   assert.deepEqual(operation.milestones![0].round?.carriedPasses, ["Lint"]);
+  assert.deepEqual(operation.milestones![0].round?.waivers?.map(waiver => waiver.gate), ["Style"]);
   assert.equal(kernel.applyReport(director, { ...repeat, sequence: 6 }).ok, false);
 });
 
@@ -366,6 +373,70 @@ for (const lastRoundPasses of [false, true]) test(lastRoundPasses
   assert.ok(amend(7, 5, [{ kind: "cancel-task", key: "later" }]).ok);
   assert.ok(restarted.dispatchPlanTasks().ok);
   assert.equal(operation().milestones![1].round?.number, 1);
+});
+
+for (const withVerdict of [true, false]) test(`two waivers pass a stopped Milestone (${withVerdict ? "rejected verdict" : "missing verdict"})`, t => {
+  const { kernel, record, operationId, directorId, tasks } = acceptedPlan(t, [
+    { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("later")] },
+  ], [{ kind: "command", name: "Tests", command: "false" }, { kind: "command", name: "Lint", command: "true" },
+    { kind: "verdict", name: "Review", role: "engineer", instructions: "Review" }], undefined, undefined, undefined, 1);
+  const director = { agentId: directorId, launchNumber: 1 };
+  assert.ok(kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence: 2, operationId, planVersion: 1,
+    changes: [{ kind: "cancel-task", key: "first" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const operation = () => kernel.status().operations![0];
+  const milestone = () => operation().milestones![0];
+  const commits = milestone().round!.heads.map(head => head.commit).reverse();
+  const input = { goalId: operation().goalId, gate: "Tests", commits };
+  const snapshot = () => ({ status: kernel.status(), events: record.events(), effects: kernel.pendingEffects() });
+  const rejects = (reason: string, command: typeof input = input) => {
+    const before = snapshot();
+    assert.deepEqual(kernel.waiveMilestoneGate(command), { ok: false, reason });
+    assert.deepEqual(snapshot(), before);
+  };
+  rejects("gate-round-running");
+  for (const run of kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate")) {
+    assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: run.gate === "Tests" && run.repository === "/source" ? 1 : 0, tail: "" }).ok);
+  }
+  const review = kernel.status().tasks.find(task => task.role === "engineer" && task.state === "assigned")!;
+  const { identity } = startAssignedAgent(kernel, review.agentId!);
+  if (withVerdict) {
+    assert.ok(kernel.applyReport(identity, { version: 1, kind: "report-verdict", sequence: 1, attemptId: review.attemptId!,
+      decision: "reject", findings: "Needs a fix" }).ok);
+  } else {
+    assert.ok(kernel.reportOutcome(identity, { attemptId: review.attemptId!, result: "blocked", summary: "Could not review" }).ok);
+  }
+  assert.equal(milestone().reviewCycleStop?.cause, "failed-round");
+  rejects("commit-required", { ...input, commits: commits.slice(1) });
+  rejects("commit-mismatch", { ...input, commits: [commits[0], commits[0]] });
+  rejects("unknown-gate", { ...input, gate: "Unknown" });
+  rejects("gate-not-failed", { ...input, gate: "Lint" });
+  assert.ok(kernel.waiveMilestoneGate(input).ok);
+  rejects("gate-already-waived");
+  assert.equal(milestone().state, "reached");
+  assert.deepEqual(milestone().round?.waivers?.map(({ gate, author }) => ({ gate, author })), [{ gate: "Tests", author: "user" }]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].state, "pending");
+  if (!withVerdict) {
+    assert.ok(kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence: 3, operationId, planVersion: 2,
+      changes: [{ kind: "add-task", task: planTask("fix"), at: { segment: 1 } }] }).ok);
+  }
+  assert.ok(kernel.waiveMilestoneGate({ ...input, gate: "Review" }).ok);
+  if (!withVerdict) {
+    assert.equal(milestone().state, "reached");
+    assert.equal(milestone().reviewCycleStop?.cause, "open-tasks");
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    assert.equal(tasks()[2].state, "pending");
+    assert.ok(kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence: 4, operationId, planVersion: 3,
+      changes: [{ kind: "cancel-task", key: "fix" }] }).ok);
+    assert.ok(kernel.dispatchPlanTasks().ok);
+  }
+  assert.equal(milestone().state, "passed");
+  assert.equal(milestone().reviewCycleStop, undefined);
+  assert.ok(kernel.pendingEffects().some(effect => effect.kind === "send-message" && effect.agentId === directorId &&
+    effect.message.kind === "operation-notice" && effect.message.text.includes("Milestone") && effect.message.text.includes("passed")));
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.equal(tasks()[1].state, "ready");
 });
 
 test("a command pass cannot satisfy a verdict Gate", t => {

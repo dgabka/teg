@@ -340,6 +340,16 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
     const raises = audit.prepare("SELECT operation_id, previous_limit, new_limit, author, at, commits FROM review_cycle_raises").all();
     assert.deepEqual(raises.map(row => ({ ...row })), [{ operation_id: operationId, previous_limit: 1, new_limit: 2,
       author: "user", at: clock.now(), commits: JSON.stringify([first]) }]);
+    const waiverCommand = `teg waive ${goalId} ${first} --gate 'Slow check'`;
+    assert.ok(stdout.includes(waiverCommand));
+    await assert.rejects(cli(paths, "waive", goalId, "--gate", "Slow check"), { code: 1, stderr: "teg: commit-required\n" });
+    await assert.rejects(cli(paths, "waive", goalId, moved, "--gate", "Slow check"), { code: 1, stderr: "teg: commit-mismatch\n" });
+    assert.match((await cli(paths, "waive", goalId, first, "--gate", "Slow check")).stdout, /Gate "Slow check" waived/);
+    const waived = (await status(paths)).stdout;
+    assert.ok(waived.includes(`Gate "Slow check": waived by user at ${new Date(clock.now()).toISOString()} for these heads`));
+    assert.doesNotMatch(waived, /"Slow check": failed/);
+    assert.ok(!waived.includes(waiverCommand));
+    assert.match(waived, /Round 1: passed/);
   } finally { resumed.destroy(); await restarted.close(); }
 });
 
@@ -506,7 +516,7 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
-  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg raise-limit GOAL CYCLES COMMIT...\n" });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...\n" });
 });
 
 test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {

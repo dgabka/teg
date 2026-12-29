@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
-  AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, ReportVerdict, SandboxProbeResult, Status,
+  AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, MilestoneGateWaiver, ReportOutcome, ReportVerdict, SandboxProbeResult, Status,
   Notice, OperationDefinition, OperationMessage, OperationStarted, Plan, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
@@ -44,6 +44,7 @@ import { commandGates } from "./migrations/038-command-gates.ts";
 import { gateRepeats } from "./migrations/039-gate-repeats.ts";
 import { verdictGates } from "./migrations/040-verdict-gates.ts";
 import { reviewCycleLimits } from "./migrations/041-review-cycle-limits.ts";
+import { milestoneGateWaivers } from "./migrations/042-milestone-gate-waivers.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -284,6 +285,11 @@ export function openRecord(path: string) {
     return (db.prepare(`SELECT ${verdictColumns} FROM verdict_tasks WHERE operation_id = ? AND position = ? AND round = ? ORDER BY rowid`)
       .all(operationId, position, round) as Parameters<typeof verdictRow>[0][]).map(verdictRow);
   }
+  function gateWaivers(operationId: string, position: number, heads: GateRound["heads"]) {
+    return db.prepare(`SELECT gate, author, at FROM milestone_gate_waivers
+      WHERE operation_id = ? AND position = ? AND heads = ? ORDER BY rowid`)
+      .all(operationId, position, JSON.stringify(heads)) as MilestoneGateWaiver[];
+  }
   function latestGateRound(operationId: string, position: number) {
     const row = db.prepare(`SELECT number, state, heads, waiting_for_verdicts, unresolved_repositories, done_tasks, carried_passes, director_note
       FROM gate_rounds WHERE operation_id = ? AND position = ? ORDER BY number DESC LIMIT 1`).get(operationId, position) as
@@ -316,6 +322,7 @@ export function openRecord(path: string) {
           const latest = latestGateRound(row.id, milestone.position);
           if (!latest) return milestone;
           const { doneTasks: _, directorNote: _note, carriedPasses, verdictGates, ...round } = latest;
+          const waivers = gateWaivers(row.id, milestone.position, round.heads);
           const verdicts = verdictTasks(row.id, milestone.position, round.number).map(({ taskId, gate, evidence }) => ({ taskId, gate,
             ...(evidence && { result: "decision" in evidence.result ? evidence.result.decision : "failed" as const }) }));
           const runs = gateRuns(row.id, milestone.position, round.number).map(({ request: { gate, repository, commit }, evidence }) => {
@@ -326,7 +333,8 @@ export function openRecord(path: string) {
           return { ...milestone, ...(stopCause && { reviewCycleStop: { cause: stopCause, limit: reviewCycleLimit(row.id),
             commits: operationWorkRepositories(row.id).map(work => work.resultCommit!) } }), round: { ...round, runs,
             waitingForVerdicts: verdictGates.filter(gate => !verdicts.some(verdict => verdict.gate === gate && verdict.result)),
-            ...(verdicts.length > 0 && { verdicts }), ...(carriedPasses.length > 0 && { carriedPasses }) } };
+            ...(verdicts.length > 0 && { verdicts }), ...(carriedPasses.length > 0 && { carriedPasses }),
+            ...(waivers.length > 0 && { waivers }) } };
         }) }),
         repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
           w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
@@ -649,7 +657,15 @@ export function openRecord(path: string) {
       db.prepare("UPDATE milestones SET bases = ? WHERE operation_id = ? AND position = ? AND bases IS NULL")
         .run(JSON.stringify(bases), operationId, position);
     },
-    latestGateRound, gateRuns, verdictTasks,
+    latestGateRound, gateRuns, verdictTasks, gateWaivers,
+    recordGateWaiver(operationId: string, position: number, heads: GateRound["heads"], gate: string, at: number) {
+      db.prepare(`INSERT INTO milestone_gate_waivers (operation_id, position, heads, gate, author, at)
+        VALUES (?, ?, ?, ?, 'user', ?)`).run(operationId, position, JSON.stringify(heads), gate, at);
+    },
+    reviewCycleStopAfterWaiving(operationId: string, position: number) {
+      db.prepare(`UPDATE milestones SET review_cycle_stop = 'open-tasks'
+        WHERE operation_id = ? AND position = ? AND review_cycle_stop = 'failed-round'`).run(operationId, position);
+    },
     verdictTask(taskId: string) {
       const row = db.prepare(`SELECT ${verdictColumns} FROM verdict_tasks WHERE task_id = ?`).get(taskId) as Parameters<typeof verdictRow>[0] | undefined;
       if (row) return verdictRow(row);
@@ -700,7 +716,7 @@ export function openRecord(path: string) {
         .run(passed ? "passed" : "failed", operationId, position, number);
     },
     passVerifiedMilestone(operationId: string, position: number) {
-      db.prepare("UPDATE milestones SET state = 'passed' WHERE operation_id = ? AND position = ? AND state = 'reached'")
+      db.prepare("UPDATE milestones SET state = 'passed', review_cycle_stop = NULL WHERE operation_id = ? AND position = ? AND state = 'reached'")
         .run(operationId, position);
     },
     planTasks(operationId: string) {
@@ -1022,7 +1038,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 38) db.exec(gateRepeats);
       if (typeof version === "number" && version >= 0 && version <= 39) db.exec(verdictGates);
       if (typeof version === "number" && version >= 0 && version <= 40) db.exec(reviewCycleLimits);
-      else if (version !== 41) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 41) db.exec(milestoneGateWaivers);
+      else if (version !== 42) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");

@@ -1,9 +1,9 @@
 import { maxFrameBytes, version } from "../protocol/index.ts";
-import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, RaiseLimitRequest, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest } from "../protocol/index.ts";
+import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, RaiseLimitRequest, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest, WaiveMilestoneGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CommandGateResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
 import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
-import { commandGateFinished } from "./commands/command-gate.ts";
+import { commandGateFinished, waiveMilestoneGate } from "./commands/command-gate.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
@@ -128,6 +128,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     createGoal: (input: CreateGoal) => record.transaction(tx => createGoal(tx, input, options)),
     acceptGoal: (input: AcceptGoalRequest) => record.transaction(tx => acceptGoal(tx, input, options)),
     waiveForgeGate: (input: WaiveForgeGateRequest) => record.transaction(tx => waiveForgeGate(tx, input, options)),
+    waiveMilestoneGate: (input: WaiveMilestoneGateRequest) => record.transaction(tx => waiveMilestoneGate(tx, input, options)),
     raiseLimit: (input: RaiseLimitRequest) => record.transaction(tx => raiseLimit(tx, input, options)),
     agentBlockClosed: (agentId: string) => record.transaction(tx => agentBlockClosed(tx, agentId, options)),
     agentDisconnected: (agentId: string) => record.transaction(tx => agentDisconnected(tx, agentId, options)),

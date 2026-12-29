@@ -34,6 +34,7 @@ test("launch specifications distinguish a single Workspace from multiple Workspa
 for (const command of [
   { version, kind: "accept-goal", goalId: "goal-1" },
   { version, kind: "waive-forge-gate", goalId: "goal-1", commit: "1".repeat(40) },
+  { version, kind: "waive-milestone-gate", goalId: "goal-1", gate: "Tests", commits: ["1".repeat(40), "2".repeat(40)] },
   { version, kind: "raise-limit", goalId: "goal-1", cycles: 3, commits: ["1".repeat(40)] },
 ]) test(`${command.kind} is a user command, not an Agent command`, () => {
   assert.deepEqual(decode(userCommand, JSON.stringify(command)), command);

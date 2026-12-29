@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { resolve } from "node:path";
 import type { Static, TSchema } from "@sinclair/typebox";
 import { tegPaths } from "../paths.ts";
-import { acceptGoalResponse, attemptFailureText, createGoalResponse, encode, lines, messages, raiseLimitResponse, receive, reviewCycleStopText, statusResponse, validate, version, waiveForgeGateResponse } from "../protocol/index.ts";
+import { acceptGoalResponse, attemptFailureText, createGoalResponse, encode, lines, messages, raiseLimitResponse, receive, reviewCycleStopText, statusResponse, validate, version, waiveForgeGateResponse, waiveMilestoneGateResponse } from "../protocol/index.ts";
 import type { Status } from "../protocol/index.ts";
 
 async function request<T extends TSchema>(command: object, schema: T, limit?: number): Promise<Static<T>> {
@@ -52,17 +52,32 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
           if (Number.isSafeInteger(next)) console.log(`        teg raise-limit ${operation.goalId} ${next} ${commits.join(" ")}`);
         }
         for (const { repository, commit } of round.heads) console.log(`        Head: ${JSON.stringify(repository)} at ${commit}`);
+        const waived = new Set(round.waivers?.map(({ gate }) => gate));
+        const failed = new Set<string>();
+        for (const { gate, author, at } of round.waivers ?? []) {
+          console.log(`        Gate ${JSON.stringify(gate)}: waived by ${author} at ${new Date(at).toISOString()} for these heads`);
+        }
         for (const gate of round.waitingForVerdicts) console.log(`        Verdict Gate ${JSON.stringify(gate)}: waiting`);
-        for (const { gate, result } of round.verdicts ?? []) if (result) {
+        for (const { gate, result } of round.verdicts ?? []) if (result && !waived.has(gate)) {
+          if (result !== "accept") failed.add(gate);
           console.log(`        Verdict Gate ${JSON.stringify(gate)}: ${result === "accept" ? "passed" : "failed"}`);
         }
         for (const gate of round.unresolvedRepositories) console.log(`        Command Gate ${JSON.stringify(gate)}: repository identity unavailable`);
         for (const gate of round.carriedPasses ?? []) console.log(`        Gate ${JSON.stringify(gate)}: passed at these heads in an earlier round`);
         for (const { gate, repository, commit, evidence } of round.runs) {
+          if (waived.has(gate)) continue;
           const result = evidence?.result;
+          if (result && ("timedOut" in result || result.exitCode !== 0)) failed.add(gate);
           const outcome = !result ? "pending" : "timedOut" in result ? "failed (time limit reached)"
             : result.exitCode === 0 ? "passed" : `failed (exit code ${result.exitCode})`;
           console.log(`        Command Gate ${JSON.stringify(gate)}: ${outcome} | ${JSON.stringify(repository)} at ${commit}`);
+        }
+        if (milestone.state === "reached" && round.state === "failed") {
+          const commits = round.heads.map(head => head.commit).join(" ");
+          for (const gate of failed) {
+            const quoted = "'" + gate.replaceAll("'", "'\\''") + "'";
+            console.log(`        teg waive ${operation.goalId} ${commits} --gate ${quoted}`);
+          }
         }
       }
     }
@@ -142,6 +157,12 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "accept-goal", goalId, commit }, acceptGoalResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} accepted`);
+    } else if (command === "waive" && args.length >= 3 && args.at(-2) === "--gate") {
+      const [goalId, ...commits] = args.slice(0, -2);
+      const gate = args.at(-1)!;
+      const reply = await request({ version, kind: "waive-milestone-gate", goalId, gate, commits }, waiveMilestoneGateResponse);
+      if (reply.kind === "reject") throw new Error(reply.reason);
+      console.log(`Goal ${reply.goalId}: Gate ${JSON.stringify(reply.gate)} waived for ${reply.commits.join(" ")}`);
     } else if (command === "waive" && args.length === 2) {
       const [goalId, commit] = args;
       const reply = await request({ version, kind: "waive-forge-gate", goalId, commit }, waiveForgeGateResponse);
@@ -167,7 +188,7 @@ if (import.meta.main) {
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg raise-limit GOAL CYCLES COMMIT...");
+      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

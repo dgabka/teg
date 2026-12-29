@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { messages, validate, version } from "../../protocol/index.ts";
-import type { JournalReport, ReportVerdict } from "../../protocol/index.ts";
+import type { JournalReport, ReportVerdict, WaiveMilestoneGateRequest } from "../../protocol/index.ts";
 import type { CommandGateResult, Tx, VerdictResult } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
+import { requestOperationNotice } from "./notice.ts";
 import { repositoryKey } from "./operation.ts";
 import { ok, reject } from "./result.ts";
 import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
@@ -17,12 +18,19 @@ export function recordMilestoneBases(tx: Tx, operationId: string, milestone: Mil
 export function verifyMilestone(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions, repeat?: { note?: string }) {
   const { position } = milestone;
   const latest = tx.latestGateRound(operationId, position);
-  if (milestone.stopCause || latest?.state === "running") return;
+  if (latest?.state === "running") return;
   const repositories = tx.operationWorkRepositories(operationId);
-  const heads = repositories.map(({ repository, resultCommit }) => ({ repository: repository!, commit: resultCommit! }));
+  const heads = repositoryHeads(repositories);
+  const unchanged = latest && isDeepStrictEqual(latest.heads, heads);
+  const waivers = tx.gateWaivers(operationId, position, heads);
+  // A waiver still holds if the open Tasks are cancelled or finish without changing the heads.
+  if (unchanged && latest.state === "passed" && waivers.length) {
+    passVerifiedMilestone(tx, operationId, milestone, options);
+    return;
+  }
+  if (milestone.stopCause) return;
   // Done Tasks cannot move or be edited, so this also detects a fix that produced no commit.
   const doneTasks = segmentTasks(tx, operationId, position).filter(task => task.state === "done").length;
-  const unchanged = latest && isDeepStrictEqual(latest.heads, heads);
   if (unchanged && latest.doneTasks === doneTasks && !repeat) {
     if (latest.state === "passed") tx.passVerifiedMilestone(operationId, position);
     return;
@@ -40,7 +48,8 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     }
   }
   const { definition, nonApplicableGates, gateRepositories, goalId } = tx.operation(operationId)!;
-  const gates = definition.gates.filter(gate => !carriedPasses.has(gate.name));
+  const waived = new Set(waivers.map(waiver => waiver.gate));
+  const gates = definition.gates.filter(gate => !carriedPasses.has(gate.name) && !waived.has(gate.name));
   const verdicts = gates.filter(gate => gate.kind === "verdict").map(gate => gate.name);
   const targets = gates.flatMap(gate => {
     if (gate.kind !== "command" || nonApplicableGates.includes(gate.name)) return [];
@@ -64,6 +73,41 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     }
   }
   finishGateRound(tx, operationId, milestone, options);
+}
+
+export function waiveMilestoneGate(tx: Tx, { goalId, gate, commits }: WaiveMilestoneGateRequest, options: KernelOptions) {
+  if (!tx.goalById(goalId)) return reject("unknown-goal");
+  const operationId = tx.operationIdForGoal(goalId);
+  if (!operationId) return reject("no-milestone-round");
+  const milestone = tx.currentMilestone(operationId);
+  if (milestone?.state !== "reached") return reject("no-milestone-round");
+  const { position } = milestone;
+  const round = tx.latestGateRound(operationId, position);
+  if (!round) return reject("no-milestone-round");
+  if (round.state === "running") return reject("gate-round-running");
+  const operation = tx.operation(operationId)!;
+  if (!operation.definition.gates.some(candidate => candidate.name === gate)) return reject("unknown-gate");
+  const heads = repositoryHeads(tx.operationWorkRepositories(operationId));
+  const expected = heads.map(head => head.commit);
+  if (commits.length < expected.length) return reject("commit-required");
+  if (!isDeepStrictEqual([...commits].sort(), [...expected].sort()) || !isDeepStrictEqual(round.heads, heads)) return reject("commit-mismatch");
+  const waived = new Set(tx.gateWaivers(operationId, position, heads).map(waiver => waiver.gate));
+  if (waived.has(gate)) return reject("gate-already-waived");
+  if (round.state !== "failed") return reject("gate-not-failed");
+  const failed = new Set([
+    ...tx.gateRuns(operationId, position, round.number).filter(run => run.evidence && !commandPassed(run)).map(run => run.request.gate),
+    ...tx.verdictTasks(operationId, position, round.number).filter(verdict => verdict.evidence && !verdictPassed(verdict.evidence.result))
+      .map(verdict => verdict.gate),
+  ]);
+  if (!failed.has(gate)) return reject("gate-not-failed");
+  tx.recordGateWaiver(operationId, position, heads, gate, options.clock.now());
+  waived.add(gate);
+  if ([...failed].every(name => waived.has(name))) {
+    tx.finishGateRound(operationId, position, round.number, true);
+    if (hasOpenTasks(tx, operationId, position)) tx.reviewCycleStopAfterWaiving(operationId, position);
+    else passVerifiedMilestone(tx, operationId, milestone, options);
+  }
+  return ok({ goalId, gate, commits: expected });
 }
 
 export function repeatFailedGates(tx: Tx, directorId: string, { operationId, note }: Extract<JournalReport, { kind: "repeat-failed-gates" }>,
@@ -168,7 +212,7 @@ function finishGateRound(tx: Tx, operationId: string, milestone: Milestone, opti
   tx.appendEvent({ kind: "gate-round-finished", goalId, at: options.clock.now() });
   if (!passed || hasOpenTasks(tx, operationId, position)) {
     stopAtReviewCycleLimit(tx, operationId, milestone, round.number, passed ? "open-tasks" : "failed-round", options);
-  } else passVerifiedMilestone(tx, operationId, position);
+  } else passVerifiedMilestone(tx, operationId, milestone, options);
   if (passed && !verdicts.length) return;
   const id = options.newId();
   const file = `gate-round-${id}.txt`;
@@ -190,13 +234,18 @@ function finishGateRound(tx: Tx, operationId: string, milestone: Milestone, opti
     ...findings, ""].join("\n") }, ...outputs.map(({ name, text }) => ({ name, text }))]);
 }
 
-function passVerifiedMilestone(tx: Tx, operationId: string, position: number) {
+function repositoryHeads(repositories: ReturnType<Tx["operationWorkRepositories"]>) {
+  return repositories.map(({ repository, resultCommit }) => ({ repository: repository!, commit: resultCommit! }));
+}
+
+function passVerifiedMilestone(tx: Tx, operationId: string, { position, name }: Milestone, options: KernelOptions) {
   const round = tx.latestGateRound(operationId, position);
-  if (round?.state !== "passed") return;
-  const repositories = tx.operationWorkRepositories(operationId);
-  if (repositories.length === round.heads.length && repositories.every(work =>
-    round.heads.some(head => head.repository === work.repository && head.commit === work.resultCommit))) {
-    tx.passVerifiedMilestone(operationId, position);
+  if (round?.state !== "passed" || hasOpenTasks(tx, operationId, position) ||
+    !isDeepStrictEqual(round.heads, repositoryHeads(tx.operationWorkRepositories(operationId)))) return;
+  tx.passVerifiedMilestone(operationId, position);
+  if (tx.gateWaivers(operationId, position, round.heads).length) {
+    const { directorId, goalId } = tx.operation(operationId)!;
+    requestOperationNotice(tx, { operationId, goalId }, `Milestone ${JSON.stringify(name)} passed with user-waived Gates.`, options, directorId);
   }
 }
 
