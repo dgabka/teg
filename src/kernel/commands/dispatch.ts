@@ -11,7 +11,9 @@ import { planWorkspace, workspaceSources } from "./task.ts";
 
 export function dispatch(tx: Tx, taskId: string, connected: readonly string[], options: KernelOptions, plan?: { stoppedAgentId?: string }) {
   const task = tx.task(taskId);
-  if (task?.state !== "ready" || !!task.planTask !== !!plan) return reject("invalid-message");
+  if (task?.state !== "ready") return reject("invalid-message");
+  const verdict = tx.verdictTask(taskId);
+  if (!!(task.planTask || verdict) !== !!plan) return reject("invalid-message");
   const previous = task.attemptId ? tx.attempt(task.attemptId)! : undefined;
   const original = previous && tx.agent(previous.agentId);
   const failure = standingForgeFailure(tx, taskId);
@@ -51,9 +53,9 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   const target = task.planTask && tx.taskWorkRepository(task)?.checkout;
   const repositoryBrief = !plan ? "" : target ? `\n\nRepository this Task changes: ${JSON.stringify(target.repository)}. Commit only in its Workspace.`
     : "\n\nThis Task changes no repository. Do not commit.";
-  const instructions = (task.planning
+  const instructions = (verdict ? task.instructions : task.planning
     ? `${task.instructions}\n\nPrepare the Operation's Plan and submit it with submit_plan. Staffing: ${JSON.stringify(tx.operation(task.operationId!)!.definition.staffing)}. Leave nothing uncommitted or untracked in any Workspace.`
-    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, ${plan ? "Operation, " : ""}Task, attempt, or Agent ID in commit messages.`) + repositoryBrief + workspaceBrief +
+    : `${task.instructions}\n\nYour commits are intended for publication. Do not mention Teg or any Goal, ${plan ? "Operation, " : ""}Task, attempt, or Agent ID in commit messages.`) + (verdict ? "" : repositoryBrief) + workspaceBrief +
     (plan ? "\nLeave nothing uncommitted or untracked in any Workspace." : "") +
     (returnedPlan ? `\n\nReturned Plan version ${returnedPlan.version}:\n${JSON.stringify(returnedPlan.plan, null, 2)}` : "");
   const base = validate(messages.taskMessage, { version, kind: "task-message", id: options.newId(), taskId,
@@ -64,7 +66,7 @@ export function dispatch(tx: Tx, taskId: string, connected: readonly string[], o
   if (oversized && !task.operationId) return reject("invalid-message");
   tx.assignTask(attempt);
   if (oversized || returnedPlan) {
-    const name = task.planning ? "planning-task.txt" : "task.txt";
+    const name = verdict ? `verdict-${attempt.id}.txt` : task.planning ? "planning-task.txt" : "task.txt";
     tx.requestMessage(agentId, { ...message, instructions: `Read the Task instructions at ${join(spec.agentDir, name)}.` },
       { name, text: instructions });
   } else tx.requestMessage(agentId, message, files);

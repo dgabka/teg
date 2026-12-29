@@ -6,7 +6,7 @@ import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, 
 import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { amendPlan } from "./amend-plan.ts";
-import { repeatFailedGates } from "./command-gate.ts";
+import { finishVerdictTask, recordVerdict, repeatFailedGates } from "./command-gate.ts";
 import { currentDelivery, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -30,7 +30,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
   if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
-    : input.kind === "report-outcome" || input.kind === "submit-plan" ? "specialist"
+    : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"
       : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ||
         input.kind === "amend-plan" || input.kind === "repeat-failed-gates" ? "director" : "chief");
   if (!caller.ok) return caller;
@@ -76,6 +76,11 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
+  if (input.kind === "report-verdict") {
+    const result = recordVerdict(tx, agentId, input, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
+    return result;
+  }
   const { version: _, kind: _kind, sequence: _sequence, ...outcome } = input;
   const result = recordOutcome(tx, agentId, outcome, options);
   if (result.ok) tx.recordAppliedReport(agentId, input);
@@ -101,6 +106,16 @@ function recordOutcome(tx: Tx, agentId: string, { attemptId, ...report }: Report
     ? ok(undefined) : reject("already-reported");
   if (task.state !== "assigned") return reject("invalid-message");
   if (task.planning && result === "done") return reject("use-submit-plan");
+  const verdict = tx.verdictTask(task.id);
+  if (verdict) {
+    if (commit !== undefined) return reject("invalid-message");
+    if (result === "done") return reject("use-report-verdict");
+    tx.setReported(attemptId, report);
+    tx.finishOutcome(attemptId, result);
+    tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at: options.clock.now() });
+    finishVerdictTask(tx, verdict, { reason: `${result === "blocked" ? "Blocked" : "Failed"}: ${report.summary}` }, options);
+    return ok(undefined);
+  }
   const work = tx.taskWorkRepository(task);
   if (commit !== undefined && (!work?.checkout || !work.resultCommit)) return reject("invalid-message");
   if (result === "done" && work?.deliveryKind === "github") {

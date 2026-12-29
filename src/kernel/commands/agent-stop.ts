@@ -1,6 +1,7 @@
 import { attemptFailureText } from "../../protocol/index.ts";
 import type { JournalReport, LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
+import { finishVerdictTask } from "./command-gate.ts";
 import { launch } from "./launch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -20,9 +21,13 @@ export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<
     if (attempt && tx.acknowledgedTaskMessage(agentId, attempt.id)) {
       const reason = report.error ? (report.contextFull ? "context-full" : "run-error") : "stopped-without-report";
       tx.failUnreportedAttempt(attempt.id, reason);
-      tx.finishTask(attempt.taskId, "failed");
       tx.appendEvent({ kind: "attempt-failed", agentId, taskId: attempt.taskId, error: reason, at });
-      requestTaskNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
+      const verdict = tx.verdictTask(attempt.taskId);
+      if (verdict) finishVerdictTask(tx, verdict, { reason: attemptFailureText[reason] }, options);
+      else {
+        tx.finishTask(attempt.taskId, "failed");
+        requestTaskNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
+      }
       // Record the stop before dispatch can reuse this now-idle Agent.
       requestIdleStops(tx, options, agentId);
     }

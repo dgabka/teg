@@ -54,7 +54,7 @@ export const modelCombination = Type.Object({
 const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Literal("launch-mismatch"),
   Type.Literal("sandbox-probe-failed"), Type.Literal("model-login-failed"),
   Type.Literal("not-current-attempt"), Type.Literal("already-reported"),
-  Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"), Type.Literal("plan-not-pending"), Type.Literal("plan-version-mismatch"),
+  Type.Literal("invalid-plan"), Type.Literal("use-submit-plan"), Type.Literal("use-report-verdict"), Type.Literal("plan-not-pending"), Type.Literal("plan-version-mismatch"),
   Type.Literal("gate-repeat-refused"),
   Type.Literal("invalid-title"), Type.Literal("pull-request-summary-mentions-teg-or-id"),
   Type.Literal("invalid-branch"), Type.Literal("branch-in-use"),
@@ -72,6 +72,10 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
   keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
 const nonblank = Type.String({ pattern: "\\S" });
+const verdictDecision = Type.Union([Type.Literal("accept"), Type.Literal("reject")]);
+export const reportVerdict = Type.Object({ attemptId: id, decision: verdictDecision,
+  findings: Type.String({ pattern: "\\S", maxLength: 2000 }) }, exact);
+export type ReportVerdict = Static<typeof reportVerdict>;
 const positiveLimit = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 export const verdictGateSummary = Type.Object({ kind: Type.Literal("verdict"), name: nonblank, role: id }, exact);
 const commandGateSummary = Type.Object({ kind: Type.Literal("command"), name: nonblank,
@@ -133,6 +137,8 @@ const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
     state: Type.Union([Type.Literal("running"), Type.Literal("passed"), Type.Literal("failed")]),
     heads: Type.Array(Type.Object({ repository: repositoryFields.address, commit: commitId }, exact)),
     waitingForVerdicts: Type.Array(nonblank),
+    verdicts: Type.Optional(Type.Array(Type.Object({ gate: nonblank, taskId: id,
+      result: Type.Optional(Type.Union([verdictDecision, Type.Literal("failed")])) }, exact))),
     unresolvedRepositories: Type.Array(nonblank),
     carriedPasses: Type.Optional(Type.Array(nonblank)),
     runs: Type.Array(Type.Object({ gate: nonblank, repository: repositoryFields.address, commit: commitId,
@@ -282,6 +288,7 @@ const baseMessages = {
   reportOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-outcome"),
     sequence, ...reportOutcome.properties }, exact),
   submitPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("submit-plan"), sequence, ...submitPlan.properties }, exact),
+  reportVerdict: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-verdict"), sequence, ...reportVerdict.properties }, exact),
   agentSettled: Type.Object({ ...launch("agent-settled"), sequence, lastMessageId: Type.Union([id, Type.Null()]),
     error: Type.Boolean(), contextFull: Type.Optional(Type.Literal(true)) }, exact),
   reportReceipt: Type.Union([
@@ -333,7 +340,7 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
-  messages.directorAmendPlan, messages.directorRepeatFailedGates,
+  messages.directorAmendPlan, messages.directorRepeatFailedGates, messages.reportVerdict,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

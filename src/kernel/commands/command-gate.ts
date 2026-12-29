@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { messages, validate, version } from "../../protocol/index.ts";
-import type { JournalReport } from "../../protocol/index.ts";
-import type { CommandGateResult, Tx } from "../../record/index.ts";
+import type { JournalReport, ReportVerdict } from "../../protocol/index.ts";
+import type { CommandGateResult, Tx, VerdictResult } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { repositoryKey } from "./operation.ts";
 import { ok, reject } from "./result.ts";
@@ -32,6 +32,9 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     const runs = tx.gateRuns(operationId, position, latest.number);
     const failed = new Set(runs.filter(run => !commandPassed(run)).map(run => run.request.gate));
     for (const { request: { gate } } of runs) if (!failed.has(gate)) carriedPasses.add(gate);
+    for (const { gate, evidence } of tx.verdictTasks(operationId, position, latest.number)) {
+      if (evidence && verdictPassed(evidence.result)) carriedPasses.add(gate);
+    }
   }
   const { definition, nonApplicableGates, gateRepositories, goalId } = tx.operation(operationId)!;
   const gates = definition.gates.filter(gate => !carriedPasses.has(gate.name));
@@ -50,6 +53,7 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
   const round = tx.startGateRound(operationId, position, { heads, verdicts, unresolved, doneTasks,
     carriedPasses: [...carriedPasses], directorNote: repeat?.note });
   tx.appendEvent({ kind: "gate-round-started", goalId, at: options.clock.now() });
+  ensureVerdictTasks(tx, operationId, position, options);
   for (const { gate, heads } of targets) {
     for (const { repository, commit } of heads) {
       tx.requestCommandGate({ kind: "run-command-gate", id: options.newId(), operationId, position, round, gate: gate.name,
@@ -87,19 +91,75 @@ export function commandGateFinished(tx: Tx, id: string, commit: string, result: 
   return ok(undefined);
 }
 
+export function ensureVerdictTasks(tx: Tx, operationId: string, position: number, options: KernelOptions) {
+  const round = tx.latestGateRound(operationId, position)!;
+  const existing = new Set(tx.verdictTasks(operationId, position, round.number).map(task => task.gate));
+  for (const name of round.verdictGates) {
+    if (existing.has(name)) continue;
+    const { definition, instructions: request, goalId } = tx.operation(operationId)!;
+    const gate = definition.gates.find(gate => gate.name === name);
+    if (gate?.kind !== "verdict") throw new Error("Missing verdict Gate in the Operation definition");
+    const bases = tx.currentMilestone(operationId)!.bases!;
+    const ranges = round.heads.map(({ repository, commit }) => {
+      const base = bases.find(base => base.repository === repository)?.base;
+      if (!base) throw new Error("Verdict Gate has no Milestone base for a repository");
+      return `${JSON.stringify(repository)}: ${base}..${commit}`;
+    });
+    const instructions = `Verdict Gate ${JSON.stringify(name)}, round ${round.number}. Examine every range below. Do not commit. ` +
+      `Use report_verdict to accept or reject with findings, or report_task_outcome if blocked or failed.\n\n` +
+      `Gate instructions:\n${gate.instructions}\n\nGoal request (${JSON.stringify(tx.goalById(goalId)!.title)}):\n${request}\n\n` +
+      `Milestone ranges (base..head):\n${ranges.join("\n")}` +
+      (round.directorNote ? `\n\nDirector's note:\n${round.directorNote}` : "");
+    const taskId = options.newId();
+    tx.insertTask({ id: taskId, operationId, role: gate.role, state: "ready", instructions });
+    tx.insertVerdictTask(taskId, operationId, position, round.number, name);
+    tx.appendEvent({ kind: "task-created", taskId, at: options.clock.now() });
+  }
+}
+
+export function recordVerdict(tx: Tx, agentId: string, { attemptId, decision, findings }: ReportVerdict, options: KernelOptions) {
+  const attempt = tx.attempt(attemptId);
+  const task = attempt && tx.task(attempt.taskId);
+  if (attempt?.agentId !== agentId || task?.attemptId !== attemptId) return reject("not-current-attempt");
+  const verdict = tx.verdictTask(task.id);
+  if (!verdict || tx.stopPhase(agentId) || tx.milestoneContributor(verdict.operationId, verdict.position, agentId)) return reject("invalid-message");
+  if (verdict.evidence) return reject("already-reported");
+  if (task.state !== "assigned") return reject("not-current-attempt");
+  tx.finishOutcome(attemptId, "done");
+  tx.appendEvent({ kind: "outcome-reported", taskId: task.id, agentId, at: options.clock.now() });
+  finishVerdictTask(tx, verdict, { decision, findings }, options);
+  return ok(undefined);
+}
+
+export function finishVerdictTask(tx: Tx, { taskId, operationId, position, round }: NonNullable<ReturnType<Tx["verdictTask"]>>,
+  result: VerdictResult, options: KernelOptions) {
+  const milestone = tx.currentMilestone(operationId);
+  const current = tx.latestGateRound(operationId, position);
+  if (milestone?.position !== position || current?.number !== round || current.state !== "running") {
+    throw new Error("Verdict attempt does not belong to the running round");
+  }
+  tx.finishTask(taskId, "reason" in result ? "failed" : "done");
+  tx.finishVerdictTask(taskId, result, options.clock.now());
+  finishGateRound(tx, operationId, milestone, options);
+}
+
+function verdictPassed(result: VerdictResult) {
+  return "decision" in result && result.decision === "accept";
+}
+
 function finishGateRound(tx: Tx, operationId: string, { position, name }: Milestone, options: KernelOptions) {
   const round = tx.latestGateRound(operationId, position)!;
-  if (round.waitingForVerdicts.length || round.unresolvedRepositories.length) return;
+  const verdicts = tx.verdictTasks(operationId, position, round.number);
+  if (verdicts.length !== round.verdictGates.length || verdicts.some(verdict => !verdict.evidence) || round.unresolvedRepositories.length) return;
   const runs = tx.gateRuns(operationId, position, round.number);
   if (runs.some(run => !run.evidence)) return;
   const failures = runs.filter(run => !commandPassed(run));
-  tx.finishGateRound(operationId, position, round.number, !failures.length);
+  const passed = !failures.length && verdicts.every(verdict => verdictPassed(verdict.evidence!.result));
+  tx.finishGateRound(operationId, position, round.number, passed);
   const { goalId, directorId } = tx.operation(operationId)!;
   tx.appendEvent({ kind: "gate-round-finished", goalId, at: options.clock.now() });
-  if (!failures.length) {
-    passVerifiedMilestone(tx, operationId, position);
-    return;
-  }
+  if (passed) passVerifiedMilestone(tx, operationId, position);
+  if (passed && !verdicts.length) return;
   const id = options.newId();
   const file = `gate-round-${id}.txt`;
   const outputs = failures.map(({ request, evidence }, index) => {
@@ -108,11 +168,16 @@ function finishGateRound(tx: Tx, operationId: string, { position, name }: Milest
     const reason = "exitCode" in result ? `exit code ${result.exitCode}` : "time limit reached";
     return { name, text: result.tail, description: `${JSON.stringify(request.gate)} in ${JSON.stringify(request.repository)} at ${request.commit}: ${reason}. Output: ${name}` };
   });
+  const findings = verdicts.map(({ gate, evidence }) => {
+    const result = evidence!.result;
+    return `Verdict Gate ${JSON.stringify(gate)}: ${"reason" in result ? `failed\n${result.reason}` : `${result.decision}\n${result.findings}`}`;
+  });
   tx.requestMessage(directorId, validate(messages.operationNotice, {
     version, kind: "operation-notice", id, goalId, operationId, file,
-    text: "Command Gate verification failed. Read the attached round report and output files.",
-  }), [{ name: file, text: `Milestone ${JSON.stringify(name)}, round ${round.number}\n${outputs.map(output => output.description).join("\n")}\n` },
-    ...outputs.map(({ name, text }) => ({ name, text }))]);
+    text: verdicts.length ? `Gate verification ${passed ? "passed" : "failed"}. Read the attached round report.`
+      : "Command Gate verification failed. Read the attached round report and output files.",
+  }), [{ name: file, text: [`Milestone ${JSON.stringify(name)}, round ${round.number}`, ...outputs.map(output => output.description),
+    ...findings, ""].join("\n") }, ...outputs.map(({ name, text }) => ({ name, text }))]);
 }
 
 function passVerifiedMilestone(tx: Tx, operationId: string, position: number) {

@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
-  AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, SandboxProbeResult, Status,
+  AttemptFailure, CheckoutError, CIResultRef, CopyRejection, ForgeGateFailure, ForgeGateWaiver, JournalReport, LaunchIdentity, LaunchSpec, ReportOutcome, ReportVerdict, SandboxProbeResult, Status,
   Notice, OperationDefinition, OperationMessage, OperationStarted, Plan, TaskMessage, TaskState,
 } from "../protocol/index.ts";
 import { initial } from "./migrations/001-initial.ts";
@@ -42,6 +42,7 @@ import { planExecution } from "./migrations/036-plan-execution.ts";
 import { planAmendments } from "./migrations/037-plan-amendments.ts";
 import { commandGates } from "./migrations/038-command-gates.ts";
 import { gateRepeats } from "./migrations/039-gate-repeats.ts";
+import { verdictGates } from "./migrations/040-verdict-gates.ts";
 
 export type ModelProvider = "openai-codex" | "github-copilot";
 export type ModelTokenResult = { expires: number } | { error: string };
@@ -142,6 +143,9 @@ export type CommandGateEffect = { kind: "run-command-gate"; id: string; operatio
   gate: string; repository: string; commit: string; command: string; timeoutMs: number };
 export type CommandGateResult = ({ exitCode: number } | { timedOut: true }) & { tail: string };
 type CommandGateEvidence = { at: number; result: CommandGateResult };
+export type VerdictResult = Omit<ReportVerdict, "attemptId"> | { reason: string };
+type VerdictTask = { taskId: string; operationId: string; position: number; round: number; gate: string;
+  evidence: { at: number; result: VerdictResult } | null };
 type Operation = Pick<OperationStatus, "id" | "goalId" | "directorId" | "state" | "nonApplicableGates"> & {
   definition: OperationDefinition; instructions: string; gateRepositories: Record<string, string>;
 };
@@ -271,13 +275,20 @@ export function openRecord(path: string) {
     return (db.prepare(`SELECT request, evidence FROM command_gate_effects WHERE operation_id = ? AND position = ? AND round = ? ORDER BY rowid`)
       .all(operationId, position, number) as { request: string; evidence: string | null }[]).map(gateEffectRow);
   }
+  const verdictColumns = "task_id AS taskId, operation_id AS operationId, position, round, gate, evidence";
+  const verdictRow = ({ evidence, ...row }: Omit<VerdictTask, "evidence"> & { evidence: string | null }): VerdictTask =>
+    ({ ...row, evidence: evidence === null ? null : JSON.parse(evidence) as VerdictTask["evidence"] });
+  function verdictTasks(operationId: string, position: number, round: number) {
+    return (db.prepare(`SELECT ${verdictColumns} FROM verdict_tasks WHERE operation_id = ? AND position = ? AND round = ? ORDER BY rowid`)
+      .all(operationId, position, round) as Parameters<typeof verdictRow>[0][]).map(verdictRow);
+  }
   function latestGateRound(operationId: string, position: number) {
     const row = db.prepare(`SELECT number, state, heads, waiting_for_verdicts, unresolved_repositories, done_tasks, carried_passes, director_note
       FROM gate_rounds WHERE operation_id = ? AND position = ? ORDER BY number DESC LIMIT 1`).get(operationId, position) as
       { number: number; state: GateRound["state"]; heads: string; waiting_for_verdicts: string; unresolved_repositories: string;
         done_tasks: number; carried_passes: string; director_note: string | null } | undefined;
     if (row) return { number: row.number, state: row.state, heads: JSON.parse(row.heads) as GateRound["heads"],
-      waitingForVerdicts: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[],
+      verdictGates: JSON.parse(row.waiting_for_verdicts) as string[], unresolvedRepositories: JSON.parse(row.unresolved_repositories) as string[],
       doneTasks: row.done_tasks, carriedPasses: JSON.parse(row.carried_passes) as string[], directorNote: row.director_note };
   }
   function milestoneRow({ bases, ...row }: { position: number; name: string; state: Milestone["state"]; bases: string | null }) {
@@ -295,13 +306,17 @@ export function openRecord(path: string) {
           .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(milestone => {
           const latest = latestGateRound(row.id, milestone.position);
           if (!latest) return milestone;
-          const { doneTasks: _, directorNote: _note, carriedPasses, ...round } = latest;
+          const { doneTasks: _, directorNote: _note, carriedPasses, verdictGates, ...round } = latest;
+          const verdicts = verdictTasks(row.id, milestone.position, round.number).map(({ taskId, gate, evidence }) => ({ taskId, gate,
+            ...(evidence && { result: "decision" in evidence.result ? evidence.result.decision : "failed" as const }) }));
           const runs = gateRuns(row.id, milestone.position, round.number).map(({ request: { gate, repository, commit }, evidence }) => {
             if (!evidence) return { gate, repository, commit };
             const { tail: _, ...result } = evidence.result;
             return { gate, repository, commit, evidence: { at: evidence.at, result } };
           });
-          return { ...milestone, round: { ...round, runs, ...(carriedPasses.length > 0 && { carriedPasses }) } };
+          return { ...milestone, round: { ...round, runs,
+            waitingForVerdicts: verdictGates.filter(gate => !verdicts.some(verdict => verdict.gate === gate && verdict.result)),
+            ...(verdicts.length > 0 && { verdicts }), ...(carriedPasses.length > 0 && { carriedPasses }) } };
         }) }),
         repositories: (db.prepare(`SELECT w.address, w.base_branch AS baseBranch, w.start_commit AS startCommit,
           w.delivery_kind AS deliveryKind, e.error AS checkoutError FROM work_repositories w
@@ -610,7 +625,31 @@ export function openRecord(path: string) {
       db.prepare("UPDATE milestones SET bases = ? WHERE operation_id = ? AND position = ? AND bases IS NULL")
         .run(JSON.stringify(bases), operationId, position);
     },
-    latestGateRound, gateRuns,
+    latestGateRound, gateRuns, verdictTasks,
+    verdictTask(taskId: string) {
+      const row = db.prepare(`SELECT ${verdictColumns} FROM verdict_tasks WHERE task_id = ?`).get(taskId) as Parameters<typeof verdictRow>[0] | undefined;
+      if (row) return verdictRow(row);
+    },
+    insertVerdictTask(taskId: string, operationId: string, position: number, round: number, gate: string) {
+      db.prepare("INSERT INTO verdict_tasks (task_id, operation_id, position, round, gate) VALUES (?, ?, ?, ?, ?)")
+        .run(taskId, operationId, position, round, gate);
+    },
+    finishVerdictTask(taskId: string, result: VerdictResult, at: number) {
+      db.prepare("UPDATE verdict_tasks SET evidence = ? WHERE task_id = ?").run(JSON.stringify({ result, at }), taskId);
+    },
+    earlierVerdictAgents(operationId: string, gate: string) {
+      return (db.prepare(`SELECT a.agent_id AS agentId FROM verdict_tasks v JOIN attempts a ON a.task_id = v.task_id
+        WHERE v.operation_id = ? AND v.gate = ? AND v.evidence IS NOT NULL GROUP BY a.agent_id ORDER BY MAX(v.rowid) DESC`)
+        .all(operationId, gate) as { agentId: string }[]).map(({ agentId }) => agentId);
+    },
+    milestoneContributor(operationId: string, position: number, agentId: string) {
+      // Accepted copies extend the result monotonically; normal Tasks and fixes in this segment are exactly the range.
+      return !!db.prepare(`SELECT 1 FROM git_effects e JOIN tasks t ON e.task_id = t.id
+        JOIN attempts a ON a.id = json_extract(e.request, '$.attemptId')
+        WHERE t.operation_id = ? AND t.milestone_position = ? AND a.agent_id = ?
+          AND json_extract(e.request, '$.kind') = 'copy-commit' AND json_extract(e.result, '$.status') = 'accepted'
+          AND json_extract(e.request, '$.base') <> json_extract(e.request, '$.commit')`).get(operationId, position, agentId);
+    },
     startGateRound(operationId: string, position: number, round: {
       heads: GateRound["heads"]; verdicts: string[]; unresolved: string[]; doneTasks: number; carriedPasses: string[]; directorNote?: string;
     }) {
@@ -660,9 +699,9 @@ export function openRecord(path: string) {
       return !!db.prepare(`SELECT 1 FROM git_effects e JOIN tasks t ON e.task_id = t.id
         WHERE t.operation_id = ? AND e.result IS NULL AND json_extract(e.request, '$.kind') = 'move-workspace'`).get(operationId);
     },
-    workspaceMoves(taskId: string, planVersion: number) {
+    workspaceMoves(taskId: string, planVersion?: number) {
       return db.prepare(`SELECT request, result FROM git_effects WHERE task_id = ? AND json_extract(request, '$.kind') = 'move-workspace'
-        AND json_extract(request, '$.planVersion') = ? ORDER BY rowid`).all(taskId, planVersion).map(row => ({ request: JSON.parse(row.request as string) as MoveWorkspaceEffect,
+        AND json_extract(request, '$.planVersion') IS ? ORDER BY rowid`).all(taskId, planVersion ?? null).map(row => ({ request: JSON.parse(row.request as string) as MoveWorkspaceEffect,
         result: row.result === null ? null : JSON.parse(row.result as string) as WorkspaceMove }));
     },
     readyPlanTask(taskId: string) {
@@ -957,7 +996,8 @@ export function openRecord(path: string) {
         if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Record migration violated foreign keys");
       }
       if (typeof version === "number" && version >= 0 && version <= 38) db.exec(gateRepeats);
-      else if (version !== 39) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 39) db.exec(verdictGates);
+      else if (version !== 40) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -1056,7 +1096,8 @@ export function openRecord(path: string) {
           ...(renewalError === null ? {} : { renewalError }) };
       });
     },
-    readyTasks: () => (db.prepare("SELECT id FROM tasks WHERE state = 'ready' AND plan_key IS NULL ORDER BY rowid")
+    readyTasks: () => (db.prepare(`SELECT id FROM tasks WHERE state = 'ready' AND plan_key IS NULL
+      AND NOT EXISTS (SELECT 1 FROM verdict_tasks v WHERE v.task_id = tasks.id) ORDER BY rowid`)
       .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     ciReadPending: (id: string, readAt: number) => db.prepare(`SELECT 1 FROM pull_request_effects

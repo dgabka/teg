@@ -600,12 +600,19 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
   }
 });
 
-for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "dirty" ? "an Engineer that leaves an untracked file is not reused" :
-  scenario === "blocked" ? "the Director amends a blocked Task and the same Conversation completes it" :
-    scenario === "fix" ? "the Director reads a failed command Gate output and adds a fix that passes the Milestone" :
-      "one Engineer completes a two-repository Plan across command Gates in the same Conversation", { timeout: 35_000, skip: linux }, async t => {
+for (const [scenario, name] of [
+  ["clean", "one Engineer completes a two-repository Plan across command Gates in the same Conversation"],
+  ["dirty", "an Engineer that leaves an untracked file is not reused"],
+  ["blocked", "the Director amends a blocked Task and the same Conversation completes it"],
+  ["fix", "the Director reads a failed command Gate output and adds a fix that passes the Milestone"],
+  ["verdict", "a reviewer and QA resume their Conversations and verify a fix in two repositories"],
+  ["verdict-dirty", "QA with an edited Workspace is replaced by an Agent at the exact heads"],
+]) test(name, { timeout: 45_000, skip: linux }, async t => {
   const dirty = scenario === "dirty";
   const needsFix = scenario === "fix";
+  const verdicts = scenario.startsWith("verdict");
+  const dirtyQA = scenario === "verdict-dirty";
+  const addFix = needsFix || verdicts;
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
@@ -616,21 +623,26 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
     return bareRepository(root);
   }));
   const [library, consumer] = repositories;
-  const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit: 2,
-    gates: scenario === "clean" || needsFix ? [{ kind: "command" as const, name: "Shared API", repository: library.source,
-      command: `IFS= read -r line < api.txt && test "$line" = 'shared API' && test ! -e .git || { echo 'Expected shared API'; exit 1; }`,
-      timeoutMs: 8_000 }] : [] };
-  const segments = [{ milestone: "Library", tasks: [{ key: "library", role: "engineer", repository: library.source,
-    instructions: "Write the shared API", dependencies: [] }] }, { tasks: [{ key: "consumer", role: "engineer", repository: consumer.source,
-    instructions: "Use the shared API", dependencies: ["library"] }] }];
+  const qaInstructions = dirtyQA ? "x".repeat(64 * 1024) : "Test the library and consumer";
+  const goalRequest = dirtyQA ? "q".repeat(maxFrameBytes / 2 - 2) : "Plan the library and consumer";
+  const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1, review: 1, qa: 1 }, reviewCycleLimit: 2,
+    gates: verdicts ? [{ kind: "verdict" as const, name: "Review", role: "review", instructions: "Review the shared API" },
+      { kind: "verdict" as const, name: "QA", role: "qa", instructions: qaInstructions }]
+      : scenario === "clean" || needsFix ? [{ kind: "command" as const, name: "Shared API", repository: library.source,
+        command: `IFS= read -r line < api.txt && test "$line" = 'shared API' && test ! -e .git || { echo 'Expected shared API'; exit 1; }`,
+        timeoutMs: 8_000 }] : [] };
+  const firstTask = { key: "library", role: "engineer", repository: library.source, instructions: "Write the shared API", dependencies: [] };
+  const secondTask = { key: "consumer", role: "engineer", repository: consumer.source, instructions: "Use the shared API", dependencies: ["library"] };
+  const segments = verdicts ? [{ tasks: [firstTask, secondTask] }]
+    : [{ milestone: "Library", tasks: [firstTask] }, { tasks: [secondTask] }];
   const prompt = "Start the library and consumer work";
   let modelAssertion: unknown;
-  const endpoint = await startScriptedModel(Array.from({ length: needsFix ? 36 : 24 }, () => (body: string) => {
+  const endpoint = await startScriptedModel(Array.from({ length: verdicts ? 54 : needsFix ? 36 : 24 }, () => (body: string) => {
     const { input } = JSON.parse(body) as { input: { role?: string; type?: string; content?: { text?: string }[]; output?: string }[] };
     const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
     try {
       const last = text(input.at(-1)!);
-      if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: "Plan the library and consumer",
+      if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: goalRequest,
         definition: definition.name, repositories: repositories.map(({ source }) => ({ address: source })) } };
       if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
       if (last.includes('Plan Task "library": Attempt reported blocked')) {
@@ -640,10 +652,18 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
       }
       const lastMessage = input.findLastIndex(entry => entry.role === "user");
       const notice = text(input[lastMessage]);
-      if (notice.includes("Command Gate verification failed")) {
+      if (notice.includes("Gate verification passed")) return "Noted";
+      if (notice.includes("Command Gate verification failed") || notice.includes("Gate verification failed")) {
         const report = /^Attachment in your private directory: (.+)$/m.exec(notice)![1];
         const outputs = input.slice(lastMessage + 1).filter(entry => entry.type === "function_call_output");
         if (!outputs.length) return { tool: "read", args: { path: report } };
+        if (verdicts && outputs.length === 1) {
+          assert.match(outputs[0].output!, /Verdict Gate "Review": reject\s+Library API is broken/);
+          assert.match(outputs[0].output!, /Verdict Gate "QA": accept\s+Both repositories tested/);
+          return { tool: "amend_plan", args: { operationId: /^Operation: (.+)$/m.exec(notice)![1], planVersion: 1,
+            changes: [{ kind: "add-task", at: { segment: 1 }, task: { ...firstTask, key: "fix", instructions: "Fix the shared API" } }] } };
+        }
+        if (verdicts) return "Noted";
         if (outputs.length === 1) {
           assert.match(outputs[0].output!, /Milestone "Library", round 1/);
           const file = /exit code 1\. Output: (.+)/.exec(outputs[0].output!)![1];
@@ -659,10 +679,48 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
       }
       const taskIndex = input.findLastIndex(entry => entry.role === "user" && /^Attempt: /m.test(text(entry)));
       if (taskIndex === -1) return "Noted";
-      const brief = text(input[taskIndex]);
+      let brief = text(input[taskIndex]);
       const attemptId = /^Attempt: (.+)$/m.exec(brief)![1];
       const outputs = input.slice(taskIndex).filter(entry => entry.type === "function_call_output");
+      const attachment = /^Read the Task instructions at (.+)\.$/m.exec(brief)?.[1];
+      if (attachment && dirtyQA) {
+        if (!outputs.length) return { tool: "bash", args: { command: `wc -c < ${JSON.stringify(attachment)}` } };
+        brief = readFileSync(attachment, "utf8");
+        assert.equal(Number(outputs.shift()!.output), Buffer.byteLength(brief));
+        assert.ok(brief.includes(`Gate instructions:\n${qaInstructions}\n\n`));
+        assert.ok(brief.includes(`\n${goalRequest}\n\n`));
+      }
       if (brief.includes("submit_plan")) return outputs.length ? "Planned" : { tool: "submit_plan", args: { attemptId, segments } };
+      if (brief.includes("Use report_verdict")) {
+        const qa = brief.includes('Verdict Gate "QA"');
+        const firstRound = brief.includes(", round 1.");
+        const gate = qa ? "QA" : "Review";
+        const resumed = input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes(`Verdict Gate "${gate}", round 1.`));
+        assert.equal(resumed, !firstRound && !(qa && dirtyQA));
+        const expected = [firstRound ? "broken API" : "shared API", "client API"];
+        if (!outputs.length) {
+          const commands = repositories.map(({ source, first }, index) => {
+            const prefix = `${JSON.stringify(source)}: `;
+            const range = brief.split("\n").find(line => line.startsWith(`${prefix}${first}..`))!;
+            const head = range.slice(prefix.length + first.length + 2);
+            assert.match(head, /^[a-f0-9]{40}$/);
+            const location = brief.split("\n").find(line => line.startsWith(`${prefix}"`))!;
+            const workspace = JSON.parse(location.slice(prefix.length)) as string;
+            return `cd ${JSON.stringify(workspace)}; test "$(git rev-parse HEAD)" = '${head}'; ` +
+              `test -z "$(git status --porcelain)"; test "$(cat api.txt)" = '${expected[index]}'`;
+          });
+          const edit = qa && dirtyQA && firstRound ? "; printf 'QA scratch' > api.txt" : "";
+          return { tool: "bash", args: { command: `set -e; ${commands.join("; ")}${edit}; echo verified` } };
+        }
+        if (outputs.length === 1) {
+          assert.equal(outputs[0].output!.trim(), "verified");
+          const reject = !qa && firstRound;
+          return { tool: "report_verdict", args: { attemptId, decision: reject ? "reject" : "accept",
+            findings: reject ? "Library API is broken" : "Both repositories tested" } };
+        }
+        assert.match(outputs[1].output!, /Verdict recorded/);
+        return "Reported";
+      }
       const second = brief.includes("Use the shared API");
       const retry = brief.includes("Use the API draft");
       const fix = brief.includes("Fix the shared API");
@@ -677,8 +735,8 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
           return { tool: "bash", args: { command: `printf 'shared API\\n' > ${JSON.stringify(join(workspace, "draft.txt"))}` } };
         }
         if (retry) assert.ok(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")));
-        const write = second ? `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
-          : retry ? "mv draft.txt api.txt" : `printf '${needsFix && !fix ? "broken API" : "shared API"}\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
+        const write = second ? verdicts ? "printf 'client API\\n' > api.txt" : `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
+          : retry ? "mv draft.txt api.txt" : `printf '${addFix && !fix ? "broken API" : "shared API"}\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
         return { tool: "bash", args: { command: `set -e; cd ${JSON.stringify(workspace)}; ${write}; git add api.txt; ` +
           `git commit -m 'Add ${second ? "consumer" : "library"} API'; git rev-parse HEAD` } };
       }
@@ -697,11 +755,12 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
   const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
   const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
-    ["planner", { kind: "specialist" as const, env }], ["engineer", { kind: "specialist" as const, env }]]);
+    ["planner", { kind: "specialist" as const, env }], ["engineer", { kind: "specialist" as const, env }],
+    ["review", { kind: "specialist" as const, env }], ["qa", { kind: "specialist" as const, env }]]);
   const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
     host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
   const record = openRecord(paths.record);
-  const deadline = Date.now() + (needsFix ? 29_000 : 22_000);
+  const deadline = Date.now() + (verdicts ? 38_000 : needsFix ? 29_000 : 22_000);
   const tasks = () => record.taskStatuses().filter(task => task.planTask);
   async function waitFor(condition: () => boolean, message: string) {
     while (!condition()) {
@@ -715,13 +774,13 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
     const [chief] = record.agentStatuses();
     await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
     await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
-    await waitFor(() => tasks().length === (needsFix ? 3 : 2) && tasks().every(task => task.state === "done"), "The Engineer did not complete the Plan");
+    await waitFor(() => tasks().length === (addFix ? 3 : 2) && tasks().every(task => task.state === "done"), "The Engineer did not complete the Plan");
     if (modelAssertion) throw modelAssertion;
     const [first, second, fix] = tasks();
     assert.equal(first.agentId === second.agentId, !dirty);
     assert.notEqual(first.attemptId, second.attemptId);
-    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" || needsFix ? 3 : 2);
-    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || needsFix ? 2 : 1);
+    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" || addFix ? 3 : 2);
+    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || addFix ? 2 : 1);
     const libraryHead = fix?.resultCommit ?? first.resultCommit;
     if (scenario === "clean" || needsFix) {
       await waitFor(() => record.operationStatuses()[0].state === "delivering", "Command Gates did not pass");
@@ -736,8 +795,30 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
       assert.match(stdout, /Command Gate "Shared API": passed/);
       if (needsFix) assert.match(stdout, /Round 2: passed \(2 rounds total\)/);
     }
+    if (verdicts) {
+      await waitFor(() => record.operationStatuses()[0].state === "delivering", "Verdict Gates did not pass");
+      const [milestone] = record.operationStatuses()[0].milestones!;
+      assert.equal(milestone.state, "passed");
+      assert.equal(milestone.round?.number, 2);
+      assert.deepEqual(milestone.round?.verdicts?.map(({ gate, result }) => [gate, result]), [["Review", "accept"], ["QA", "accept"]]);
+      assert.deepEqual(milestone.round?.heads.map(({ commit }) => commit), [libraryHead, second.resultCommit]);
+      for (const role of ["review", "qa"]) {
+        const rounds = record.taskStatuses().filter(task => task.role === role);
+        assert.equal(rounds.length, 2);
+        assert.equal(rounds[0].agentId === rounds[1].agentId, !(role === "qa" && dirtyQA));
+        assert.equal(record.agent(rounds[1].agentId!)!.launchNumber, role === "qa" && dirtyQA ? 1 : 2);
+      }
+      const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
+      assert.match(stdout, /Verdict Gate "Review": passed/);
+      assert.match(stdout, /Verdict Gate "QA": passed/);
+    }
+    if (modelAssertion) throw modelAssertion;
     const kept = record.keptWorkspaces();
-    if (dirty) {
+    if (dirtyQA) {
+      assert.equal(kept.length, 1);
+      assert.equal(kept[0].agentId, record.taskStatuses().find(task => task.role === "qa")?.agentId);
+      assert.equal(readFileSync(join(kept[0].path, "api.txt"), "utf8"), "QA scratch");
+    } else if (dirty) {
       assert.equal(kept.length, 1);
       assert.equal(kept[0].agentId, first.agentId);
       assert.deepEqual(kept[0].changes, ["?? scratch.txt"]);
@@ -745,8 +826,8 @@ for (const scenario of ["clean", "dirty", "blocked", "fix"]) test(scenario === "
     } else assert.deepEqual(kept, []);
     for (const [i, task] of [fix ?? first, second].entries()) {
       const { kernelDir } = repositoryPaths(paths.state, repositories[i].source);
-      assert.equal(fixtureGit(kernelDir, "show", `${task.resultCommit}:api.txt`), "shared API");
-      const parent = needsFix && i === 0 ? record.attempt(first.attemptId!)?.reported?.commit : repositories[i].first;
+      assert.equal(fixtureGit(kernelDir, "show", `${task.resultCommit}:api.txt`), verdicts && i === 1 ? "client API" : "shared API");
+      const parent = addFix && i === 0 ? record.attempt(first.attemptId!)?.reported?.commit : repositories[i].first;
       assert.equal(fixtureGit(kernelDir, "rev-parse", `${task.resultCommit}^`), parent);
     }
   } finally {

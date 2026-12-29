@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Task, Tx, WorkspaceMove } from "../../record/index.ts";
-import { recordMilestoneBases, verifyMilestone } from "./command-gate.ts";
+import type { Agent, Task, Tx, WorkspaceMove } from "../../record/index.ts";
+import { ensureVerdictTasks, recordMilestoneBases, verifyMilestone } from "./command-gate.ts";
 import { dispatch } from "./dispatch.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
@@ -18,12 +18,18 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       return retry ? [retry] : [];
     }));
     for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
-      if (milestone.state === "reached" && tx.latestGateRound(operationId, milestone.position)?.state === "running") break;
+      const round = milestone.state === "reached" ? tx.latestGateRound(operationId, milestone.position) : undefined;
+      if (round?.state === "running") {
+        const dispatched = dispatchVerdicts(tx, operationId, milestone.position, round, options);
+        if (!dispatched.ok) return dispatched;
+        break;
+      }
       const segment = plan.segments[milestone.position - 1].tasks.map(({ key }) => byKey.get(key)!);
       if (segment.every(task => task.state === "done" || task.state === "cancelled")) {
         if (milestone.state === "reached") {
           verifyMilestone(tx, operationId, milestone, options);
-          if (tx.currentMilestone(operationId)?.position === milestone.position) break;
+          if (tx.currentMilestone(operationId)?.position === milestone.position &&
+            tx.latestGateRound(operationId, milestone.position)?.state !== "running") break;
         } else finishPlanSegment(tx, segment[0], options);
         continue;
       }
@@ -57,9 +63,50 @@ function prepareAssignment(tx: Tx, task: Task, operationId: string, planVersion:
     if (resume) return dispatch(tx, task.id, [], options, { stoppedAgentId: resume });
     if (attempt.failureReason === "run-error" || attempt.failureReason === "context-full") return dispatch(tx, task.id, [], options, {});
   }
+  return prepareWorkspaces(tx, task, tx.planAgents(operationId, task.role).filter(agent => !reserved.has(agent.agentId)), options, planVersion);
+}
+
+function dispatchVerdicts(tx: Tx, operationId: string, position: number, round: NonNullable<ReturnType<Tx["latestGateRound"]>>,
+  options: KernelOptions) {
+  // An upgraded Record can already have a round waiting on verdicts but no Tasks yet.
+  ensureVerdictTasks(tx, operationId, position, options);
+  const verdicts = tx.verdictTasks(operationId, position, round.number);
+  const staffing = tx.operation(operationId)!.definition.staffing;
+  const occupied = new Map<string, number>();
+  const reserved = new Set<string>();
+  for (const { taskId } of verdicts) {
+    const task = tx.task(taskId)!;
+    if (task.state !== "assigned") continue;
+    occupied.set(task.role, (occupied.get(task.role) ?? 0) + 1);
+    reserved.add(tx.attempt(task.attemptId!)!.agentId);
+  }
+  for (const { taskId, gate } of verdicts) {
+    const task = tx.task(taskId)!;
+    const count = occupied.get(task.role) ?? 0;
+    if (task.state !== "ready" || count >= staffing[task.role]) continue;
+    const sources = workspaceSources(tx, task);
+    if (!sources || sources.length !== round.heads.length || sources.some(({ checkout, commit }) =>
+      !round.heads.some(head => head.repository === checkout.repository && head.commit === commit))) return reject("invalid-message");
+    const agents = new Map(tx.planAgents(operationId, task.role).map(agent => [agent.agentId, agent]));
+    const candidates = tx.earlierVerdictAgents(operationId, gate).flatMap(agentId => {
+      const agent = agents.get(agentId);
+      return agent && !reserved.has(agentId) && !tx.milestoneContributor(operationId, position, agentId) ? [agent] : [];
+    });
+    const result = prepareWorkspaces(tx, task, candidates, options);
+    if (!result.ok) return result;
+    occupied.set(task.role, count + 1);
+    const assignment = tx.task(taskId)!.attemptId;
+    const agentId = assignment ? tx.attempt(assignment)!.agentId : tx.workspaceMoves(taskId).find(move => !move.result)?.request.agentId;
+    if (agentId) reserved.add(agentId);
+  }
+  return ok(undefined);
+}
+
+function prepareWorkspaces(tx: Tx, task: Task, agents: Agent[], options: KernelOptions, planVersion?: number) {
   const moves = tx.workspaceMoves(task.id, planVersion);
   const refused = new Set(moves.filter(move => move.result?.moved === false).map(move => move.request.agentId));
-  const prepared = moves.find(move => !refused.has(move.request.agentId))?.request;
+  const prepared = moves.find(move => move.result?.moved && !refused.has(move.request.agentId) &&
+    agents.some(agent => agent.agentId === move.request.agentId))?.request;
   if (prepared) {
     if (tx.stopPhase(prepared.agentId) !== "stopped" || tx.agent(prepared.agentId)?.launchNumber !== prepared.launchNumber) {
       throw new Error("Workspace moves no longer belong to a stopped Agent");
@@ -68,10 +115,10 @@ function prepareAssignment(tx: Tx, task: Task, operationId: string, planVersion:
   }
   const sources = workspaceSources(tx, task);
   if (!sources) return reject("invalid-message");
-  const candidates = tx.planAgents(operationId, task.role).flatMap(agent => {
+  const candidates = agents.flatMap(agent => {
     const { agentId, launchNumber } = agent;
     const stopped = tx.stopPhase(agentId) === "stopped";
-    if (reserved.has(agentId) || refused.has(agentId) || (!stopped && agent.state === "stopped")) return [];
+    if (refused.has(agentId) || (!stopped && agent.state === "stopped")) return [];
     const workspaces = sources.flatMap(({ checkout: { repository }, commit }) => {
       const workspace = tx.workspaceIntent(agentId, repository);
       return workspace ? [{ ...workspace, repository, commit }] : [];

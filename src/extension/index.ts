@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import {
   acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
   identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOutcome, rerunFailedCI, sameLaunch,
-  repeatFailedGates, returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
+  repeatFailedGates, reportVerdict, returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -24,7 +24,7 @@ type Pi = {
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
       typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
-      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof repeatFailedGates;
+      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof repeatFailedGates | typeof reportVerdict;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -218,12 +218,20 @@ export default async function teg(pi: Pi) {
     if (roleKind === "specialist") {
       pi.registerTool({ name: "report_task_outcome", label: "Report Task outcome",
         description: "Report this Task attempt as done, failed or blocked, with a short summary. Include the commit ID when reporting code done. " +
-          "Use submit_plan to complete a planning Task.",
+          "Use submit_plan to complete a planning Task or report_verdict for a verdict Task.",
         parameters: reportOutcome,
         async execute(_id, input) {
           if (!submit) throw new Error("No Teg Conversation is open");
           await submit({ kind: "report-outcome", ...validate(reportOutcome, input) });
           return { content: [{ type: "text", text: "Task outcome applied by the kernel." }] };
+        },
+      });
+      pi.registerTool({ name: "report_verdict", label: "Report verdict", parameters: reportVerdict,
+        description: "Accept or reject the current verdict Task with findings covering every repository in the brief. Do not include commits.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "report-verdict", ...validate(reportVerdict, input) });
+          return { content: [{ type: "text", text: "Verdict recorded by the kernel." }] };
         },
       });
       pi.registerTool({ name: "submit_plan", label: "Submit Plan", parameters: submitPlan,
@@ -272,7 +280,7 @@ export default async function teg(pi: Pi) {
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
           "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return",
-          "amend-plan": "Plan amendment", "repeat-failed-gates": "Gate repeat" }[command.kind];
+          "amend-plan": "Plan amendment", "repeat-failed-gates": "Gate repeat", "report-verdict": "Verdict" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });
@@ -303,7 +311,8 @@ export default async function teg(pi: Pi) {
         try {
           const [, verdict] = await Promise.all([reporting, receipt.promise]);
           if (verdict.status === "rejected") {
-            const reason = verdict.reason === "use-submit-plan" ? "Complete a planning Task with submit_plan." : verdict.reason;
+            const reason = verdict.reason === "use-submit-plan" ? "Complete a planning Task with submit_plan."
+              : verdict.reason === "use-report-verdict" ? "Complete a verdict Task with report_verdict." : verdict.reason;
             throw new Error(`${subject} rejected: ${reason}${verdict.detail ? `: ${verdict.detail}` : ""}`);
           }
           return verdict;
