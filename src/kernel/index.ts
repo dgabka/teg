@@ -192,8 +192,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     launchSpec({ agentId, launchNumber }: LaunchIdentity) {
       if (!launchesAllowed()) return reject("sandbox-probe-failed");
       const agent = record.agent(agentId);
-      if (agent?.launchNumber !== launchNumber || record.waitingForWorkspace(agentId) || record.retirement(agentId) ||
-        record.stopPhase(agentId)) return reject("launch-mismatch");
+      if (agent?.launchNumber !== launchNumber || agent.spec.confinement.localSockets || record.waitingForWorkspace(agentId) ||
+        record.retirement(agentId) || record.stopPhase(agentId)) return reject("launch-mismatch");
       const rejection = authenticationRejection(record.launchModelStatus(agent));
       if (rejection) return reject(rejection);
       return agent.modelExpires !== null ? ok(agent.spec) : reject("launch-mismatch");

@@ -15,10 +15,8 @@ const server = fileURLToPath(new URL("./probe-mcp.ts", import.meta.url));
 const shellProbe = fileURLToPath(new URL("./probe-report.ts", import.meta.url));
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
 
-const cases = ["bash", "extension_probe", "mcp__probe__run"].flatMap(tool =>
-  [false, true].map(localSockets => ({ tool, localSockets })));
-for (const { tool, localSockets } of cases) {
-  test(`${tool} runs the sandbox probe ${localSockets ? "with" : "without"} the local-socket grant`, {
+for (const tool of ["bash", "extension_probe", "mcp__probe__run"]) {
+  test(`${tool} runs the sandbox probe with local sockets blocked`, {
     skip: process.platform !== "linux", timeout: 25_000,
   }, async t => {
     const rex = await startPrivateRex();
@@ -39,7 +37,7 @@ for (const { tool, localSockets } of cases) {
     t.after(() => endpoint.close());
     const env = { ...p.env, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1",
       HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
-    const roles = new Map([["engineer", { env, localSockets,
+    const roles = new Map([["engineer", { env,
       extensions: tool === "extension_probe" ? [extension] : [],
       mcpServers: tool === "mcp__probe__run" ? { probe: { command: process.execPath, args: [server] } } : undefined,
     }]]);
@@ -94,11 +92,7 @@ for (const { tool, localSockets } of cases) {
         Object.assign(expectedEnv, { _: process.execPath, PI_SESSION_ID: spec.sessionId, PI_SESSION_FILE: join(sessions, sessionFile),
           PI_PROVIDER: "openai-codex", PI_MODEL: "gpt-6.2-sol", PI_REASONING_LEVEL: "medium" });
       }
-      const probe = p.input(spec, expectedEnv);
-      if (localSockets) {
-        for (const socket of Object.values(probe.sockets)) socket.allowed = true;
-      }
-      await writeFile(input, JSON.stringify(probe));
+      await writeFile(input, JSON.stringify(p.input(spec, expectedEnv)));
       prepared.resolve();
       const reply = JSON.parse(await waitFor("probe result at the model", () => endpoint.requests[2]?.body || undefined));
       const output = reply.input.find((item: { type: string; call_id: string }) =>

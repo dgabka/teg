@@ -1,6 +1,6 @@
 # The whole Agent runs inside the sandbox
 
-[ADR 0003](0003-isolation-contains-mistakes.md) requires a mistaken write to fail whichever part of an Agent attempts it. Pi, its tools, its extensions and its MCP servers therefore all start inside one operating-system sandbox. Each Role lists what it needs from the host, such as credentials, extra directories or local sockets, and anything unlisted is absent.
+[ADR 0003](0003-isolation-contains-mistakes.md) requires a mistaken write to fail whichever part of an Agent attempts it. Pi, its tools, its extensions and its MCP servers therefore all start inside one operating-system sandbox. Each Role lists what it needs from the host, such as credentials or extra directories, and anything unlisted is absent. [Local sockets are unavailable to every Role](0025-agents-cannot-reach-local-sockets.md).
 
 ## Considered Options
 

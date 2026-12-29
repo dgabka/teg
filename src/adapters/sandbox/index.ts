@@ -31,6 +31,7 @@ const literal = (path: string) => ({ path, literal: true as const });
 let active = false;
 
 export async function buildSandbox(spec: Pick<LaunchSpec, "confinement">, argv: string[], channelEnv: Record<string, string>, signal?: AbortSignal) {
+  if (spec.confinement.localSockets) throw new Error("Launch refused: localSockets is unsupported; preserve the Agent's Record and Workspace");
   const loaded = runtimeVersion();
   if (loaded !== pinnedVersion) throw new Error(`Sandbox runtime ${loaded ?? "unavailable"}, expected ${pinnedVersion}`);
   const { SandboxManager } = await import("@anthropic-ai/sandbox-runtime");
@@ -47,14 +48,14 @@ export async function buildSandbox(spec: Pick<LaunchSpec, "confinement">, argv: 
     env[variable] = value;
     return `${quote(name)}="$${variable}"`;
   });
-  const { hidden, readOnly, writable, writeProtected, localSockets } = spec.confinement;
+  const { hidden, readOnly, writable, writeProtected } = spec.confinement;
   // The pinned runtime executes this helper inside the sandbox to block Unix sockets.
   const packageDir = dirname(require.resolve("@anthropic-ai/sandbox-runtime/package.json"));
   const applyPath = await realpath(join(packageDir, "vendor", "seccomp", process.arch, "apply-seccomp"));
   await access(applyPath, constants.X_OK);
-  const allowedReads = localSockets ? readOnly : [...readOnly, applyPath];
+  const allowedReads = [...readOnly, applyPath];
   // 0.0.84 leaves TCP open only when allowedDomains is absent, despite its type requiring the list.
-  const network = { allowAllUnixSockets: localSockets, deniedDomains: [] as string[] } as SandboxRuntimeConfig["network"];
+  const network = { allowAllUnixSockets: false, deniedDomains: [] as string[] } as SandboxRuntimeConfig["network"];
   // Runtime configuration and cleanup are process-global. Never overlap two policies.
   if (active) throw new Error("A sandbox is already active in this process");
   active = true;

@@ -1085,6 +1085,8 @@ export function openRecord(path: string) {
         ...(checkoutError !== null && { resultCommit: null, checkoutError }), ...(failureReason !== null && { failureReason }),
         ...(operationId !== null && { operationId }), ...(planKey !== null && { planTask: { key: planKey, milestone, repository } }),
       })) as Omit<Status["tasks"][number], "push" | "pullRequest">[],
+    agentWithLocalSocketGrant: () => db.prepare(`SELECT id FROM agents
+      WHERE json_type(launch_spec, '$.confinement.localSockets') = 'true' ORDER BY rowid LIMIT 1`).get()?.id as string | undefined,
     agentStatuses: () => {
       const agents = db.prepare(`SELECT ${agentStatus}, role_kind AS roleKind, provider, ${failedLaunch} AS launchFailed
         FROM agents ORDER BY rowid`).all() as (Omit<Status["agents"][number], "launchRetry"> & { provider: ModelProvider; launchFailed: 0 | 1 })[];

@@ -29,7 +29,7 @@ Rationale: [ADR 0002](adr/0002-interactive-pi-in-rex-blocks.md).
 
 ## Isolation
 
-Rationale: [ADR 0003](adr/0003-isolation-contains-mistakes.md), [ADR 0007](adr/0007-whole-agent-in-the-sandbox.md), [ADR 0021](adr/0021-no-local-sockets-by-default.md), [ADR 0024](adr/0024-kernel-issues-model-tokens.md).
+Rationale: [ADR 0003](adr/0003-isolation-contains-mistakes.md), [ADR 0007](adr/0007-whole-agent-in-the-sandbox.md), [ADR 0025](adr/0025-agents-cannot-reach-local-sockets.md), [ADR 0024](adr/0024-kernel-issues-model-tokens.md).
 
 | ID | Requirement |
 | --- | --- |
@@ -41,7 +41,7 @@ Rationale: [ADR 0003](adr/0003-isolation-contains-mistakes.md), [ADR 0007](adr/0
 | ISO-6 | An Agent cannot change the hooks or configuration of a checkout that Teg owns, nor the worktree entry of an Agent launched before it. |
 | ISO-7 | An Agent holds no model login, only short-lived access tokens that the kernel issues. |
 | ISO-8 | The sandbox runtime's version is pinned. The kernel launches no Agent when its startup probe of the sandbox fails. |
-| ISO-9 | An Agent reaches no local socket unless its Role grants local sockets. Its channel to the kernel needs none. |
+| ISO-9 | No Agent can connect to a local socket, regardless of its Role. Its channel to the kernel uses an inherited descriptor. |
 
 Preventing a compromised Agent from sending out data it may read is not a v1 requirement.
 

@@ -69,6 +69,10 @@ Teg pushes GitHub results using your Git credentials. It recognizes `github.com`
 
 To override the [forge Gate limits](docs/ARCHITECTURE.md#gates), set `forgeGate.firstResultTimeoutMs` or `forgeGate.completionTimeoutMs` in `config.json`. Both are positive whole milliseconds. The completion limit must be at least the first-result limit.
 
+## Configure Agent Roles
+
+Remove `localSockets: true` from any Role in `config.json`. No Role can grant access to local sockets. If Teg refuses to start because a stored launch specification has this grant, stop any blocks left by the old kernel and contact the maintainer for recovery. Keep the Record and Workspaces intact; changing `config.json` does not change a stored launch specification.
+
 ## Declare Operation definitions
 
 Add a Role with `kind: "director"` and an optional top-level `operationDefinitions` array to `config.json`. For example, with `lead` as the Director Role and `engineer` and `reviewer` as Specialist Roles:

@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { createConnection, createServer as createSocketServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -55,7 +56,7 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   const mcpServers = { tools: { command: "node", args: [join(checkout, "server.ts")] } };
   await writeFile(join(paths.config, "config.json"), JSON.stringify({ checkouts: [checkout], roles: [
     { name: "lead", kind: "chief", model, instructions: "engineer.md" },
-    { name: "reviewer", kind: "specialist", model, instructions: "engineer.md", extensions, mcpServers, localSockets: true },
+    { name: "reviewer", kind: "specialist", model, instructions: "engineer.md", extensions, mcpServers, localSockets: false },
   ] }));
   const { roles: _roles, ...wiring } = options(paths);
   const { modelLogin, requests } = fakeModelLogin();
@@ -77,7 +78,7 @@ test("startup loads the configured Specialist and Checkout into the launch speci
     assert.deepEqual(agent.spec.extensions, extensions);
     assert.deepEqual(agent.spec.mcpServers, mcpServers);
     assert.deepEqual(agent.spec.confinement.readOnly, [checkout, ...extensions]);
-    assert.equal(agent.spec.confinement.localSockets, true);
+    assert.equal(agent.spec.confinement.localSockets, false);
   } finally { await daemon.close(); }
   const [oldChief, specialist] = blocks.keys();
   const restarted = await startDaemon(startup);
@@ -351,7 +352,9 @@ test("invalid configuration prevents startup and identifies the field", async t 
     ["{", /Invalid JSON/],
     [JSON.stringify({ checkouts: [], roles: [role] }), /\/roles.*chief/],
     [JSON.stringify({ checkouts: [], roles: [chief, { ...chief, name: "other" }] }), /\/roles\/1\/kind/],
-    [JSON.stringify({ checkouts: [], roles: [{ ...chief, localSockets: true }] }), /\/roles\/0\/localSockets/],
+    [JSON.stringify({ checkouts: [], roles: [{ ...chief, localSockets: true }] }), /\/roles\/0\/localSockets.*remove/i],
+    ...(["director", "specialist"] as const).map(kind => [JSON.stringify({ checkouts: [], roles: [chief,
+      { ...role, name: "other", kind, localSockets: true }] }), /\/roles\/1\/localSockets.*remove/i] as const),
     [JSON.stringify({ checkouts: [], roles: [{ ...role, kind: "unknown" }] }), /\/roles\/0\/kind/],
     [JSON.stringify({ checkouts: [], roles: [{ ...role, model: undefined }] }), /\/roles\/0\/model/],
     [JSON.stringify({ checkouts: [], roles: [{ ...chief, instructions: "missing.md" }] }), /\/roles\/0\/instructions/],
@@ -376,6 +379,34 @@ test("invalid configuration prevents startup and identifies the field", async t 
       await assert.rejects(stat(path), { code: "ENOENT" });
     }
   }
+});
+
+for (const phase of [null, "stopped"]) test(`startup refuses a persisted socket grant (${phase ?? "pending launch"}) without rewriting it`, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const initialHost = fakeHost();
+  const daemon = await startDaemon({ ...options(paths), host: initialHost.host });
+  const result = await daemon.launch({ role: "engineer" });
+  assert.ok(result.ok);
+  const { agentId, launchNumber } = result.value;
+  await daemon.close();
+  using legacy = new DatabaseSync(paths.record);
+  legacy.prepare(`UPDATE agents SET launch_spec = json_set(launch_spec, '$.confinement.localSockets', json('true')),
+    stop_phase = ? WHERE id = ?`).run(phase, agentId);
+  const read = legacy.prepare("SELECT launch_spec, launch_number, stop_phase FROM agents WHERE id = ?");
+  const original = read.get(agentId);
+  assert.equal(original?.launch_number, launchNumber);
+
+  const restartHost = fakeHost();
+  await assert.rejects(async () => {
+    const restarted = await startDaemon({ ...options(paths), host: restartHost.host });
+    await restarted.close();
+  }, error => error instanceof Error && error.message.includes(agentId) && /localSockets.*preserve/i.test(error.message));
+  assert.deepEqual(read.get(agentId), original);
+  assert.equal(restartHost.blocks.size, 0);
+  for (const path of [paths.userSocket, paths.launcherSocket]) await assert.rejects(stat(path), { code: "ENOENT" });
 });
 
 test("invalid Operation definitions prevent startup at the field at fault", async t => {

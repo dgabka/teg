@@ -39,7 +39,7 @@ export function agentConfinement(options: Pick<KernelOptions, "home" | "agentsDi
     env: { ...role.env, HOME: agentDir, TMPDIR: agentDir }, hidden, readOnly: [...readOnly],
     writable: [agentDir, ...workspaces.flatMap(({ path, gitDir }) => [path, gitDir])],
     writeProtected: workspaces.flatMap(({ gitDir }) => [join(gitDir, "config"), join(gitDir, "hooks"), join(gitDir, "identities")]),
-    localSockets: role.localSockets === true,
+    localSockets: false,
   };
 }
 
@@ -64,7 +64,7 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     if (launcherConnected || (phase && phase !== "stopped") || tx.waitingForWorkspace(input.agentId) ||
       tx.retirement(input.agentId)) return reject("launch-mismatch");
     const previous = tx.agent(input.agentId);
-    if (!previous || tx.launchModelStatus(previous) === "pending") return reject("launch-mismatch");
+    if (!previous || previous.spec.confinement.localSockets || tx.launchModelStatus(previous) === "pending") return reject("launch-mismatch");
     identity = validate(identitySchema, { agentId: input.agentId, launchNumber: previous.launchNumber + 1 });
     tx.startLaunch(identity);
   } else {
@@ -75,8 +75,8 @@ export function launch(tx: Tx, input: Launch, options: KernelOptions, launcherCo
     const roleName = "role" in input ? input.role : task?.role;
     if (!roleName) return reject("invalid-message");
     const role = options.roles.get(roleName);
-    if (!role || (task && role.kind && role.kind !== "specialist")) return reject("invalid-message");
-    if (role.kind === "chief" && (tx.chief() || role.localSockets)) return reject("invalid-message");
+    if (!role || role.localSockets || (task && role.kind && role.kind !== "specialist")) return reject("invalid-message");
+    if (role.kind === "chief" && tx.chief()) return reject("invalid-message");
     const provider = role.model?.provider ?? role.provider ?? "openai-codex";
     if (provider !== "openai-codex" && provider !== "github-copilot") return reject("invalid-message");
     identity = validate(identitySchema, { agentId: options.newId(), launchNumber: 1 });

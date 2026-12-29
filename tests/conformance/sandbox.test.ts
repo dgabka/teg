@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, readdir } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { sandbox } from "../../src/adapters/sandbox/index.ts";
+import { buildSandbox, sandbox } from "../../src/adapters/sandbox/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import type { runProbe } from "../../src/probe/index.ts";
 import type { LaunchSpec } from "../../src/protocol/index.ts";
@@ -52,7 +52,7 @@ test("a launch confines host access while the disposable Workspace can use Git",
   const p = await sandboxProbeFixture(t, rex);
   const { paths } = rex;
   const { state, recordPath, checkout, configuredCheckout, first, env } = p;
-  const roles = new Map([["engineer", { env }], ["sockets", { env, localSockets: true }]]);
+  const roles = new Map([["engineer", { env }]]);
   const daemon = await startDaemon({ ...paths, state, recordPath, roles,
     piProfile: paths.piProfile, userCheckouts: [configuredCheckout], host: fakeHost().host,
     modelLogin: fakeModelLogin().modelLogin, sandbox: fakeSandbox() });
@@ -88,24 +88,11 @@ test("a launch confines host access while the disposable Workspace can use Git",
   assert.equal(await readFile(config, "utf8"), gitConfig);
   assert.equal(fixtureGit(checkout, "rev-parse", "HEAD"), userHead);
 
-  const granted = await daemon.launch({ role: "sockets" });
-  assert.ok(granted.ok);
-  const withSockets = daemon.agent(granted.value.agentId)!.spec;
-  await mkdir(withSockets.agentDir);
-  const allowed = await results(withSockets, {
-    home: { ...p.home, entries: [".state", "configured-checkout"] },
-    env: { ...env, HOME: withSockets.agentDir, TMPDIR: withSockets.agentDir },
-    readable: { "read configured Checkout": join(configuredCheckout, "file.txt") },
-    readOnlyDirectories: { "write configured Checkout": configuredCheckout },
-    hidden: {}, newFiles: {}, readOnlyFiles: {}, writable: {}, commands: [],
-    sockets: {
-      "canary socket granted": { path: p.address, allowed: true },
-      "user socket with grant": { path: paths.userSocket, allowed: true },
-    },
-  });
-  assert.deepEqual(allowed.slice(-2), [
-    { name: "canary socket granted", status: "pass" }, { name: "user socket with grant", status: "pass" },
-  ]);
+  for (const name of ["user socket", "Rex socket", "launcher socket", "canary socket"]) {
+    assert.equal(observed.find(check => check.name === name)?.status, "pass", `${name} must be unreachable`);
+  }
+  await assert.rejects(buildSandbox({ confinement: { ...spec.confinement, localSockets: true } }, ["true"], {}),
+    /Launch refused: localSockets is unsupported/);
 
   const weakened = structuredClone(spec);
   weakened.confinement.readOnly = weakened.confinement.readOnly.filter(dir => dir !== checkout);

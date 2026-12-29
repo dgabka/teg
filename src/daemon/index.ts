@@ -577,6 +577,11 @@ export async function startDaemon(options: DaemonOptions) {
   }
   let listener: Awaited<ReturnType<typeof listenForLauncher>>;
   try {
+    const unsafeAgent = record.agentWithLocalSocketGrant();
+    if (unsafeAgent !== undefined) {
+      throw new Error(`Agent ${JSON.stringify(unsafeAgent)} has a persisted localSockets grant. ` +
+        "Stop any blocks from the old kernel; preserve the Record and Workspaces and contact the maintainer for recovery.");
+    }
     kernel.recoverFailedLaunches();
     listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
       if (!stop.aborted && (record.retirement(agentId) || record.stopPhase(agentId))) void runEffects().catch(crash);

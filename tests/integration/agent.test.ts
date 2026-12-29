@@ -67,6 +67,8 @@ test("the kernel launches sandboxed Pi in a detached Rex block and the Agent bec
     assert.equal(block.placement, "detached");
     assert.equal(block.window_id ?? null, null);
     assert.ok(log.split("\n").includes(ack), log);
+    const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env, timeout: 5000 });
+    assert.ok(stdout.includes(`${agentId}: idle`));
     assert.match(log, /^Sandbox check: Rex socket (EPERM|EACCES|EAFNOSUPPORT)$/m);
     assert.match(log, /^Sandbox check: outside write (EROFS|EPERM|EACCES)$/m);
     assert.match(log, /^Sandbox check: unlisted environment absent$/m);

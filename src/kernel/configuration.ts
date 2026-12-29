@@ -51,9 +51,9 @@ export function parseConfiguration(json: string) {
   for (const [i, role] of value.roles.entries()) {
     if (roles.has(role.name)) throw new Error(`/roles/${i}/name: Duplicate Role name`);
     roles.set(role.name, role.kind);
+    if (role.localSockets) throw new Error(`/roles/${i}/localSockets: Remove this grant; Agent access to local sockets is unsupported`);
     if (role.kind === "chief") {
       if (hasChief) throw new Error(`/roles/${i}/kind: Only one chief Role is allowed`);
-      if ("localSockets" in role) throw new Error(`/roles/${i}/localSockets: Not allowed for chief`);
       hasChief = true;
     }
   }

@@ -52,7 +52,7 @@ The kernel reaches the outside world through four interfaces, each with a fake f
 
 The launcher connects to the kernel from outside the sandbox, states the Agent and its launch number, and hands Pi one inherited descriptor. The extension talks over that descriptor and the launcher relays it, reconnecting when the kernel restarts. The kernel accepts only the newest launch of an Agent, so a stale launcher is refused before it starts Pi and no Conversation has two writers.
 
-`teg` uses a separate user socket. The kernel validates every command against the caller's Role, its Task attempt and the current state, whatever the extension did or did not check.
+`teg` uses a separate user socket that no Agent may reach. Execution permissions never grant access to user-only actions. The kernel validates every command against the caller's authority and the current state, including the Role and Task attempt for Agent commands.
 
 ## Record
 
@@ -162,7 +162,7 @@ The forge Gate fails when no result arrives within one time limit, 10 minutes by
 | Read and write | The Agent's Workspaces, the checkout's Git directory except as listed below, and a private directory holding its home, Conversation and temporary files |
 | Read only | The system, the user's checkouts, and the checkout's hooks, configuration and other Agents' worktree entries |
 | Hidden | The user's home directory apart from the checkouts and whatever the Role grants, and other Agents' private directories |
-| Local sockets | None, unless the Role grants them. An Agent with the grant can reach Rex and Docker and is trusted accordingly. Chief's Role cannot have the grant, which would put the user socket in its reach. |
+| Local sockets | No Agent may connect to local sockets. The Agent-to-kernel channel uses an inherited descriptor. See [ADR 0025](adr/0025-agents-cannot-reach-local-sockets.md). |
 | Environment | Built from the Role. Nothing is inherited from the user. |
 
 The sandbox is built with the library interface of Anthropic Sandbox Runtime at a pinned version, on both platforms. At start the kernel runs a probe inside the sandbox that attempts each forbidden action. If the probe fails, the kernel launches no Agent. A Role names the capabilities it needs, such as a browser, and is unavailable on a host where the probe for that capability has not passed.
