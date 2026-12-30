@@ -97,6 +97,15 @@ test("a Director can request delivery again but cannot supply a commit or lease"
   }
 });
 
+test("a Director's CI rerun journals one repository and is not a user command", () => {
+  const request = { version, sequence: 3, kind: "rerun-operation-ci", operationId: "operation", repository: "/source" };
+  assert.deepEqual(decodeAgentCommand(JSON.stringify(request)), request);
+  assert.throws(() => decode(userCommand, JSON.stringify(request)), ProtocolError);
+  for (const fields of [{ repository: undefined }, { taskId: "task-1" }, { runId: 7 }, { commit: "a".repeat(40) }]) {
+    assert.throws(() => decodeAgentCommand(JSON.stringify({ ...request, ...fields })), ProtocolError);
+  }
+});
+
 test("a Gate repeat is journaled with an optional Director note", () => {
   const command = { version, sequence: 2, kind: "repeat-failed-gates", operationId: "operation" };
   for (const fields of [{}, { note: "Check for a flaky test" }]) {

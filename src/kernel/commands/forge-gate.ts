@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import { encode, maxFrameBytes, version } from "../../protocol/index.ts";
-import type { ForgeGateFailure, Notice, OperationMessage, RerunFailedCI, TaskMessage, WaiveForgeGateRequest } from "../../protocol/index.ts";
+import type { ForgeGateFailure, JournalReport, Notice, OperationMessage, TaskMessage, WaiveForgeGateRequest } from "../../protocol/index.ts";
 import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx } from "../../record/index.ts";
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
 import { recordClosure, releaseDrafts } from "./delivery.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
+import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
 
 export function currentResult(work: ReturnType<Tx["workRepositoryById"]>, commit: string) {
   // Operation branches are reserved only after the final Milestone and outcome.
@@ -22,10 +23,14 @@ export function currentDelivery(tx: Tx, { id, workRepositoryId, commit }: { id: 
 export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest, options: KernelOptions) {
   const goal = tx.goalById(goalId);
   if (!goal) return reject("unknown-goal");
-  if (!goal.taskId) return reject("forge-gate-unavailable");
-  const work = tx.workRepositoryForGoal(goalId);
-  const push = work && tx.latestPush(work.id);
-  if (push?.result?.status !== "pushed" || push.request.commit !== commit || !currentResult(work, commit)) {
+  const works = goal.taskId ? [tx.workRepositoryForGoal(goalId)] : tx.operationWorkRepositories(tx.operationIdForGoal(goalId)!);
+  const matches = works.flatMap(work => {
+    const push = work && tx.latestPush(work.id);
+    return push?.result?.status === "pushed" && push.request.commit === commit && currentResult(work, commit) ? [push] : [];
+  });
+  if (matches.length > 1) return reject("forge-gate-unavailable", "More than one repository delivered this commit.");
+  const [push] = matches;
+  if (!push) {
     return reject("commit-mismatch");
   }
   const { id, workRepositoryId } = push.request;
@@ -68,8 +73,11 @@ export function resumeForgeGate(tx: Tx, id: string, options: KernelOptions) {
   } else tx.setPullRequestStage(id, null); // The Task was sent back before its workflows were inspected.
 }
 
-export function rerunFailedCI(tx: Tx, { taskId }: RerunFailedCI, options: KernelOptions) {
-  const work = tx.workRepository(taskId);
+export function rerunFailedCI(tx: Tx, agentId: string, input: Extract<JournalReport, { kind: "rerun-failed-ci" | "rerun-operation-ci" }>,
+  options: KernelOptions) {
+  if (input.kind === "rerun-operation-ci" && tx.operation(input.operationId)?.directorId !== agentId) return reject("invalid-message");
+  const work = input.kind === "rerun-failed-ci" ? tx.workRepository(input.taskId) :
+    tx.operationWorkRepositories(input.operationId).find(work => work.repository === input.repository);
   const push = work && tx.latestPush(work.id);
   const delivery = push && tx.pullRequestEffect(push.request.id);
   if (!delivery || delivery.stage !== "draft" || delivery.ci?.state !== "failed" || !delivery.ci.failedRuns?.length ||
@@ -102,7 +110,8 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
   const delivery = tx.pullRequestEffect(id);
   if (!delivery) return reject("invalid-message");
   // A replay, or a read overtaken by a send-back, has no new evidence.
-  if (delivery.stage !== "waiting" || readAt !== delivery.retryAt) return ok(undefined);
+  if (delivery.stage !== "waiting" || readAt !== delivery.retryAt || !currentDelivery(tx, delivery.request) ||
+    !tx.forgeDeliveryActive(delivery.request.workRepositoryId)) return ok(undefined);
   const { ci, rerun, request: { workRepositoryId, commit } } = delivery;
   let startedAt = rerun?.state === "started" ? rerun.at : delivery.deliveredAt;
   if (startedAt === null || (ci?.state !== "waiting" && ci?.state !== "pending" && ci?.state !== "passed")) {
@@ -141,6 +150,12 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
     tx.setForgeGate(id, { state: "failed", failure: { reason, results: failed.map(({ name, url }) => ({ name, url })) },
       failedRuns, replacedRuns }, "draft", tx.goalForRepository(workRepositoryId)?.taskId ? null : at + 30_000);
     tx.appendEvent({ kind: "forge-gate-failed", workRepositoryId, at });
+    const operationId = tx.operationIdForGoal(tx.goalForRepository(workRepositoryId)!.id);
+    if (operationId) {
+      const final = tx.finalMilestone(operationId)!;
+      const round = tx.latestGateRound(operationId, final.position);
+      if (round) stopAtReviewCycleLimit(tx, operationId, final, round.number, "failed-ci", options);
+    }
     tx.requestForgeLogs({ kind: "fetch-forge-logs", id: options.newId(), workRepositoryId, repository: delivery.request.repository,
       pullRequest: delivery.result, reason, jobIds: [...new Set(failed.flatMap(result => result.failingJobs?.map(job => job.id) ?? []))],
       timeoutMs: reason === "first-result-timeout" ? firstResultTimeoutMs : reason === "completion-timeout" ? completionTimeoutMs : undefined,

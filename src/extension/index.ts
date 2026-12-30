@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, deliverAgain, encode, escalateOperation, helloResponse,
-  identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOperationOutcome, reportOutcome, rerunFailedCI, sameLaunch,
+  identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOperationOutcome, reportOutcome, rerunFailedCI, rerunOperationCI, sameLaunch,
   repeatFailedGates, reportVerdict, returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
@@ -24,7 +24,8 @@ type Pi = {
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
       typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
-      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof deliverAgain | typeof reportOperationOutcome | typeof repeatFailedGates | typeof reportVerdict;
+      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof deliverAgain | typeof reportOperationOutcome | typeof repeatFailedGates |
+      typeof reportVerdict | typeof rerunOperationCI;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -196,6 +197,14 @@ export default async function teg(pi: Pi) {
           return { content: [{ type: "text", text: `Plan amended to version ${amendment.planVersion + 1}.` }] };
         },
       });
+      pi.registerTool({ name: "rerun_failed_ci", label: "Rerun failed CI jobs", parameters: rerunOperationCI,
+        description: "Rerun failed workflow jobs for one repository of your Operation. Use its recorded repository address.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "rerun-operation-ci", ...validate(rerunOperationCI, input) });
+          return { content: [{ type: "text", text: "CI rerun requested." }] };
+        },
+      });
       pi.registerTool({ name: "deliver_again", label: "Deliver again", parameters: deliverAgain,
         description: "Retry a stopped push after repair, or give a new unused branch to replace a stopped push or closed pull request. " +
           "To keep the same pull request, have it reopened instead.",
@@ -207,7 +216,7 @@ export default async function teg(pi: Pi) {
       });
       pi.registerTool({ name: "report_operation_outcome", label: "Report Operation outcome", parameters: reportOperationOutcome,
         description: "After the final Milestone passes, summarize the result for Chief. Give one branch, title and description " +
-          "for each changed repository listed in the request, or an empty deliveries array if none changed. " +
+          "only for the repositories listed as needing delivery details, or an empty deliveries array if none are listed. " +
           "Do not mention Teg or internal IDs in publication fields. To do more work instead, add Tasks to the final segment.",
         async execute(_id, input) {
           if (!submit) throw new Error("No Teg Conversation is open");
@@ -297,7 +306,7 @@ export default async function teg(pi: Pi) {
         signal.throwIfAborted();
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
-          "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
+          "rerun-failed-ci": "CI rerun", "rerun-operation-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
           "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return",
           "amend-plan": "Plan amendment", "report-operation-outcome": "Operation outcome", "deliver-again": "Delivery", "repeat-failed-gates": "Gate repeat", "report-verdict": "Verdict" }[command.kind];
         const disconnected = () => receipt.reject(new Error(

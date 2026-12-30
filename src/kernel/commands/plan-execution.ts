@@ -21,7 +21,7 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
     }));
     for (let milestone = tx.currentMilestone(operationId); milestone; milestone = tx.currentMilestone(operationId)) {
       if (milestone.stopCause) {
-        if (milestone.stopCause === "open-tasks") {
+        if (milestone.stopCause !== "failed-round") {
           verifyMilestone(tx, operationId, milestone, options);
           if (tx.currentMilestone(operationId)?.position !== milestone.position) continue;
         }

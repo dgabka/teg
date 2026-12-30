@@ -29,13 +29,13 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
     passVerifiedMilestone(tx, operationId, milestone, options);
     return;
   }
-  if (milestone.stopCause) return;
   // Done Tasks cannot move or be edited, so this also detects a fix that produced no commit.
   const doneTasks = segmentTasks(tx, operationId, position).filter(task => task.state === "done").length;
   if (unchanged && latest.doneTasks === doneTasks && !repeat) {
     if (latest.state === "passed") passVerifiedMilestone(tx, operationId, milestone, options);
     return;
   }
+  if (milestone.stopCause) return;
   if (latest && stopAtReviewCycleLimit(tx, operationId, milestone, latest.number,
     latest.state === "failed" ? "failed-round" : "open-tasks", options)) return;
   recordMilestoneBases(tx, operationId, milestone);

@@ -2,13 +2,15 @@ import type { JournalReport, PlanTask } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
+import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
 import { validatePlan } from "./submit-plan.ts";
 
 export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalReport, { kind: "amend-plan" }>, options: KernelOptions) {
   const { operationId, planVersion, changes } = input;
   const operation = tx.operation(operationId);
   if (operation?.directorId !== directorId) return reject("invalid-message");
-  const reopening = operation.state === "delivering" && !tx.operationOutcome(operationId);
+  const reopening = operation.state === "delivering";
+  const delivered = tx.operationOutcome(operationId) !== undefined;
   if (!reopening && !tx.currentMilestone(operationId)) return reject("invalid-plan", "The Operation has no open segment.");
   const accepted = tx.latestPlan(operationId)!;
   if (accepted.version !== planVersion) return reject("plan-version-mismatch");
@@ -16,9 +18,15 @@ export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalRepo
   const oldSegmentCount = segments.length;
   if (reopening) {
     if (changes.some(change => change.kind !== "add-task" || change.at.segment !== oldSegmentCount)) {
-      return reject("invalid-plan", "Only Tasks in the final segment can be added before reporting the outcome.");
+      return reject("invalid-plan", "Only Tasks in the final segment can be added after it passed.");
     }
-    tx.reopenFinalMilestone(operationId, oldSegmentCount, operation.definition.gates.length > 0);
+    tx.reopenFinalMilestone(operationId, oldSegmentCount, delivered || operation.definition.gates.length > 0);
+    if (delivered) {
+      for (const work of tx.operationWorkRepositories(operationId)) {
+        const push = tx.latestPush(work.id);
+        if (push && tx.pullRequestEffect(push.request.id)?.rerun?.state === "requested") tx.setForgeRerun(push.request.id, null);
+      }
+    }
   }
   const current = tx.currentMilestone(operationId)!;
   const stored = new Map(tx.planTasks(operationId).map(task => [task.planTask!.key, task]));
@@ -33,6 +41,7 @@ export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalRepo
   };
   for (const change of changes) {
     if (change.kind === "add-segment") {
+      if (delivered) return reject("invalid-plan", "Cannot add a segment after delivery began.");
       segments.push({ milestone: change.milestone, tasks: [] });
       continue;
     }
@@ -94,5 +103,9 @@ export function amendPlan(tx: Tx, directorId: string, input: Extract<JournalRepo
   }
   tx.acceptPlan(operationId, tx.insertPlan(operationId, null, checked.value));
   tx.appendEvent({ kind: "plan-amended", goalId: operation.goalId, agentId: directorId, at });
+  if (reopening) {
+    const round = tx.latestGateRound(operationId, current.position);
+    if (round) stopAtReviewCycleLimit(tx, operationId, current, round.number, "open-tasks", options);
+  }
   return ok(undefined);
 }

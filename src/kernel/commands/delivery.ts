@@ -18,9 +18,13 @@ export function requestOperationOutcome(tx: Tx, operationId: string, options: Ke
   if (tx.currentMilestone(operationId)) return;
   const { directorId, goalId } = tx.operation(operationId)!;
   const { version, plan } = tx.latestPlan(operationId)!;
-  const repositories = changedRepositories(tx, operationId).map(work => work.repository);
+  const repositories = changedRepositories(tx, operationId).filter(work => !work.branch).map(work => work.repository);
+  if (tx.operationOutcome(operationId) && !repositories.length) {
+    deliverVerifiedHeads(tx, operationId, options);
+    return;
+  }
   requestOperationNotice(tx, { operationId, goalId }, `Final Milestone passed. Use report_operation_outcome with planVersion ${version}. ` +
-    `Changed repositories: ${JSON.stringify(repositories)}. Or add Tasks to segment ${plan.segments.length} with amend_plan.`, options, directorId);
+    `Repositories needing delivery details: ${JSON.stringify(repositories)}. Or add Tasks to segment ${plan.segments.length} with amend_plan.`, options, directorId);
 }
 
 // Run both before reading remotes and in the transaction accepting the report.
@@ -46,10 +50,10 @@ export function prepareDeliveries(tx: Tx, directorId: string, report: Outcome) {
     }
     return ok([{ work, repository, branch, checkBranch, ...push.request.pullRequest }]);
   }
-  if (tx.operationOutcome(operationId)) return reject("operation-not-deliverable");
   const { planVersion, deliveries } = report;
   if (tx.latestPlan(operationId)!.version !== planVersion) return reject("plan-version-mismatch");
-  const changed = changedRepositories(tx, operationId);
+  const changed = changedRepositories(tx, operationId).filter(work => !work.branch);
+  if (!changed.length && tx.operationOutcome(operationId)) return reject("operation-not-deliverable");
   const names = new Map(deliveries.map(entry => [entry.repository, entry]));
   if (changed.length !== deliveries.length || names.size !== deliveries.length) return reject("invalid-deliveries");
   const ids = [...tx.goalWorkIds(), ...tx.attemptAndAgentIds()];
@@ -78,11 +82,16 @@ export function reportOperationOutcome(tx: Tx, directorId: string, report: Outco
     if (check?.repository !== repository || check.branch !== branch) return reject("invalid-message");
     if (check.status !== "available") return reject(check.status, repository);
   }
-  if (report.kind === "report-operation-outcome") tx.recordOperationOutcome(report.operationId, report.summary, options.clock.now());
+  const previousOutcome = tx.operationOutcome(report.operationId);
+  if (report.kind === "report-operation-outcome" && !previousOutcome) {
+    tx.recordOperationOutcome(report.operationId, report.summary, options.clock.now());
+  }
   for (const { work, repository, branch, title, body } of prepared.value) {
     if (report.kind === "deliver-again") {
       const previous = tx.latestPush(work.id)!.request;
-      if (tx.pullRequestEffect(previous.id)) tx.setPullRequestStage(previous.id, "draft");
+      const priorDraft = tx.pullRequestEffect(previous.id);
+      if (priorDraft && branch !== previous.branch) tx.abandonPullRequest(previous.id);
+      else if (priorDraft) tx.setPullRequestStage(previous.id, "draft");
       // A stopped push never acquired a lease. A new branch must still be absent at push time.
       tx.requestGit({ kind: "push-branch", id: options.newId(), workRepositoryId: work.id, repository, branch,
         commit: previous.commit, lastPushed: branch === previous.branch ? previous.lastPushed : null, after: null, pullRequest: { title, body } });
@@ -93,8 +102,60 @@ export function reportOperationOutcome(tx: Tx, directorId: string, report: Outco
     requestDelivery(tx, { workRepositoryId: work.id, repository, branch, gitDir: work.checkout!.gitDir,
       commit: work.resultCommit!, github: work.deliveryKind === "github" }, options, { title, body });
   }
-  if (!prepared.value.length) finishOperationDelivery(tx, report.operationId, options);
+  if (report.kind === "report-operation-outcome") {
+    deliverVerifiedHeads(tx, report.operationId, options, !!previousOutcome && prepared.value.length > 0);
+  }
   return ok(undefined);
+}
+
+function deliverVerifiedHeads(tx: Tx, operationId: string, options: KernelOptions, addedDelivery = false) {
+  const at = options.clock.now();
+  const works = changedRepositories(tx, operationId);
+  const revised = addedDelivery || works.some(work => (work.deliveryKind === "github"
+    ? tx.latestPush(work.id) : tx.latestBranchDelivery(work.id))?.request.commit !== work.resultCommit);
+  for (const work of works) {
+    const { id: workRepositoryId, branch, repository, resultCommit: commit, checkout } = work;
+    if (!branch || !repository || !commit || !checkout) throw new Error("Missing verified delivery target");
+    const github = work.deliveryKind === "github";
+    const target = { workRepositoryId, repository, branch, gitDir: checkout.gitDir, commit, github };
+    if (!github) {
+      if (tx.latestBranchDelivery(work.id)?.request.commit !== commit) requestDelivery(tx, target, options);
+      continue;
+    }
+    const push = tx.latestPush(work.id)!;
+    const pr = tx.pullRequestEffect(push.request.id);
+    // Initial deliveries and already queued pushes need no second request.
+    if (push.request.commit !== commit) {
+      if (pr?.rerun?.state === "requested") tx.setForgeRerun(pr.request.id, null);
+      if (pr && (pr.stage === "mark-ready" || pr.stage === "waiting" || pr.stage === "draft")) tx.setPullRequestStage(pr.request.id, "draft");
+      if (push.result?.status === "remote-branch-changed") {
+        const id = options.newId();
+        tx.requestGit({ ...push.request, id, commit, after: null });
+        tx.finishGit(id, push.result);
+      } else requestDelivery(tx, target, options, push.request.pullRequest);
+    } else if (pr?.stage === "ready") {
+      tx.setPullRequestStage(pr.request.id, "return-to-draft");
+    } else if (pr?.stage === "waiting" || pr?.stage === "mark-ready" || pr?.stage === "draft") {
+      resumeOperationCI(tx, pr, at, revised);
+    }
+  }
+  finishOperationDelivery(tx, operationId, options);
+}
+
+export function resumeOperationCI(tx: Tx, pr: NonNullable<ReturnType<Tx["pullRequestEffect"]>>, at: number, revised = false) {
+  const { ci, request: { id } } = pr;
+  // A read already in flight must not be accepted as the first read after the pause.
+  const next = Math.max(at, (pr.retryAt ?? -1) + 1);
+  if (ci?.state === "waived" || (ci?.state === "failed" && !revised)) {
+    if (pr.stage === "draft") tx.deferPullRequest(id, null, next);
+    else tx.setPullRequestStage(id, "draft", next);
+  } else if (ci) {
+    tx.restartForgeLimits(id, at);
+    tx.setForgeRerun(id, null);
+    tx.setForgeGate(id, ci.state === "pending" ? { state: "pending", replacedRuns: ci.replacedRuns } : { state: "waiting" }, "waiting", next);
+  } else {
+    tx.setPullRequestStage(id, null); // The commit may not have been inspected before the pause.
+  }
 }
 
 export function requestDelivery(tx: Tx, target: Branch & { workRepositoryId: number; gitDir: string; commit: string; github: boolean },
@@ -136,7 +197,7 @@ export function pullRequestChecked(tx: Tx, id: string, readAt: number, reply: { 
   options: KernelOptions) {
   const pr = tx.pullRequestEffect(id);
   if (!pr) return reject("invalid-message");
-  if (pr.stage !== "draft" || pr.retryAt !== readAt) return ok(undefined);
+  if (pr.stage !== "draft" || pr.retryAt !== readAt || !tx.forgeDeliveryActive(pr.request.workRepositoryId)) return ok(undefined);
   const next = Math.max(options.clock.now(), readAt) + 30_000;
   if ("error" in reply) {
     if (reply.closed) recordClosure(tx, id, reply.error, options);
@@ -152,12 +213,13 @@ export function pullRequestChecked(tx: Tx, id: string, readAt: number, reply: { 
 export function releaseDrafts(tx: Tx, workRepositoryId: number, id: string, at: number) {
   const goal = tx.goalForRepository(workRepositoryId)!;
   if (goal.taskId) return tx.setPullRequestStage(id, "mark-ready");
+  if (!tx.forgeDeliveryActive(workRepositoryId)) return;
   const waiting = [];
   for (const work of changedRepositories(tx, tx.operationIdForGoal(goal.id)!)) {
     if (work.deliveryKind !== "github") continue;
     const push = tx.latestPush(work.id);
     const pr = push && tx.pullRequestEffect(push.request.id);
-    if (!pr || pr.closed || pr.request.commit !== work.resultCommit || !pr.stage) return;
+    if (!pr || pr.closed || pr.request.commit !== work.resultCommit || !pr.stage || pr.stage === "return-to-draft") return;
     if (pr.stage === "ready" || pr.stage === "mark-ready") continue;
     // Do not cancel a sibling's due CI read just because this read finished first.
     if (pr.stage === "waiting" && pr.retryAt !== null && pr.retryAt <= at) return;
@@ -183,6 +245,7 @@ export function finishOperationDelivery(tx: Tx, operationId: string, options: Ke
       links.push(`${work.repository}: ${pr.result.url}`);
     }
   }
+  tx.clearDeliveryCycleStop(operationId);
   tx.readyGoal(goalId);
   tx.appendEvent({ kind: "goal-ready", goalId, at: options.clock.now() });
   requestOperationNotice(tx, { operationId, goalId }, [`Goal ready. ${tx.operationOutcome(operationId)!.summary}`, ...links].join("\n"), options);

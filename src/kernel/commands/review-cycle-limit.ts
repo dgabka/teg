@@ -25,7 +25,7 @@ export function stopAtReviewCycleLimit(tx: Tx, operationId: string, milestone: M
 export function raiseLimit(tx: Tx, { goalId, cycles, commits }: RaiseLimitRequest, options: KernelOptions) {
   if (!tx.goalById(goalId)) return reject("unknown-goal");
   const operationId = tx.operationIdForGoal(goalId);
-  const milestone = operationId && tx.currentMilestone(operationId);
+  const milestone = operationId && (tx.currentMilestone(operationId) ?? tx.finalMilestone(operationId));
   if (!operationId || !milestone || !milestone.stopCause) return reject("milestone-not-stopped");
   const heads = tx.operationWorkRepositories(operationId).map(work => work.resultCommit!);
   if (commits.length < heads.length) return reject("commit-required");

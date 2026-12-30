@@ -141,10 +141,11 @@ const operationOverview = Type.Object({
     startCommit: Type.Union([commitId, Type.Null()]), deliveryKind: Type.Union([Type.Literal("local"), Type.Literal("github")]),
     checkoutError: Type.Optional(checkoutError) }, exact)),
 }, exact);
-export const reviewCycleStopCause = Type.Union([Type.Literal("failed-round"), Type.Literal("open-tasks")]);
+export const reviewCycleStopCause = Type.Union([Type.Literal("failed-round"), Type.Literal("open-tasks"), Type.Literal("failed-ci")]);
 export const reviewCycleStopText = {
   "failed-round": "Gate verification failed",
   "open-tasks": "Fix Tasks require another round",
+  "failed-ci": "The forge Gate failed",
 } as const;
 const milestoneGateWaiver = Type.Object({ gate: nonblank, author: Type.Literal("user"), at: Type.Integer() }, exact);
 export type MilestoneGateWaiver = Static<typeof milestoneGateWaiver>;
@@ -171,6 +172,7 @@ const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
 }, exact);
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const rerunFailedCI = Type.Object({ taskId: id }, exact);
+export const rerunOperationCI = Type.Object({ operationId: id, repository: repositoryFields.address }, exact);
 export const listGoals = Type.Object({}, exact);
 const ciResultRef = Type.Object({ name: Type.String(), url: Type.String() }, exact);
 const forgeGateFailure = Type.Object({
@@ -230,6 +232,8 @@ const baseMessages = {
     sequence, ...sendBackTask.properties }, exact),
   chiefRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-failed-ci"),
     sequence, ...rerunFailedCI.properties }, exact),
+  directorRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-operation-ci"),
+    sequence, ...rerunOperationCI.properties }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), ...goalIds.properties }, exact),
   acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
     commit: Type.Optional(commitId) }, exact),
@@ -384,7 +388,8 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
-  messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates, messages.reportVerdict,
+  messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates,
+  messages.directorRerunFailedCI, messages.reportVerdict,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

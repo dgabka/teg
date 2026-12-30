@@ -45,6 +45,7 @@ import { gateRepeats } from "./migrations/039-gate-repeats.ts";
 import { verdictGates } from "./migrations/040-verdict-gates.ts";
 import { reviewCycleLimits } from "./migrations/041-review-cycle-limits.ts";
 import { closedPullRequests } from "./migrations/044-closed-pull-requests.ts";
+import { ciReviewCycleStops } from "./migrations/045-ci-review-cycle-stops.ts";
 import { operationOutcomes } from "./migrations/043-operation-outcomes.ts";
 import { milestoneGateWaivers } from "./migrations/042-milestone-gate-waivers.ts";
 
@@ -124,7 +125,7 @@ export type PullRequestDelivery = { kind: "deliver-pull-request"; id: string; wo
   /** The pull request number, once an earlier delivery has recorded it. */
   recorded?: number };
 export type PullRequestRef = { number: number; nodeId: string; url: string };
-export type PullRequestResult = PullRequestRef | { error: string };
+export type PullRequestResult = PullRequestRef | { error: string; closed?: true; superseded?: true };
 export type DraftResult = { draft: boolean } | { error: string; closed?: true };
 export type FetchForgeLogs = { kind: "fetch-forge-logs"; id: string; workRepositoryId: number; repository: string;
   pullRequest: PullRequestRef; reason: ForgeGateFailure["reason"]; timeoutMs?: number; jobIds: number[];
@@ -419,6 +420,9 @@ export function openRecord(path: string) {
   // A push must not overtake an unfinished change to the pull request's draft state.
   const changingDraft = `SELECT 1 FROM pull_request_effects pr
     WHERE pr.work_repository_id = git_effects.work_repository_id AND pr.stage IN ('mark-ready', 'return-to-draft')`;
+  const forgeDeliveryActive = (workId: string) => `NOT EXISTS (
+    SELECT 1 FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id
+    JOIN milestones m ON m.operation_id = o.id WHERE w.id = ${workId} AND m.state <> 'passed')`;
   function readGoal(key: "id" | "task_id", value: string) {
     return db.prepare(`SELECT id, task_id AS taskId, state, title FROM goals WHERE ${key} = ?`).get(value) as Goal | undefined;
   }
@@ -660,6 +664,7 @@ export function openRecord(path: string) {
         .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates), JSON.stringify(gateRepositories));
     },
     goalForTask, goalById, goalForRepository,
+    forgeDeliveryActive: (id: number) => db.prepare(`SELECT 1 WHERE ${forgeDeliveryActive("?")}`).get(id) !== undefined,
     insertPlan(operationId: string, attemptId: string | null, plan: Plan) {
       return db.prepare(`INSERT INTO plans (operation_id, version, attempt_id, plan)
         SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ? FROM plans WHERE operation_id = ? RETURNING version`)
@@ -680,7 +685,10 @@ export function openRecord(path: string) {
     reviewCycleLimit,
     stopForReviewCycleLimit(operationId: string, position: number, cause: ReviewCycleStopCause) {
       return db.prepare(`UPDATE milestones SET review_cycle_stop = ? WHERE operation_id = ? AND position = ?
-        AND state = 'reached' AND review_cycle_stop IS NULL`).run(cause, operationId, position).changes === 1;
+        AND state = ? AND review_cycle_stop IS NULL`).run(cause, operationId, position, cause === "failed-ci" ? "passed" : "reached").changes === 1;
+    },
+    clearDeliveryCycleStop(operationId: string) {
+      db.prepare("UPDATE milestones SET review_cycle_stop = NULL WHERE operation_id = ? AND review_cycle_stop = 'failed-ci'").run(operationId);
     },
     recordReviewCycleRaise(operationId: string, position: number, raise: { previous: number; cycles: number; at: number; commits: string[] }) {
       db.prepare(`INSERT INTO review_cycle_raises (operation_id, position, previous_limit, new_limit, author, at, commits)
@@ -691,6 +699,11 @@ export function openRecord(path: string) {
     reopenFinalMilestone(operationId: string, position: number, gated: boolean) {
       db.prepare("UPDATE milestones SET state = ? WHERE operation_id = ? AND position = ? AND state = 'passed'")
         .run(gated ? "reached" : "pending", operationId, position);
+    },
+    finalMilestone(operationId: string) {
+      const row = db.prepare(`SELECT ${milestoneColumns} FROM milestones WHERE operation_id = ? ORDER BY position DESC LIMIT 1`)
+        .get(operationId) as Parameters<typeof milestoneRow>[0] | undefined;
+      if (row) return milestoneRow(row);
     },
     currentMilestone(operationId: string) {
       const row = db.prepare(`SELECT ${milestoneColumns} FROM milestones WHERE operation_id = ? AND state <> 'passed' ORDER BY position LIMIT 1`)
@@ -773,7 +786,8 @@ export function openRecord(path: string) {
         .run(passed ? "passed" : "failed", operationId, position, number);
     },
     passVerifiedMilestone(operationId: string, position: number) {
-      db.prepare("UPDATE milestones SET state = 'passed', review_cycle_stop = NULL WHERE operation_id = ? AND position = ? AND state = 'reached'")
+      db.prepare(`UPDATE milestones SET state = 'passed', review_cycle_stop = CASE WHEN review_cycle_stop = 'failed-ci' THEN review_cycle_stop END
+        WHERE operation_id = ? AND position = ? AND state = 'reached'`)
         .run(operationId, position);
     },
     planTasks(operationId: string) {
@@ -974,8 +988,13 @@ export function openRecord(path: string) {
     closePullRequest(id: string) {
       db.prepare("UPDATE pull_request_effects SET closed = 1 WHERE id = ?").run(id);
     },
-    deferPullRequest(id: string, error: string, retryAt: number) {
+    deferPullRequest(id: string, error: string | null, retryAt: number) {
       db.prepare("UPDATE pull_request_effects SET error = ?, retry_at = ? WHERE id = ?").run(error, retryAt, id);
+    },
+    abandonPullRequest(id: string) {
+      // An unfinished update must not block delivery to the replacement branch.
+      db.prepare(`UPDATE pull_request_effects SET stage = 'draft', retry_at = NULL,
+        result = COALESCE(result, '{"error":"Replaced by delivery to a new branch","superseded":true}') WHERE id = ?`).run(id);
     },
     setPullRequestStage(id: string, stage: PullRequestStage | null, retryAt: number | null = null) {
       db.prepare("UPDATE pull_request_effects SET stage = ?, error = NULL, retry_at = ?, closed = 0 WHERE id = ?").run(stage, retryAt, id);
@@ -1111,7 +1130,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 41) db.exec(milestoneGateWaivers);
       if (typeof version === "number" && version >= 0 && version <= 42) db.exec(operationOutcomes);
       if (typeof version === "number" && version >= 0 && version <= 43) db.exec(closedPullRequests);
-      else if (version !== 44) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 44) db.exec(ciReviewCycleStops);
+      else if (version !== 45) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -1191,7 +1211,10 @@ export function openRecord(path: string) {
       .all() as { id: string }[]).map(({ id }) => id),
     workspace: (agentId: string, repository: string) => workspaceIntent(agentId, repository) ?? undefined,
     ciReadPending: (id: string, readAt: number) => db.prepare(`SELECT 1 FROM pull_request_effects
-      WHERE id = ? AND stage = 'waiting' AND retry_at = ?`).get(id, readAt) !== undefined,
+      WHERE id = ? AND stage = 'waiting' AND retry_at = ? AND ${forgeDeliveryActive("work_repository_id")}`).get(id, readAt) !== undefined,
+    pullRequestStagePending: (id: string, stage: "mark-ready" | "draft", readAt?: number) => db.prepare(`SELECT 1 FROM pull_request_effects
+      WHERE id = ? AND stage = ? AND (? IS NULL OR retry_at = ?) AND ${forgeDeliveryActive("work_repository_id")}`)
+      .get(id, stage, readAt ?? null, readAt ?? null) !== undefined,
     ciRerunPending: (id: string, rerunId: string) => db.prepare(`SELECT 1 FROM pull_request_effects
       WHERE id = ? AND json_extract(rerun, '$.state') = 'requested' AND json_extract(rerun, '$.rerunId') = ?`)
       .get(id, rerunId) !== undefined,
@@ -1220,7 +1243,8 @@ export function openRecord(path: string) {
           AND json_extract(previous.result, '$.nodeId') IS NOT NULL
           ORDER BY previous.rowid DESC LIMIT 1) AS recorded FROM pull_request_effects pr WHERE (retry_at IS NULL OR retry_at <= ?)
         AND ((result IS NULL AND ${firstPullRequest}) OR (json_extract(result, '$.nodeId') IS NOT NULL
-          AND (stage IS NULL OR stage IN ('waiting', 'mark-ready', 'return-to-draft') OR (stage = 'draft' AND retry_at IS NOT NULL)))) ORDER BY rowid`).all(now).map(row => {
+          AND (stage IS NULL OR stage = 'return-to-draft' OR (${forgeDeliveryActive("pr.work_repository_id")}
+            AND (stage IN ('waiting', 'mark-ready') OR (stage = 'draft' AND retry_at IS NOT NULL)))))) ORDER BY rowid`).all(now).map(row => {
         const request = JSON.parse(row.request as string) as PullRequestDelivery;
         if (row.result === null) return { ...request, ...(row.recorded !== null && { recorded: row.recorded as number }) };
         if (row.stage === null) return { ...request, kind: "inspect-workflows" as const };

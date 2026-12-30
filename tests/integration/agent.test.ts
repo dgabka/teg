@@ -14,7 +14,7 @@ import { createKernel } from "../../src/kernel/index.ts";
 import { agentDirectory, agentsDirectory, programs, repositoryPaths, tegPaths } from "../../src/paths.ts";
 import { maxFrameBytes } from "../../src/protocol/index.ts";
 import { openRecord } from "../../src/record/index.ts";
-import { bareRepository, fakeClock, fakeModelLogin, fixtureGit, fixtureGitConfig, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
+import { bareRepository, fakeClock, fakeForge, fakeModelLogin, fixtureGit, fixtureGitConfig, passStartupProbe, startPrivateRex, startScriptedModel } from "../../src/testkit/index.ts";
 
 process.env.GIT_CONFIG_GLOBAL = fixtureGitConfig;
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -607,14 +607,16 @@ for (const [scenario, name] of [
   ["dirty", "an Engineer that leaves an untracked file is not reused"],
   ["blocked", "the Director amends a blocked Task and the same Conversation completes it"],
   ["fix", "the Director reads a failed command Gate output and adds a fix that passes the Milestone"],
+  ["ci-fix", "the Director reads failed CI logs and delivers a verified fix to the same draft"],
   ["verdict", "a reviewer and QA resume their Conversations and verify a fix in two repositories"],
   ["verdict-dirty", "QA with an edited Workspace is replaced by an Agent at the exact heads"],
 ]) test(name, { timeout: 45_000, skip: linux }, async t => {
   const dirty = scenario === "dirty";
   const needsFix = scenario === "fix";
+  const ciFix = scenario === "ci-fix";
   const verdicts = scenario.startsWith("verdict");
   const dirtyQA = scenario === "verdict-dirty";
-  const addFix = needsFix || verdicts;
+  const addFix = needsFix || verdicts || ciFix;
   const rex = await startPrivateRex();
   t.after(() => rex.close());
   const { paths } = rex;
@@ -622,9 +624,38 @@ for (const [scenario, name] of [
   const repositories = await Promise.all(["library", "consumer"].map(async name => {
     const root = join(paths.home, name);
     await mkdir(root);
-    return bareRepository(root);
+    const repo = await bareRepository(root);
+    const repository = ciFix ? `https://forge.example.invalid/work/${name}` : repo.source;
+    if (ciFix) {
+      await mkdir(join(repo.author, ".github/workflows"), { recursive: true });
+      await writeFile(join(repo.author, ".github/workflows/check.yml"), "on: push\n");
+      fixtureGit(repo.author, "add", ".github");
+      fixtureGit(repo.author, "commit", "-m", "Define CI");
+      fixtureGit(repo.author, "push", repo.source, "main");
+      fixtureGit(repo.author, "remote", "add", "origin", repository);
+    }
+    return { ...repo, repository, address: ciFix ? repo.author : repo.source };
   }));
   const [library, consumer] = repositories;
+  if (ciFix) {
+    const config = process.env.GIT_CONFIG_GLOBAL;
+    t.after(() => { process.env.GIT_CONFIG_GLOBAL = config!; });
+    process.env.GIT_CONFIG_GLOBAL = join(paths.home, "gitconfig");
+    await writeFile(process.env.GIT_CONFIG_GLOBAL, repositories.map(({ source, repository }) =>
+      `[url "${source}"]\n  insteadOf = ${repository}\n`).join(""));
+  }
+  const clock = ciFix ? fakeClock(Date.now()) : undefined;
+  const mock = fakeForge();
+  mock.jobLogs.set(100, "Expected shared API in CI");
+  const forge = { ...mock.forge, async readCI({ repository, commit }: Parameters<typeof mock.forge.readCI>[0]) {
+    const target = repositories.find(repo => repo.repository === repository)!;
+    const failed = target === library && fixtureGit(target.source, "show", `${commit}:api.txt`) === "broken API";
+    const url = repository + "/actions/runs/99";
+    mock.setCI(repository, commit, [{ name: "API check", url, status: failed ? "failed" : "passed",
+      ...(failed && { conclusion: "failure", failingJobs: [{ id: 100, name: "API test" }] }) }]);
+    return mock.forge.readCI({ repository, commit });
+  } };
+  const branch = "fix/shared-api";
   const qaInstructions = dirtyQA ? "x".repeat(64 * 1024) : "Test the library and consumer";
   const goalRequest = dirtyQA ? "q".repeat(maxFrameBytes / 2 - 2) : "Plan the library and consumer";
   const definition = { name: "build", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1, review: 1, qa: 1 }, reviewCycleLimit: 2,
@@ -632,20 +663,20 @@ for (const [scenario, name] of [
       { kind: "verdict" as const, name: "QA", role: "qa", instructions: qaInstructions }]
       : scenario === "clean" || needsFix ? [{ kind: "command" as const, name: "Shared API", repository: library.source,
         command: `IFS= read -r line < api.txt && test "$line" = 'shared API' && test ! -e .git || { echo 'Expected shared API'; exit 1; }`,
-        timeoutMs: 8_000 }] : [] };
-  const firstTask = { key: "library", role: "engineer", repository: library.source, instructions: "Write the shared API", dependencies: [] };
-  const secondTask = { key: "consumer", role: "engineer", repository: consumer.source, instructions: "Use the shared API", dependencies: ["library"] };
-  const segments = verdicts ? [{ tasks: [firstTask, secondTask] }]
+        timeoutMs: 8_000 }] : ciFix ? [{ kind: "command" as const, name: "API file", command: "test -s api.txt", timeoutMs: 8_000 }] : [] };
+  const firstTask = { key: "library", role: "engineer", repository: library.repository, instructions: "Write the shared API", dependencies: [] };
+  const secondTask = { key: "consumer", role: "engineer", repository: consumer.repository, instructions: "Use the shared API", dependencies: ["library"] };
+  const segments = verdicts || ciFix ? [{ tasks: [firstTask, secondTask] }]
     : [{ milestone: "Library", tasks: [firstTask] }, { tasks: [secondTask] }];
   const prompt = "Start the library and consumer work";
   let modelAssertion: unknown;
-  const endpoint = await startScriptedModel(Array.from({ length: verdicts ? 54 : needsFix ? 36 : 24 }, () => (body: string) => {
+  const endpoint = await startScriptedModel(Array.from({ length: verdicts || ciFix ? 54 : needsFix ? 36 : 24 }, () => (body: string) => {
     const { input } = JSON.parse(body) as { input: { role?: string; type?: string; content?: { text?: string }[]; output?: string }[] };
     const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
     try {
       const last = text(input.at(-1)!);
       if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: goalRequest,
-        definition: definition.name, repositories: repositories.map(({ source }) => ({ address: source })) } };
+        definition: definition.name, repositories: repositories.map(({ address }) => ({ address })) } };
       if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
       if (last.includes('Plan Task "library": Attempt reported blocked')) {
         const submitted = input.find(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))!;
@@ -654,6 +685,22 @@ for (const [scenario, name] of [
       }
       const lastMessage = input.findLastIndex(entry => entry.role === "user");
       const notice = text(input[lastMessage]);
+      if (ciFix && /^Operation: .+$/m.test(notice)) {
+        const operationId = /^Operation: (.+)$/m.exec(notice)![1];
+        const outputs = input.slice(lastMessage + 1).filter(entry => entry.type === "function_call_output");
+        if (notice.includes("Final Milestone passed") && !outputs.length) {
+          return { tool: "report_operation_outcome", args: { operationId, planVersion: 1, summary: "Update both APIs",
+            deliveries: repositories.map(({ repository }, i) => ({ repository, branch, title: `Update API ${i}`, description: "Repair the shared API" })) } };
+        }
+        if (notice.includes("Forge Gate failed.")) {
+          if (!outputs.length) return { tool: "read", args: { path: /API test \(job 100\): (.+)$/m.exec(notice)![1] } };
+          if (outputs.length === 1) {
+            assert.match(outputs[0].output!, /Expected shared API in CI/);
+            return { tool: "amend_plan", args: { operationId, planVersion: 1,
+              changes: [{ kind: "add-task", at: { segment: 1 }, task: { ...firstTask, key: "fix", instructions: "Fix the shared API" } }] } };
+          }
+        }
+      }
       if (notice.includes("Gate verification passed")) return "Noted";
       if (notice.includes("Command Gate verification failed") || notice.includes("Gate verification failed")) {
         const report = /^Attachment in your private directory: (.+)$/m.exec(notice)![1];
@@ -726,18 +773,18 @@ for (const [scenario, name] of [
       const second = brief.includes("Use the shared API");
       const retry = brief.includes("Use the API draft");
       const fix = brief.includes("Fix the shared API");
-      const repo = second ? consumer.source : library.source;
+      const repo = second ? consumer.repository : library.repository;
       assert.ok(brief.includes(`Repository this Task changes: ${JSON.stringify(repo)}`));
       if (!outputs.length) {
         const workspace = /^Workspace: (.+)$/m.exec(brief)![1];
-        const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.source)}: `))!;
-        const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.source)}: `.length)) as string;
+        const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.repository)}: `))!;
+        const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.repository)}: `.length)) as string;
         if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty);
         if (scenario === "blocked" && !second && !retry) {
           return { tool: "bash", args: { command: `printf 'shared API\\n' > ${JSON.stringify(join(workspace, "draft.txt"))}` } };
         }
         if (retry) assert.ok(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")));
-        const write = second ? verdicts ? "printf 'client API\\n' > api.txt" : `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
+        const write = second ? verdicts || ciFix ? "printf 'client API\\n' > api.txt" : `cp ${JSON.stringify(join(libraryWorkspace, "api.txt"))} api.txt`
           : retry ? "mv draft.txt api.txt" : `printf '${addFix && !fix ? "broken API" : "shared API"}\\n' > api.txt${dirty ? "; printf 'keep me' > scratch.txt" : ""}`;
         return { tool: "bash", args: { command: `set -e; cd ${JSON.stringify(workspace)}; ${write}; git add api.txt; ` +
           `git commit -m 'Add ${second ? "consumer" : "library"} API'; git rev-parse HEAD` } };
@@ -760,9 +807,10 @@ for (const [scenario, name] of [
     ["planner", { kind: "specialist" as const, env }], ["engineer", { kind: "specialist" as const, env }],
     ["review", { kind: "specialist" as const, env }], ["qa", { kind: "specialist" as const, env }]]);
   const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
-    host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url),
+    ...(ciFix && { clock, forge, forges: [{ host: "forge.example.invalid", kind: "github" as const }] }) });
   const record = openRecord(paths.record);
-  const deadline = Date.now() + (verdicts ? 38_000 : needsFix ? 29_000 : 22_000);
+  const deadline = Date.now() + (verdicts || ciFix ? 38_000 : needsFix ? 29_000 : 22_000);
   const tasks = () => record.taskStatuses().filter(task => task.planTask);
   async function waitFor(condition: () => boolean, message: string) {
     while (!condition()) {
@@ -784,6 +832,24 @@ for (const [scenario, name] of [
     assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" || addFix ? 3 : 2);
     assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || addFix ? 2 : 1);
     const libraryHead = fix?.resultCommit ?? first.resultCommit;
+    if (ciFix) {
+      await waitFor(() => mock.reads.some(read => read.repository === library.repository && read.commit === libraryHead), "Fixed CI was not read");
+      for (let i = 0; i < 3 && record.operationStatuses()[0].state !== "ready"; i++) {
+        clock!.advance(30_001);
+        await daemon.renewModelTokens();
+      }
+      await waitFor(() => record.operationStatuses()[0].state === "ready", "Both pull requests did not become ready");
+      assert.deepEqual(mock.pullRequests.map(pr => [pr.repository, pr.branch, pr.draft]),
+        repositories.map(repo => [repo.repository, branch, false]));
+      assert.deepEqual(mock.logReads, [{ repository: library.repository, jobId: 100 }]);
+      const original = record.attempt(first.attemptId!)!.reported!.commit;
+      assert.deepEqual(record.operationStatuses()[0].milestones![0].round?.heads.map(head => head.commit), [libraryHead, second.resultCommit]);
+      assert.equal(record.operationStatuses()[0].milestones![0].round?.number, 2);
+      assert.equal(record.events().filter(event => event.kind === "branch-pushed").length, 3);
+      assert.ok(mock.reads.some(read => read.commit === original));
+      assert.equal(fixtureGit(library.source, "rev-parse", branch), libraryHead);
+      assert.equal(fixtureGit(consumer.source, "rev-parse", branch), second.resultCommit);
+    }
     if (scenario === "clean" || needsFix) {
       await waitFor(() => record.operationStatuses()[0].state === "delivering", "Command Gates did not pass");
       const milestones = record.operationStatuses()[0].milestones!;
@@ -827,9 +893,11 @@ for (const [scenario, name] of [
       assert.equal(readFileSync(join(kept[0].path, "scratch.txt"), "utf8"), "keep me");
     } else assert.deepEqual(kept, []);
     for (const [i, task] of [fix ?? first, second].entries()) {
-      const { kernelDir } = repositoryPaths(paths.state, repositories[i].source);
-      assert.equal(fixtureGit(kernelDir, "show", `${task.resultCommit}:api.txt`), verdicts && i === 1 ? "client API" : "shared API");
-      const parent = addFix && i === 0 ? record.attempt(first.attemptId!)?.reported?.commit : repositories[i].first;
+      const { kernelDir } = repositoryPaths(paths.state, repositories[i].repository);
+      const content = i === 1 && (verdicts || ciFix) ? "client API" : "shared API";
+      assert.equal(fixtureGit(kernelDir, "show", `${task.resultCommit}:api.txt`), content);
+      const parent = addFix && i === 0 ? record.attempt(first.attemptId!)?.reported?.commit :
+        ciFix ? fixtureGit(repositories[i].source, "rev-parse", "main") : repositories[i].first;
       assert.equal(fixtureGit(kernelDir, "rev-parse", `${task.resultCommit}^`), parent);
     }
   } finally {

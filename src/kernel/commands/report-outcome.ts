@@ -7,7 +7,7 @@ import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { amendPlan } from "./amend-plan.ts";
 import { finishVerdictTask, recordVerdict, repeatFailedGates } from "./command-gate.ts";
-import { finishOperationDelivery, recordClosure, releaseDrafts, reportDeliveryBlocker, reportOperationOutcome, requestDelivery } from "./delivery.ts";
+import { finishOperationDelivery, recordClosure, releaseDrafts, reportDeliveryBlocker, reportOperationOutcome, requestDelivery, resumeOperationCI } from "./delivery.ts";
 import type { BranchChecks } from "./delivery.ts";
 import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
@@ -36,7 +36,8 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"
       : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ||
-        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" || input.kind === "deliver-again" ? "director" : "chief");
+        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" ||
+        input.kind === "deliver-again" || input.kind === "rerun-operation-ci" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -76,8 +77,8 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
-  if (input.kind === "send-back-task" || input.kind === "rerun-failed-ci") {
-    const result = input.kind === "send-back-task" ? sendBackTask(tx, input, options) : rerunFailedCI(tx, input, options);
+  if (input.kind === "send-back-task" || input.kind === "rerun-failed-ci" || input.kind === "rerun-operation-ci") {
+    const result = input.kind === "send-back-task" ? sendBackTask(tx, input, options) : rerunFailedCI(tx, agentId, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
@@ -278,12 +279,14 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
 export function pullRequestFinished(tx: Tx, id: string, result: PullRequestResult, options: KernelOptions) {
   const effect = tx.pullRequestEffect(id);
   if (!effect) return reject("invalid-message");
-  if (effect.result) return isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
+  if (effect.result) return "superseded" in effect.result || isDeepStrictEqual(effect.result, result) ? ok(undefined) : reject("invalid-message");
   if (!effect.first) return reject("invalid-message");
   const { workRepositoryId } = effect.request;
   const at = options.clock.now();
-  if ("error" in result) deferPullRequest(tx, id, workRepositoryId, result.error, at);
-  else {
+  if ("error" in result) {
+    if (result.closed && !tx.goalForRepository(workRepositoryId)?.taskId) recordClosure(tx, id, result.error, options);
+    deferPullRequest(tx, id, workRepositoryId, result.error, at);
+  } else {
     tx.finishPullRequest(id, result, at);
     tx.appendEvent({ kind: "pull-request-delivered", workRepositoryId, at });
   }
@@ -314,7 +317,7 @@ export function workflowsInspected(tx: Tx, id: string, workflows: readonly (stri
   if (!effect?.result || "error" in effect.result) return reject("invalid-message");
   if (effect.stage !== null) return ok(undefined);
   const { workRepositoryId } = effect.request;
-  if (!currentDelivery(tx, effect.request)) tx.setPullRequestStage(id, "draft");
+  if (!currentDelivery(tx, effect.request) || !tx.forgeDeliveryActive(workRepositoryId)) tx.setPullRequestStage(id, "draft");
   else if (workflows.some(runsCI)) {
     const at = options.clock.now();
     tx.setForgeGate(id, { state: "waiting" }, "waiting", at);
@@ -345,6 +348,9 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
     if (draft) {
       tx.setPullRequestStage(id, "draft");
       tx.appendEvent({ kind: "pull-request-drafted", workRepositoryId, at });
+      if (!tx.goalForRepository(workRepositoryId)?.taskId && currentDelivery(tx, effect.request)) {
+        resumeOperationCI(tx, effect, at);
+      }
     } else {
       const push = tx.latestPush(workRepositoryId);
       // Chief may have sent the Task back while the forge call was in flight.

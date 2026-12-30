@@ -276,7 +276,7 @@ async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Pr
 
 async function setPullRequestDraft(forge: Forge, request: {
   repository: string; number: number; baseBranch: string; nodeId: string; draft: boolean;
-}): Promise<DraftResult> {
+}, pending: () => boolean): Promise<DraftResult | undefined> {
   const { repository, number, baseBranch, nodeId, draft } = request;
   const pr = await forge.readPullRequest({ repository, number });
   if ("error" in pr) return pr;
@@ -285,6 +285,7 @@ async function setPullRequestDraft(forge: Forge, request: {
     return { error: "Pull request no longer matches the recorded pull request" };
   }
   // The mutation may have succeeded before its result reached the Record.
+  if (!pending()) return undefined;
   return pr.draft === draft ? { draft } : forge.setDraft({ repository, nodeId, draft });
 }
 
@@ -500,6 +501,7 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "read-pull-request": {
+              if (!record.pullRequestStagePending(effect.id, "draft", effect.readAt)) continue;
               const pr = await forge.readPullRequest(effect);
               if (stop.aborted && "error" in pr) return;
               result = kernel.pullRequestChecked(effect.id, effect.readAt, "error" in pr ? pr : pr.open ? { open: true } : closed(pr.url));
@@ -509,6 +511,7 @@ export async function startDaemon(options: DaemonOptions) {
               const { id, readAt, repository, commit } = effect;
               if (!record.ciReadPending(id, readAt)) continue;
               const pr = effect.number === undefined ? undefined : await forge.readPullRequest({ repository, number: effect.number });
+              if (!record.ciReadPending(id, readAt)) continue;
               const reply = pr && "error" in pr ? pr : pr && !pr.open ? closed(pr.url) : await forge.readCI({ repository, commit });
               if (stop.aborted && "error" in reply) return;
               result = kernel.ciReadFinished(id, readAt, reply);
@@ -540,7 +543,10 @@ export async function startDaemon(options: DaemonOptions) {
               break;
             }
             case "set-pull-request-draft": {
-              const reply = await setPullRequestDraft(forge, effect);
+              const pending = () => effect.draft || record.pullRequestStagePending(effect.id, "mark-ready");
+              if (!pending()) continue;
+              const reply = await setPullRequestDraft(forge, effect, pending);
+              if (!reply) continue;
               if (stop.aborted && "error" in reply) return;
               result = kernel.pullRequestDraftFinished(effect.id, effect.draft, reply);
               break;
