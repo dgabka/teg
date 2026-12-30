@@ -2165,6 +2165,77 @@ for (const change of ["marking ready", "a revision"] as const) {
   });
 }
 
+test("Operation drafts survive closure and a partial ready failure without replacing either pull request", async t => {
+  const root = await realpath(await mkdtemp(testRootPrefix()));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await Promise.all([paths.runtime, dirname(paths.record)].map(path => mkdir(path, { recursive: true })));
+  const clock = fakeClock(42);
+  const { forge, pullRequests, setCI } = fakeForge();
+  const repositories = ["https://github.com/owner/library", "https://github.com/owner/client"];
+  const roles = new Map([["chief", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }],
+    ["engineer", { kind: "specialist" as const, env: {} }]]);
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 1, gates: [] };
+  const wiring = { ...options(paths), roles, operationDefinitions: [definition], clock, forge, host: fakeHost().host };
+  const record = openRecord(paths.record);
+  try {
+    const kernel = createKernel(record, { ...wiring, newId: randomUUID,
+      agentDirectory: id => join(wiring.agentsDirectory, id), workspaceDirectory: (_, id) => join(root, id) });
+    passStartupProbe(kernel);
+    assert.ok(kernel.ensureChief([]).ok);
+    const started = kernel.applyReport(record.agentStatuses()[0], { version, kind: "start-operation", sequence: 1, title: "Repair API",
+      instructions: "Fix both", definition: definition.name, repositories: repositories.map(address => ({ address })) },
+      { repositories: repositories.map(repository => ({ source: repository, repository })), gateRepositories: {} });
+    assert.ok(started.ok && started.value && "operationId" in started.value);
+    const { operationId } = started.value;
+    for (const [i, fetch] of kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout").entries()) {
+      assert.ok(kernel.checkoutFinished(fetch.id, { repository: repositories[i], gitDir: join(root, String(i)), baseBranch: "main",
+        startCommit: "1".repeat(40), identity: { name: "User", email: "user@example.test" } }).ok);
+    }
+    // Resume at the verified heads, without running a Planner or Git.
+    record.transaction(tx => {
+      tx.acceptPlan(operationId, tx.insertPlan(operationId, null, { segments: [] }));
+      for (const [i, work] of tx.operationWorkRepositories(operationId).entries()) tx.setResultCommit(work.id, String(i + 2).repeat(40));
+      return { ok: true };
+    });
+    const director = record.agent(record.operation(operationId)!.directorId)!;
+    const deliveries = repositories.map(repository => ({ repository, branch: "fix/api", title: "Fix API", description: "Repair API" }));
+    assert.ok(kernel.applyReport(director, { version, sequence: 1, kind: "report-operation-outcome", operationId, planVersion: 1,
+      summary: "Done", deliveries }, { branches: deliveries.map(entry => ({ ...entry, status: "available" })) }).ok);
+    for (const push of kernel.pendingEffects().filter(effect => effect.kind === "push-branch")) {
+      assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
+    }
+    for (const draft of kernel.pendingEffects().filter(effect => effect.kind === "deliver-pull-request")) {
+      const pr = await forge.openDraft(draft);
+      assert.ok(!("error" in pr));
+      const { number, nodeId, url } = pr;
+      assert.ok(kernel.pullRequestFinished(draft.id, { number, nodeId, url }).ok);
+      assert.ok(kernel.workflowsInspected(draft.id, ["on: push"]).ok);
+      setCI(draft.repository, draft.commit, [{ name: "Tests", url, status: "passed" }]);
+    }
+  } finally { record.close(); }
+  pullRequests[1].open = false;
+  const daemon = await startDaemon(wiring);
+  t.after(() => daemon.close());
+  const tick = async () => { clock.advance(30_000); await daemon.renewModelTokens(); };
+  await tick();
+  assert.match((await status(paths)).stdout, /was closed or merged/);
+  assert.deepEqual(pullRequests.map(pr => pr.draft), [true, true]);
+  pullRequests[1].open = true;
+  const { setDraft } = forge;
+  forge.setDraft = async request => request.repository === repositories[1] ? { error: "Unavailable" } : setDraft(request);
+  await tick();
+  await tick();
+  assert.deepEqual(pullRequests.map(pr => pr.draft), [false, true]);
+  const partial = (await status(paths)).stdout;
+  assert.match(partial, /: delivering /);
+  assert.match(partial, /Pull request: Unavailable \| retry scheduled/);
+  forge.setDraft = setDraft;
+  await tick();
+  assert.deepEqual(pullRequests.map(pr => pr.draft), [false, false]);
+  assert.match((await status(paths)).stdout, /: ready /);
+});
+
 test("teg waive acts on a failed Gate in the prepared Record and reports rejection reasons", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));

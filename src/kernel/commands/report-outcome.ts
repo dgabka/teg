@@ -7,7 +7,7 @@ import type { Git } from "../ports.ts";
 import { recordSettled } from "./agent-stop.ts";
 import { amendPlan } from "./amend-plan.ts";
 import { finishVerdictTask, recordVerdict, repeatFailedGates } from "./command-gate.ts";
-import { finishOperationDelivery, reportOperationOutcome, requestDelivery } from "./delivery.ts";
+import { finishOperationDelivery, recordClosure, releaseDrafts, reportDeliveryBlocker, reportOperationOutcome, requestDelivery } from "./delivery.ts";
 import type { BranchChecks } from "./delivery.ts";
 import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
@@ -36,14 +36,14 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"
       : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ||
-        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" ? "director" : "chief");
+        input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" || input.kind === "deliver-again" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
   if (previous) return isDeepStrictEqual(previous.report, input) ? ok(previous.result) : reject("invalid-message");
   // Rejected entries may leave gaps; only exact replays can go backwards.
   if (input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return reject("invalid-message");
-  if (input.kind === "report-operation-outcome") {
+  if (input.kind === "report-operation-outcome" || input.kind === "deliver-again") {
     const result = reportOperationOutcome(tx, agentId, input, identified && "branches" in identified ? identified : undefined, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
@@ -266,8 +266,10 @@ export function pushBranchFinished(tx: Tx, id: string, result: PushResult, optio
       commit, title, body }, at, blocked);
     if (blocked) tx.appendEvent({ kind: "pull-request-failed", workRepositoryId, at, ...blocked });
   } else {
-    if (result.status === "remote-branch-changed") tx.stopPushes(workRepositoryId, result);
-    else tx.deferPush(id, at + 30_000);
+    if (result.status === "remote-branch-changed") {
+      tx.stopPushes(workRepositoryId, result);
+      reportDeliveryBlocker(tx, workRepositoryId, "Push stopped: the remote branch changed or was deleted outside Teg", options);
+    } else tx.deferPush(id, at + 30_000);
     tx.appendEvent({ kind: "branch-push-failed", workRepositoryId, at, error: result.status });
   }
   return ok(undefined);
@@ -317,7 +319,11 @@ export function workflowsInspected(tx: Tx, id: string, workflows: readonly (stri
     const at = options.clock.now();
     tx.setForgeGate(id, { state: "waiting" }, "waiting", at);
     tx.appendEvent({ kind: "forge-gate-waiting", workRepositoryId, at });
-  } else tx.setPullRequestStage(id, "mark-ready");
+  } else {
+    const at = options.clock.now();
+    tx.setPullRequestStage(id, "draft", at + 30_000);
+    releaseDrafts(tx, workRepositoryId, id, at);
+  }
   return ok(undefined);
 }
 
@@ -327,8 +333,14 @@ export function pullRequestDraftFinished(tx: Tx, id: string, draft: boolean, res
   if (effect.stage !== (draft ? "return-to-draft" : "mark-ready")) return reject("invalid-message");
   const { workRepositoryId } = effect.request;
   const at = options.clock.now();
-  if ("error" in result) deferPullRequest(tx, id, workRepositoryId, result.error, at);
-  else {
+  if ("error" in result) {
+    if (!draft && !tx.goalForRepository(workRepositoryId)?.taskId) {
+      // Recheck the Gate (or just the recorded draft) before retrying a failed mutation.
+      tx.setPullRequestStage(id, effect.ci?.state === "passed" ? "waiting" : "draft");
+    }
+    if (result.closed) recordClosure(tx, id, result.error, options);
+    deferPullRequest(tx, id, workRepositoryId, result.error, at);
+  } else {
     if (result.draft !== draft) return reject("invalid-message");
     if (draft) {
       tx.setPullRequestStage(id, "draft");

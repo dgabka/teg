@@ -119,6 +119,9 @@ export const amendPlan = Type.Object({ operationId: id, planVersion: positiveLim
 ]), { minItems: 1 }) }, exact);
 export const repeatFailedGates = Type.Object({ operationId: id, note: Type.Optional(nonblank) }, exact);
 export const acceptPlan = Type.Object({ operationId: id, planVersion: positiveLimit }, exact);
+export const deliverAgain = Type.Object({
+  operationId: id, repository: repositoryFields.address, branch: Type.Optional(nonblank),
+}, exact);
 export const reportOperationOutcome = Type.Object({
   operationId: id, planVersion: positiveLimit, summary: nonblank,
   deliveries: Type.Array(Type.Object({ repository: repositoryFields.address, branch: nonblank, title: nonblank,
@@ -217,6 +220,8 @@ const baseMessages = {
   directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
   directorReturnPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("return-plan"), sequence, ...returnPlan.properties }, exact),
   directorAmendPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("amend-plan"), sequence, ...amendPlan.properties }, exact),
+  directorDeliverAgain: Type.Object({ version: Type.Literal(version), kind: Type.Literal("deliver-again"), sequence,
+    ...deliverAgain.properties }, exact),
   directorReportOperationOutcome: Type.Object({ version: Type.Literal(version), kind: Type.Literal("report-operation-outcome"),
     sequence, ...reportOperationOutcome.properties }, exact),
   directorRepeatFailedGates: Type.Object({ version: Type.Literal(version), kind: Type.Literal("repeat-failed-gates"), sequence,
@@ -379,7 +384,7 @@ export const agentDelivery = Type.Union([
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
-  messages.directorAmendPlan, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates, messages.reportVerdict,
+  messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates, messages.reportVerdict,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

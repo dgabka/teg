@@ -100,7 +100,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
         if (!reply.ok) { reject(reply.reason); return; }
         socket.write(encode(reply.value));
       } else if (command.kind !== "message-ack") {
-        const identified = result.value === "director" && command.kind === "report-operation-outcome"
+        const identified = result.value === "director" && (command.kind === "report-operation-outcome" || command.kind === "deliver-again")
           ? { branches: await Promise.all(kernel.operationBranches(hello, command).map(async target =>
             ({ ...target, status: await git.checkBranch(target) }))) }
           : result.value === "chief" && command.kind === "start-operation" && kernel.needsOperationIdentification(hello, command)
@@ -253,7 +253,7 @@ function listenForUser(path: string, kernel: Kernel,
   });
 }
 
-const closed = (url: string) => ({ error: `${url} was closed or merged` });
+const closed = (url: string) => ({ closed: true as const, error: `${url} was closed or merged` });
 
 async function deliverPullRequest(forge: Forge, effect: PullRequestDelivery): Promise<PullRequestResult> {
   const { repository, branch, baseBranch, title, body, recorded } = effect;
@@ -402,7 +402,7 @@ export async function startDaemon(options: DaemonOptions) {
         const pending = requested.filter(effect => effect.kind !== "run-command-gate").filter(effect => effect.kind === "fetch-checkout" || effect.kind === "copy-commit" ||
           effect.kind === "deliver-branch" || effect.kind === "push-branch" || effect.kind === "remove-workspace" ||
           effect.kind === "deliver-pull-request" || effect.kind === "inspect-workflows" || effect.kind === "set-pull-request-draft" ||
-          effect.kind === "read-ci" || effect.kind === "rerun-failed-ci" || effect.kind === "fetch-forge-logs" ||
+          effect.kind === "read-pull-request" || effect.kind === "read-ci" || effect.kind === "rerun-failed-ci" || effect.kind === "fetch-forge-logs" ||
           (effect.kind === "stop-agent" ? !effect.blockClosed || !listener.hasLauncher(effect.agentId)
             : effect.kind === "retire-agent" ?
               (!record.stopPhase(effect.agentId) || record.stopPhase(effect.agentId) === "stopped") &&
@@ -499,10 +499,17 @@ export async function startDaemon(options: DaemonOptions) {
               result = kernel.workflowsInspected(effect.id, await git.readWorkflows({ ...effect, kernelDir }));
               break;
             }
+            case "read-pull-request": {
+              const pr = await forge.readPullRequest(effect);
+              if (stop.aborted && "error" in pr) return;
+              result = kernel.pullRequestChecked(effect.id, effect.readAt, "error" in pr ? pr : pr.open ? { open: true } : closed(pr.url));
+              break;
+            }
             case "read-ci": {
               const { id, readAt, repository, commit } = effect;
               if (!record.ciReadPending(id, readAt)) continue;
-              const reply = await forge.readCI({ repository, commit });
+              const pr = effect.number === undefined ? undefined : await forge.readPullRequest({ repository, number: effect.number });
+              const reply = pr && "error" in pr ? pr : pr && !pr.open ? closed(pr.url) : await forge.readCI({ repository, commit });
               if (stop.aborted && "error" in reply) return;
               result = kernel.ciReadFinished(id, readAt, reply);
               break;

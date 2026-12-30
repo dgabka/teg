@@ -5,6 +5,7 @@ import type { ForgeGateFailure, Notice, OperationMessage, RerunFailedCI, TaskMes
 import type { FetchForgeLogs, ForgeLogTails, ForgeMessageFiles, RerunResult, Tx } from "../../record/index.ts";
 import { forgeGateDefaults } from "../configuration.ts";
 import type { CIReadResult } from "../ports.ts";
+import { recordClosure, releaseDrafts } from "./delivery.ts";
 import type { KernelOptions } from "./launch.ts";
 import { ok, reject } from "./result.ts";
 
@@ -41,7 +42,8 @@ export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest
   const at = options.clock.now();
   // A queued or in-flight rerun must not replace the waiver with a pending Gate.
   if (delivery.rerun?.state === "requested") tx.setForgeRerun(id, null);
-  tx.setForgeGate(id, { state: "waived", waiver: { commit, author: "user", at } }, "mark-ready", null);
+  tx.setForgeGate(id, { state: "waived", waiver: { commit, author: "user", at } }, "draft", at + 30_000);
+  releaseDrafts(tx, workRepositoryId, id, at);
   tx.appendEvent({ kind: "forge-gate-waived", workRepositoryId, at });
   return ok({ goalId, commit });
 }
@@ -102,13 +104,14 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
   // A replay, or a read overtaken by a send-back, has no new evidence.
   if (delivery.stage !== "waiting" || readAt !== delivery.retryAt) return ok(undefined);
   const { ci, rerun, request: { workRepositoryId, commit } } = delivery;
-  const startedAt = rerun?.state === "started" ? rerun.at : delivery.deliveredAt;
-  if (startedAt === null || (ci?.state !== "waiting" && ci?.state !== "pending")) {
+  let startedAt = rerun?.state === "started" ? rerun.at : delivery.deliveredAt;
+  if (startedAt === null || (ci?.state !== "waiting" && ci?.state !== "pending" && ci?.state !== "passed")) {
     throw new Error("Waiting forge Gate has no recorded delivery");
   }
   const at = Math.max(readAt, options.clock.now());
   if ("error" in reply) {
     // A failed read is no evidence about CI, so it leaves the Gate and any earlier matching read as they are.
+    if (reply.closed) recordClosure(tx, id, reply.error, options);
     tx.deferPullRequest(id, reply.error, at + 30_000);
     return ok(undefined);
   }
@@ -124,7 +127,8 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
     observed.add(run.id);
     return true;
   });
-  const seenResults = ci.state === "pending" || results.length > 0;
+  const seenResults = ci.state !== "waiting" || results.length > 0;
+  if (ci.state === "passed") startedAt = at;
   const failed = results.filter(result => result.status === "failed");
   const incomplete = observed.size < previousAttempts.size || results.length === 0 || results.some(result => result.status === "pending");
   let reason: ForgeGateFailure["reason"] | undefined;
@@ -135,7 +139,7 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
     if (!delivery.result || "error" in delivery.result) throw new Error("Failed forge Gate has no delivered pull request");
     const failedRuns = [...new Map(failed.flatMap(({ run }) => run ? [[run.id, run] as const] : [])).values()];
     tx.setForgeGate(id, { state: "failed", failure: { reason, results: failed.map(({ name, url }) => ({ name, url })) },
-      failedRuns, replacedRuns }, "draft", null);
+      failedRuns, replacedRuns }, "draft", tx.goalForRepository(workRepositoryId)?.taskId ? null : at + 30_000);
     tx.appendEvent({ kind: "forge-gate-failed", workRepositoryId, at });
     tx.requestForgeLogs({ kind: "fetch-forge-logs", id: options.newId(), workRepositoryId, repository: delivery.request.repository,
       pullRequest: delivery.result, reason, jobIds: [...new Set(failed.flatMap(result => result.failingJobs?.map(job => job.id) ?? []))],
@@ -148,14 +152,17 @@ export function ciReadFinished(tx: Tx, id: string, readAt: number, reply: CIRead
   const passing = !incomplete ? results.map(({ name, url }) => ({ name, url })) : undefined;
   // Forge ordering can vary without any change in the results.
   const keys = (refs: NonNullable<typeof passing>) => refs.map(({ name, url }) => JSON.stringify([name, url])).sort();
-  if (passing && ci.state === "pending" && ci.previousPass && isDeepStrictEqual(keys(passing), keys(ci.previousPass))) {
-    tx.setForgeGate(id, { state: "passed", results: passing }, "mark-ready", null);
-    tx.appendEvent({ kind: "forge-gate-passed", workRepositoryId, at });
+  const previous = ci.state === "passed" ? ci.results : ci.state === "pending" ? ci.previousPass : undefined;
+  if (passing && previous && isDeepStrictEqual(keys(passing), keys(previous))) {
+    tx.setForgeGate(id, { state: "passed", results: passing }, "waiting", at + 30_000);
+    if (ci.state !== "passed") tx.appendEvent({ kind: "forge-gate-passed", workRepositoryId, at });
+    releaseDrafts(tx, workRepositoryId, id, at);
   } else {
+    if (ci.state === "passed") tx.restartForgeLimits(id, at);
     const nextReadAt = Math.min(at + 30_000, !seenResults ? startedAt + firstResultTimeoutMs :
       incomplete ? startedAt + completionTimeoutMs : Infinity);
     tx.setForgeGate(id, seenResults ? { state: "pending", previousPass: passing, replacedRuns } : { state: "waiting" }, "waiting", nextReadAt);
-    if (seenResults && ci.state === "waiting") tx.appendEvent({ kind: "forge-gate-pending", workRepositoryId, at });
+    if (seenResults && ci.state !== "pending") tx.appendEvent({ kind: "forge-gate-pending", workRepositoryId, at });
   }
   return ok(undefined);
 }

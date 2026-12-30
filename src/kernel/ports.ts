@@ -46,7 +46,7 @@ export type CIResult = CIResultRef & {
   description?: string;
   failingJobs?: readonly { id: number; name: string }[];
 };
-export type CIReadResult = { commit: string; results: readonly CIResult[] } | ForgeError;
+export type CIReadResult = { commit: string; results: readonly CIResult[] } | (ForgeError & { closed?: true });
 
 export interface Forge {
   /** Finds the open pull request for a branch. Closed ones can belong to earlier work. */

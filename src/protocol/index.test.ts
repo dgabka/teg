@@ -86,6 +86,17 @@ test("a Director reports exactly the publication fields, never a commit or a del
   }
 });
 
+test("a Director can request delivery again but cannot supply a commit or lease", () => {
+  const request = { version, sequence: 3, kind: "deliver-again", operationId: "operation", repository: "/source" };
+  for (const command of [request, { ...request, branch: "fix/new" }]) {
+    assert.deepEqual(decodeAgentCommand(JSON.stringify(command)), command);
+    assert.throws(() => decode(userCommand, JSON.stringify(command)), ProtocolError);
+  }
+  for (const fields of [{ branch: " " }, { repository: undefined }, { commit: "a".repeat(40) }, { lastPushed: null }]) {
+    assert.throws(() => decodeAgentCommand(JSON.stringify({ ...request, ...fields })), ProtocolError);
+  }
+});
+
 test("a Gate repeat is journaled with an optional Director note", () => {
   const command = { version, sequence: 2, kind: "repeat-failed-gates", operationId: "operation" };
   for (const fields of [{}, { note: "Check for a flaky test" }]) {

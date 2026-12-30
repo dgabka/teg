@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
-  acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, encode, escalateOperation, helloResponse,
+  acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, deliverAgain, encode, escalateOperation, helloResponse,
   identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOperationOutcome, reportOutcome, rerunFailedCI, sameLaunch,
   repeatFailedGates, reportVerdict, returnPlan, sendBackTask, startOperation, submitPlan, validate, version,
 } from "../protocol/index.ts";
@@ -24,7 +24,7 @@ type Pi = {
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
       typeof sendBackTask | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
-      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof reportOperationOutcome | typeof repeatFailedGates | typeof reportVerdict;
+      typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof deliverAgain | typeof reportOperationOutcome | typeof repeatFailedGates | typeof reportVerdict;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
   }): void;
   sendMessage(message: { customType: string; content: string; display: boolean; details: { id: string } },
@@ -196,6 +196,15 @@ export default async function teg(pi: Pi) {
           return { content: [{ type: "text", text: `Plan amended to version ${amendment.planVersion + 1}.` }] };
         },
       });
+      pi.registerTool({ name: "deliver_again", label: "Deliver again", parameters: deliverAgain,
+        description: "Retry a stopped push after repair, or give a new unused branch to replace a stopped push or closed pull request. " +
+          "To keep the same pull request, have it reopened instead.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "deliver-again", ...validate(deliverAgain, input) });
+          return { content: [{ type: "text", text: "Delivery requested." }] };
+        },
+      });
       pi.registerTool({ name: "report_operation_outcome", label: "Report Operation outcome", parameters: reportOperationOutcome,
         description: "After the final Milestone passes, summarize the result for Chief. Give one branch, title and description " +
           "for each changed repository listed in the request, or an empty deliveries array if none changed. " +
@@ -290,7 +299,7 @@ export default async function teg(pi: Pi) {
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "agent-settled": "Settled run", "start-operation": "Operation start",
           "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return",
-          "amend-plan": "Plan amendment", "report-operation-outcome": "Operation outcome", "repeat-failed-gates": "Gate repeat", "report-verdict": "Verdict" }[command.kind];
+          "amend-plan": "Plan amendment", "report-operation-outcome": "Operation outcome", "deliver-again": "Delivery", "repeat-failed-gates": "Gate repeat", "report-verdict": "Verdict" }[command.kind];
         const disconnected = () => receipt.reject(new Error(
           `Teg channel closed before the ${command.kind === "report-outcome" ? "outcome" : subject} receipt`));
         signal.addEventListener("abort", disconnected, { once: true });

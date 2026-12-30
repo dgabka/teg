@@ -9,7 +9,7 @@ import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } fro
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { preparePlanningTasks } from "./commands/operation.ts";
 import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
-import { prepareDeliveries } from "./commands/delivery.ts";
+import { prepareDeliveries, pullRequestChecked } from "./commands/delivery.ts";
 import type { ReportPreflight } from "./commands/report-outcome.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens, retryLaunchLogins, waitingLaunchRetries } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -142,11 +142,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => ok(launchesAllowed() && tx.agent(agentId)?.launchNumber === launchNumber &&
         input.sequence > (tx.lastAppliedReport(agentId) ?? 0) &&
         (options.operationDefinitions?.some(definition => definition.name === input.definition) ?? false))).value,
-    operationBranches: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "report-operation-outcome" }>) =>
+    operationBranches: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "report-operation-outcome" | "deliver-again" }>) =>
       record.transaction(tx => {
         if (tx.agent(agentId)?.launchNumber !== launchNumber || input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return ok([]);
         const prepared = prepareDeliveries(tx, agentId, input);
-        return ok(prepared.ok ? prepared.value.map(({ repository, branch }) => ({ repository, branch })) : []);
+        return ok(prepared.ok ? prepared.value.filter(entry => entry.checkBranch).map(({ repository, branch }) => ({ repository, branch })) : []);
       }).value,
     applyReport: (identity: LaunchIdentity, input: JournalReport, identified?: ReportPreflight) =>
       record.transaction(tx => applyReport(tx, identity, input, options, identified, launchesAllowed())),
@@ -167,6 +167,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       record.transaction(tx => pullRequestFinished(tx, id, result, options)),
     workflowsInspected: (id: string, files: readonly (string | null)[]) =>
       record.transaction(tx => workflowsInspected(tx, id, files, options)),
+    pullRequestChecked: (id: string, readAt: number, reply: Parameters<typeof pullRequestChecked>[3]) =>
+      record.transaction(tx => pullRequestChecked(tx, id, readAt, reply, options)),
     ciReadFinished: (id: string, readAt: number, reply: CIReadResult) =>
       record.transaction(tx => ciReadFinished(tx, id, readAt, reply, options)),
     ciRerunFinished: (id: string, rerunId: string, results: readonly RerunResult[]) =>

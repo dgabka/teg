@@ -117,9 +117,9 @@ test("the Director can add final work instead of reporting; an unchanged Operati
   assert.equal(kernel.pendingEffects().some(effect => effect.kind === "deliver-branch" || effect.kind === "push-branch"), false);
 });
 
-test("Operation delivery reserves all names together and waits for both verified pull requests", t => {
+function operationDelivery(t: Parameters<typeof setup>[0]) {
   const addresses = ["https://github.com/acme/library", "https://github.com/acme/client"];
-  const { kernel, operationId, directorId, tasks, record } = acceptedPlan(t, [
+  const { kernel, operationId, directorId, tasks, record, settings } = acceptedPlan(t, [
     { tasks: addresses.map((address, i) => planTask("task" + i, [], address)) },
   ], [{ kind: "command", name: "Tests", command: "true" }], undefined, undefined, undefined, undefined, addresses);
   const director = { agentId: directorId, launchNumber: 1 };
@@ -173,26 +173,44 @@ test("Operation delivery reserves all names together and waits for both verified
   assert.deepEqual(pushes.map(push => push.commit), heads);
   const { goalId } = record.operation(operationId)!;
   const goal = () => record.transaction(tx => ({ ok: true, goal: tx.goalById(goalId) })).goal!;
+  const open = (id: string, ci = false, number = 1) => {
+    const draft = record.pendingEffects().find(effect => effect.kind === "deliver-pull-request" && effect.id === id);
+    assert.ok(draft && draft.kind === "deliver-pull-request");
+    assert.equal(draft.recorded, undefined);
+    assert.ok(kernel.pullRequestFinished(id, { number, nodeId: id, url: draft.repository + "/pull/" + number }).ok);
+    assert.ok(kernel.workflowsInspected(id, ci ? ["on: push"] : []).ok);
+  };
+  const poll = (id: string, status: "passed" | "pending" | "failed") => {
+    const read = record.pendingEffects().find(effect => effect.kind === "read-ci" && effect.id === id);
+    assert.ok(read && read.kind === "read-ci");
+    assert.ok(kernel.ciReadFinished(id, read.readAt, { commit: read.commit,
+      results: [{ name: "Test", status, url: "https://ci.example/test" }] }).ok);
+  };
+  const readyCalls = () => record.pendingEffects().filter(effect => effect.kind === "set-pull-request-draft");
+  return { kernel, director, operationId, record, clock: settings.clock, pushes, open, poll, goal, readyCalls, addresses, deliveries };
+}
+
+test("Operation delivery reserves all names together and waits for both verified pull requests", t => {
+  const { kernel, operationId, record, pushes, open, poll, goal, readyCalls, addresses, deliveries } = operationDelivery(t);
   for (const push of pushes) assert.ok(kernel.pushBranchFinished(push.id, { status: "pushed" }).ok);
   const drafts = kernel.pendingEffects().filter(effect => effect.kind === "deliver-pull-request");
   assert.deepEqual(drafts.map(({ repository, title, body }) => [repository, title, body]),
     deliveries.map(({ repository, title, description }) => [repository, title, description]));
-  for (const [i, draft] of drafts.entries()) {
-    const pr = { number: 1, nodeId: "pr-" + i, url: draft.repository + "/pull/1" };
-    assert.ok(kernel.pullRequestFinished(draft.id, pr).ok);
-    assert.ok(kernel.workflowsInspected(draft.id, i ? ["on: push"] : []).ok);
-  }
-  assert.ok(kernel.pullRequestDraftFinished(drafts[0].id, false, { draft: false }).ok);
+  open(drafts[0].id);
+  open(drafts[1].id, true);
+  assert.equal(record.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"), false);
   assert.equal(goal().state, "open");
   assert.equal(record.operation(operationId)!.state, "delivering");
-  assert.deepEqual(kernel.status().operations![0].repositories.map(repo => repo.pullRequest?.state), ["ready", "draft"]);
-  for (let i = 0; i < 2; i++) {
-    const read = record.pendingEffects().find(effect => effect.kind === "read-ci")!;
-    assert.equal(read.commit, heads[1]);
-    assert.ok(kernel.ciReadFinished(read.id, read.readAt, { commit: read.commit,
-      results: [{ name: "Test", status: "passed", url: "https://ci.example/test" }] }).ok);
-  }
+  assert.deepEqual(kernel.status().operations![0].repositories.map(repo => repo.pullRequest?.state), ["draft", "draft"]);
+  poll(drafts[1].id, "passed");
+  poll(drafts[1].id, "passed");
   assert.equal(goal().state, "open");
+  assert.equal(readyCalls().length, 2);
+  assert.ok(kernel.pullRequestDraftFinished(drafts[0].id, false, { draft: false }).ok);
+  assert.ok(kernel.pullRequestDraftFinished(drafts[1].id, false, { error: "unavailable" }).ok);
+  assert.equal(goal().state, "open");
+  poll(drafts[1].id, "passed");
+  assert.deepEqual(readyCalls().map(call => call.id), [drafts[1].id]);
   assert.ok(kernel.pullRequestDraftFinished(drafts[1].id, false, { draft: false }).ok);
   assert.equal(goal().state, "ready");
   assert.equal(record.operation(operationId)!.state, "ready");
@@ -202,6 +220,94 @@ test("Operation delivery reserves all names together and waits for both verified
   assert.equal(ready.length, 1);
   for (const address of addresses) assert.ok(ready[0].includes(address + "/pull/1"));
 });
+
+test("a waiting pass can regress; a late run gets a fresh limit and a waived Gate stays waived", t => {
+  const { kernel, record, clock, pushes, open, poll, readyCalls } = operationDelivery(t);
+  for (const { id } of pushes) {
+    assert.ok(kernel.pushBranchFinished(id, { status: "pushed" }).ok);
+    open(id, true);
+  }
+  const [first, second] = pushes;
+  poll(first.id, "passed");
+  poll(first.id, "passed");
+  assert.equal(readyCalls().length, 0);
+  clock.advance(3 * 60 * 60 * 1000);
+  poll(first.id, "pending");
+  assert.equal(kernel.status().operations![0].repositories[0].pullRequest?.state, "draft");
+  poll(first.id, "failed");
+  const logs = kernel.pendingEffects().find(effect => effect.kind === "fetch-forge-logs")!;
+  assert.equal(logs.reason, "ci-failed");
+  assert.ok(kernel.forgeLogsFetched(logs.id, {}).ok);
+  assert.ok(kernel.pendingEffects().some(effect => effect.kind === "send-message" &&
+    effect.message.kind === "operation-notice" && effect.message.text.includes("Forge Gate failed")));
+  // Seed the user waiver; selecting an Operation delivery for waiver belongs to the CI repair command.
+  record.transaction(tx => {
+    tx.setForgeGate(first.id, { state: "waived", waiver: { author: "user", commit: first.commit, at: clock.now() } }, "draft", null);
+    return { ok: true };
+  });
+  assert.equal(readyCalls().length, 0);
+  assert.ok(!record.pendingEffects().some(effect => effect.kind === "read-ci" && effect.id === first.id));
+  poll(second.id, "passed");
+  poll(second.id, "passed");
+  assert.equal(readyCalls().length, 2);
+});
+
+for (const stopped of [true, false]) for (const replace of [false, true]) {
+  test(`${stopped ? "stopped push" : "closed pull request"} resumes on ${replace ? "a new branch" : "the same branch"}`, t => {
+    const { kernel, director, operationId, record, pushes, open, goal, readyCalls } = operationDelivery(t);
+    const [first, second] = pushes;
+    const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+    const retry = { version: 1, kind: "deliver-again", operationId, sequence: 3, repository: first.repository,
+      ...(replace && { branch: "fix/another" }) } satisfies JournalReport;
+    assert.equal(kernel.applyReport(director, retry).ok, false);
+    assert.ok(kernel.pushBranchFinished(second.id, { status: "pushed" }).ok);
+    open(second.id);
+    const check = () => record.pendingEffects().find(effect => effect.kind === "read-pull-request" && effect.id === first.id);
+    if (stopped) {
+      for (let i = 0; i < 2; i++) assert.ok(kernel.pushBranchFinished(first.id, { status: "remote-branch-changed" }).ok);
+    } else {
+      assert.ok(kernel.pushBranchFinished(first.id, { status: "pushed" }).ok);
+      open(first.id);
+      const closed = { error: "Pull request was closed", closed: true } as const;
+      assert.ok(kernel.pullRequestDraftFinished(first.id, false, closed).ok);
+      const read = check();
+      assert.ok(read && read.kind === "read-pull-request");
+      assert.ok(kernel.pullRequestChecked(first.id, read.readAt, closed).ok);
+    }
+    const notices = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.message.kind === "operation-notice" &&
+      effect.message.text.includes(stopped ? "Push stopped" : "was closed") ? [effect.agentId] : []);
+    assert.deepEqual(notices.sort(), [director.agentId, chief.agentId].sort());
+    assert.equal(kernel.applyReport(chief, retry).ok, false);
+    assert.equal(goal().state, "open");
+    if (replace || stopped) {
+      const branches = kernel.operationBranches(director, retry);
+      assert.deepEqual(branches, replace ? [{ repository: first.repository, branch: retry.branch }] : []);
+      if (replace) {
+        assert.equal(kernel.applyReport(director, retry, { branches: [{ ...branches[0], status: "branch-in-use" }] }).ok, false);
+        assert.equal(kernel.applyReport(director, { ...retry, branch: "bad..name" }).ok, false);
+      }
+      assert.ok(kernel.applyReport(director, retry, { branches: branches.map(target => ({ ...target, status: "available" })) }).ok);
+      assert.ok(kernel.applyReport(director, retry).ok);
+      const retries = record.pendingEffects().filter(effect => effect.kind === "push-branch");
+      assert.equal(retries.length, 1);
+      const [next] = retries;
+      assert.equal(next.commit, first.commit);
+      assert.equal(next.lastPushed, null);
+      assert.equal(next.branch, retry.branch ?? first.branch);
+      assert.equal(check(), undefined);
+      assert.ok(!readyCalls().some(call => call.id === first.id));
+      assert.ok(kernel.pushBranchFinished(next.id, { status: "pushed" }).ok);
+      open(next.id, false, 2);
+    } else {
+      assert.equal(kernel.applyReport(director, retry).ok, false);
+      const read = check();
+      assert.ok(read && read.kind === "read-pull-request");
+      assert.ok(kernel.pullRequestChecked(first.id, read.readAt, { open: true }).ok);
+    }
+    for (const call of readyCalls()) assert.ok(kernel.pullRequestDraftFinished(call.id, false, { draft: false }).ok);
+    assert.equal(goal().state, "ready");
+  });
+}
 
 test("an accepted Plan dispatches one dependency-ready Task in Plan order and stops for a blocker", t => {
   const { kernel, tasks, notices } = acceptedPlan(t, [{ milestone: "First", tasks: [planTask("dependent", ["base"]),
