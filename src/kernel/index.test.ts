@@ -115,6 +115,8 @@ test("the Director can add final work instead of reporting; an unchanged Operati
   assert.equal(record.operation(operationId)!.state, "ready");
   assert.equal(record.transaction(tx => ({ ok: true, goal: tx.goalById(operation.goalId) })).goal?.state, "ready");
   assert.equal(kernel.pendingEffects().some(effect => effect.kind === "deliver-branch" || effect.kind === "push-branch"), false);
+  assert.ok(kernel.acceptGoal({ goalId: operation.goalId }).ok);
+  assert.equal(record.operation(operationId)!.state, "accepted");
 });
 
 function operationDelivery(t: Parameters<typeof setup>[0], { initialFailure = false, changeBoth = true, limit = 2 } = {}) {
@@ -233,6 +235,13 @@ test("Operation delivery reserves all names together and waits for both verified
   assert.equal(record.pendingEffects().some(effect => effect.kind === "set-pull-request-draft"), false);
   assert.equal(goal().state, "open");
   assert.equal(record.operation(operationId)!.state, "delivering");
+  const goalId = goal().id;
+  const [first, second] = pushes.map(push => push.commit);
+  const before = kernel.status();
+  const beforeEvents = record.events();
+  assert.deepEqual(kernel.acceptGoal({ goalId, commits: [first, second] }), { ok: false, reason: "goal-not-ready" });
+  assert.deepEqual(kernel.status(), before);
+  assert.deepEqual(record.events(), beforeEvents);
   assert.deepEqual(kernel.status().operations![0].repositories.map(repo => repo.pullRequest?.state), ["draft", "draft"]);
   poll(drafts[1].id, "passed");
   poll(drafts[1].id, "passed");
@@ -251,6 +260,31 @@ test("Operation delivery reserves all names together and waits for both verified
     effect.message.kind === "operation-notice" ? [effect.message.text] : []);
   assert.equal(ready.length, 1);
   for (const address of addresses) assert.ok(ready[0].includes(address + "/pull/1"));
+
+  const unrelated = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 2, definition: "review",
+    title: "Other Operation", instructions: "Other work", repositories: [{ address: addresses[0] }] },
+    { gateRepositories: {}, repositories: [{ source: addresses[0], repository: addresses[0] }] });
+  assert.ok(unrelated.ok && unrelated.value && "operationId" in unrelated.value);
+  const otherDirector = record.operation(unrelated.value.operationId)!.directorId;
+  const status = kernel.status();
+  const events = record.events();
+  const pending = kernel.pendingEffects();
+  for (const [commits, reason] of [[[first], "commit-required"], [[first, first], "commit-mismatch"],
+    [[first, second, second], "commit-mismatch"]] as const) {
+    assert.deepEqual(kernel.acceptGoal({ goalId, commits: [...commits] }), { ok: false, reason });
+  }
+  assert.deepEqual(kernel.status(), status);
+  assert.deepEqual(record.events(), events);
+  assert.deepEqual(kernel.pendingEffects(), pending);
+  assert.ok(kernel.acceptGoal({ goalId, commits: [second, first] }).ok);
+  assert.equal(record.operation(operationId)!.state, "accepted");
+  assert.ok(!record.retirement(otherDirector));
+  assert.ok(!record.retirement(chief.agentId));
+  assert.equal(record.operation(unrelated.value.operationId)!.state, "planning");
+  const listed = kernel.listGoals(chief, false, true);
+  assert.ok(listed.ok);
+  assert.deepEqual(listed.value.operations!.map(operation => operation.id), [unrelated.value.operationId]);
+  assert.deepEqual(kernel.acceptGoal({ goalId, commits: [first, second] }), { ok: false, reason: "goal-already-accepted" });
 });
 
 test("an Operation fix pauses CI and pushes only its verified revision to the same pull request", t => {
@@ -300,6 +334,10 @@ test("an Operation fix pauses CI and pushes only its verified revision to the sa
   assert.equal(readyCalls().length, 2);
   for (const call of readyCalls()) assert.ok(kernel.pullRequestDraftFinished(call.id, false, { draft: false }).ok);
   assert.equal(goal().state, "ready");
+  const goalId = goal().id;
+  assert.deepEqual(kernel.acceptGoal({ goalId, commits: [first.commit, second.commit] }), { ok: false, reason: "commit-mismatch" });
+  assert.equal(goal().state, "ready");
+  assert.ok(kernel.acceptGoal({ goalId, commits: [commit, second.commit] }).ok);
 });
 
 test("a pull request closed before its verified revision can be replaced without blocking the new draft", t => {
@@ -3073,7 +3111,8 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.equal(kernel.branchDelivered("delivery-1", { ...delivery, commit }).ok, false);
   assert.deepEqual(kernel.status().goals, [{ ...goal, resultCommit: accepted }]);
   assert.ok(kernel.branchDelivered("delivery-1", delivery).ok);
-  assert.deepEqual(kernel.status().goals, [{ ...goal, state: "ready", resultCommit: accepted, delivery: { branch, checkout: gitDir } }]);
+  assert.deepEqual(kernel.status().goals, [{ ...goal, state: "ready", resultCommit: accepted, delivery: { branch, checkout: gitDir },
+    acceptCommits: [accepted] }]);
   assert.deepEqual(kernel.createGoal({ ...goalInput, repository: { ...start, branch } }), { ok: false, reason: "branch-in-use" });
   roles.set("lead", { kind: "chief", env: {} });
   assert.ok(kernel.ensureChief([]).ok);
@@ -3083,7 +3122,8 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   const ready = kernel.status();
   const listed = kernel.listGoals(chief);
   assert.ok(listed.ok);
-  assert.deepEqual(listed.value.goals, [{ ...ready.goals[0], task: ready.tasks[0], summary: "Fixed" }]);
+  const { acceptCommits: _, ...readyGoal } = ready.goals[0];
+  assert.deepEqual(listed.value.goals, [{ ...readyGoal, task: ready.tasks[0], summary: "Fixed" }]);
   const pending = record.pendingEffects();
   assert.deepEqual(kernel.acceptGoal({ goalId: goal.id, commit }), { ok: false, reason: "commit-mismatch" });
   assert.deepEqual(kernel.acceptGoal({ goalId: goal.id }), { ok: false, reason: "commit-required" });
@@ -3091,7 +3131,7 @@ test("a repository Goal becomes ready only when its accepted branch delivery is 
   assert.deepEqual(record.events(), events);
   assert.deepEqual(record.pendingEffects(), pending);
   assert.ok(kernel.acceptGoal({ goalId: goal.id, commit: accepted }).ok);
-  assert.deepEqual(kernel.status().goals, [{ ...ready.goals[0], state: "accepted" }]);
+  assert.deepEqual(kernel.status().goals, [{ ...readyGoal, state: "accepted" }]);
   const afterAcceptance = kernel.listGoals(chief);
   assert.ok(afterAcceptance.ok);
   assert.deepEqual(afterAcceptance.value.goals, []);
@@ -3141,7 +3181,7 @@ test("a refused branch delivery is shown and retried until a newer commit replac
   assert.ok(kernel.branchDelivered("delivery-2", { error: "cannot lock ref" }).ok);
   assert.ok(kernel.branchDelivered("delivery-2", { branch: start.branch, gitDir: preparedCheckout.gitDir, commit: second }).ok);
   assert.deepEqual(kernel.status().goals[0], { id: "goal-1", taskId: "task-1", title: goalInput.title, state: "ready",
-    resultCommit: second, delivery: { branch: start.branch, checkout: preparedCheckout.gitDir } });
+    resultCommit: second, delivery: { branch: start.branch, checkout: preparedCheckout.gitDir }, acceptCommits: [second] });
   clock.advance(30_000);
   assert.deepEqual(deliveries(), []);
 });
@@ -3364,7 +3404,7 @@ for (const withRepository of [false, true]) {
     assert.ok(kernel.applyReport(identity, report).ok);
     assert.equal(kernel.status().tasks[0].state, "done");
     assert.deepEqual(kernel.status().goals, [{ id: "goal-1", taskId: "task-1", title: withRepository ? goalInput.title : plan.title,
-      state: "ready", resultCommit: null, delivery: null }]);
+      state: "ready", resultCommit: null, delivery: null, acceptCommits: [] }]);
     assert.ok(!record.pendingEffects().some(effect => effect.kind === "copy-commit" || effect.kind === "deliver-branch"));
     const events = record.events();
     assert.ok(kernel.applyReport(identity, report).ok);

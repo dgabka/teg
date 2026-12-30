@@ -23,11 +23,13 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
   for (const goal of goals) {
     console.log(`  ${goal.id}: ${goal.state} | Title: ${goal.title} | Task: ${goal.taskId} | Result commit: ${goal.resultCommit ?? "—"} | Branch: ${goal.delivery?.branch ?? "—"} | Teg checkout: ${goal.delivery?.checkout ?? "—"}`);
     if (goal.deliveryError !== undefined) console.log(`    Branch delivery failed: ${JSON.stringify(goal.deliveryError)} | retry scheduled`);
+    printAcceptance(goal.id, goal.acceptCommits);
   }
   if (operations?.length) {
     console.log("Operations:");
     for (const operation of operations) {
       console.log(`  ${operation.id}: ${operation.state} | Goal: ${operation.goalId} | Title: ${operation.title} | Definition: ${operation.definition} | Director: ${operation.directorId}`);
+      printAcceptance(operation.goalId, operation.acceptCommits);
       for (const repository of operation.repositories) {
         const checkout = repository.checkoutError ? `Checkout failed: ${repository.checkoutError}`
           : repository.startCommit ? `${repository.baseBranch} at ${repository.startCommit}` : "Checkout pending";
@@ -90,6 +92,9 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
   console.log("Tasks:");
   for (const task of tasks) if (task.operationId === undefined) printTask(task);
 
+  function printAcceptance(goalId: string, commits: string[] | undefined) {
+    if (commits) console.log(`    teg accept ${[goalId, ...commits].join(" ")}`);
+  }
   function printTask(task: Status["tasks"][number], indent = "") {
     const print = (line: string) => console.log(indent + line);
     const error = task.checkoutError ? ` | Checkout error: ${task.checkoutError}` : "";
@@ -160,9 +165,9 @@ if (import.meta.main) {
       const reply = await request({ version, kind: "status-request" }, statusResponse, Infinity);
       if (reply.kind === "reject") throw new Error(reply.reason);
       printStatus(reply);
-    } else if (command === "accept" && (args.length === 1 || args.length === 2)) {
-      const [goalId, commit] = args;
-      const reply = await request({ version, kind: "accept-goal", goalId, commit }, acceptGoalResponse);
+    } else if (command === "accept" && args.length >= 1) {
+      const [goalId, ...commits] = args;
+      const reply = await request({ version, kind: "accept-goal", goalId, commits }, acceptGoalResponse);
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} accepted`);
     } else if (command === "waive" && args.length >= 3 && args.at(-2) === "--gate") {
@@ -196,7 +201,7 @@ if (import.meta.main) {
       if (reply.kind === "reject") throw new Error(reply.reason);
       console.log(`Goal ${reply.goalId} created\nTask ${reply.taskId} created`);
     } else {
-      throw new Error("Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...");
+      throw new Error("Usage: teg status | teg accept GOAL [COMMIT...] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...");
     }
   } catch (error) {
     console.error(`teg: ${error instanceof Error ? error.message : String(error)}`);

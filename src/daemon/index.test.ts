@@ -516,7 +516,7 @@ test("status shows failing probe checks and requires the kernel", { timeout: 10_
     } finally { client.destroy(); }
   } finally { await daemon.close(); }
   await assert.rejects(status(paths), { code: 1, stderr: /Teg kernel is not running/ });
-  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...\n" });
+  await assert.rejects(exec(process.execPath, [programs.cli]), { code: 1, stderr: "teg: Usage: teg status | teg accept GOAL [COMMIT...] | teg waive GOAL COMMIT | teg waive GOAL COMMIT... --gate NAME | teg raise-limit GOAL CYCLES COMMIT...\n" });
 });
 
 test("concurrent Goal requests through a Checkout and its origin reserve the branch only once", async t => {

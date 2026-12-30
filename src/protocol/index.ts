@@ -235,8 +235,10 @@ const baseMessages = {
   directorRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-operation-ci"),
     sequence, ...rerunOperationCI.properties }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), ...goalIds.properties }, exact),
-  acceptGoal: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id,
-    commit: Type.Optional(commitId) }, exact),
+  acceptGoal: Type.Union([
+    Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id, commit: Type.Optional(commitId) }, exact),
+    Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id, commits: Type.Array(commitId) }, exact),
+  ]),
   goalAccepted: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-accepted"), goalId: id }, exact),
   waiveForgeGate: Type.Object({ version: Type.Literal(version), kind: Type.Literal("waive-forge-gate"), goalId: id, commit: commitId }, exact),
   forgeGateWaived: Type.Object({ version: Type.Literal(version), kind: Type.Literal("forge-gate-waived"), goalId: id, commit: commitId }, exact),
@@ -254,9 +256,12 @@ const baseMessages = {
       resultCommit: Type.Union([commitId, Type.Null()]),
       delivery: Type.Union([Type.Object({ branch: Type.String(), checkout: absolutePath }, exact), Type.Null()]),
       deliveryError: Type.Optional(Type.String()),
+      acceptCommits: Type.Optional(Type.Array(commitId)),
     }, exact)),
     operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank),
-      state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering"), Type.Literal("ready")]),
+      state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering"),
+        Type.Literal("ready"), Type.Literal("accepted")]),
+      acceptCommits: Type.Optional(Type.Array(commitId)),
       repositories: Type.Array(Type.Object({ ...operationOverview.properties.repositories.items.properties, ...forgeDeliveryStatus,
         localBranch: Type.Optional(Type.Object({ branch: Type.String(), commit: commitId,
           checkout: Type.Optional(absolutePath), error: Type.Optional(Type.String()) }, exact)),
@@ -376,7 +381,9 @@ export type RaiseLimitRequest = Omit<Static<typeof messages.raiseLimit>, "kind" 
 export const waiveForgeGateResponse = Type.Union([messages.forgeGateWaived, messages.rejection]);
 export type WaiveForgeGateRequest = Omit<Static<typeof messages.waiveForgeGate>, "kind" | "version">;
 export const acceptGoalResponse = Type.Union([messages.goalAccepted, messages.rejection]);
-export type AcceptGoalRequest = Omit<Static<typeof messages.acceptGoal>, "kind" | "version">;
+export type AcceptGoalRequest =
+  | (Omit<Static<typeof messages.acceptGoal.anyOf[0]>, "kind" | "version"> & { commits?: never })
+  | (Omit<Static<typeof messages.acceptGoal.anyOf[1]>, "kind" | "version"> & { commit?: never });
 export const statusResponse = Type.Union([messages.statusReply, messages.rejection]);
 export const createGoalResponse = Type.Union([messages.goalCreated, messages.rejection]);
 export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" | "version">;

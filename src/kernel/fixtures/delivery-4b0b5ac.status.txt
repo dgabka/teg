@@ -1,5 +1,6 @@
 Goals:
   00000000-0000-4000-8000-000000000005: ready | Title: Local branch ready | Task: 00000000-0000-4000-8000-000000000006 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/local-branch-ready | Teg checkout: /checkouts/local-branch-ready.git
+    teg accept 00000000-0000-4000-8000-000000000005 2222222222222222222222222222222222222222
   00000000-0000-4000-8000-000000000018: open | Title: Local branch retry | Task: 00000000-0000-4000-8000-000000000019 | Result commit: 2222222222222222222222222222222222222222 | Branch: — | Teg checkout: —
     Branch delivery failed: "cannot lock ref" | retry scheduled
   00000000-0000-4000-8000-000000000030: accepted | Title: Accepted Goal | Task: 00000000-0000-4000-8000-000000000031 | Result commit: 2222222222222222222222222222222222222222 | Branch: fix/accepted-goal | Teg checkout: /checkouts/accepted-goal.git

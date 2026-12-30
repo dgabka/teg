@@ -247,11 +247,12 @@ export function openRecord(path: string) {
   const workRepositoryById = (id: number) => readWorkRepository("id", id);
   const taskWorkRepository = (task: Task) => task.workRepositoryId === undefined
     ? workRepository(task.id) : workRepositoryById(task.workRepositoryId);
-  // Verification and delivery are derived from the accepted Plan's first unpassed Milestone.
-  const operationState = `CASE WHEN o.state = 'planning' THEN 'planning'
-    WHEN (SELECT state FROM goals WHERE id = o.goal_id) = 'ready' THEN 'ready' ELSE COALESCE(
-    (SELECT CASE m.state WHEN 'reached' THEN 'verifying' ELSE 'running' END FROM milestones m
-     WHERE m.operation_id = o.id AND m.state <> 'passed' ORDER BY m.position LIMIT 1), 'delivering') END`;
+  // The Goal closes the Operation. Until then, its first unpassed Milestone determines execution.
+  const operationState = `CASE (SELECT state FROM goals WHERE id = o.goal_id)
+    WHEN 'ready' THEN 'ready' WHEN 'accepted' THEN 'accepted'
+    ELSE CASE WHEN o.state = 'planning' THEN 'planning' ELSE COALESCE(
+      (SELECT CASE m.state WHEN 'reached' THEN 'verifying' ELSE 'running' END FROM milestones m
+       WHERE m.operation_id = o.id AND m.state <> 'passed' ORDER BY m.position LIMIT 1), 'delivering') END END`;
   function operation(id: string): Operation | undefined {
     const row = db.prepare(`SELECT id, goal_id AS goalId, director_id AS directorId, ${operationState} AS state, definition, instructions,
       non_applicable_gates, gate_repositories FROM operations o WHERE id = ?`).get(id) as
@@ -351,7 +352,7 @@ export function openRecord(path: string) {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, ${operationState} AS state,
       json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
       FROM operations o JOIN goals g ON g.id = o.goal_id ORDER BY o.rowid`).all() as
-      (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones"> &
+      (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones" | "acceptCommits"> &
         { non_applicable_gates: string; planVersion: number | null })[])
       .map(({ non_applicable_gates, planVersion, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
         ...(planVersion !== null && { planVersion, milestones: (db.prepare(
@@ -423,6 +424,13 @@ export function openRecord(path: string) {
   const forgeDeliveryActive = (workId: string) => `NOT EXISTS (
     SELECT 1 FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id
     JOIN milestones m ON m.operation_id = o.id WHERE w.id = ${workId} AND m.state <> 'passed')`;
+  function deliveredCommits(goalId: string): string[] {
+    return db.prepare(`SELECT w.result_commit AS commitId FROM work_repositories w
+      WHERE w.goal_id = ? AND w.result_commit IS NOT NULL AND (w.delivered_checkout IS NOT NULL OR
+        (SELECT pr.stage = 'ready' AND json_extract(pr.request, '$.commit') = w.result_commit
+         FROM pull_request_effects pr WHERE pr.work_repository_id = w.id ORDER BY pr.rowid DESC LIMIT 1))
+      ORDER BY w.id`).all(goalId).map(row => row.commitId as string);
+  }
   function readGoal(key: "id" | "task_id", value: string) {
     return db.prepare(`SELECT id, task_id AS taskId, state, title FROM goals WHERE ${key} = ?`).get(value) as Goal | undefined;
   }
@@ -663,7 +671,7 @@ export function openRecord(path: string) {
         VALUES (?, ?, ?, ?, ?, ?, ?)`)
         .run(id, goalId, directorId, JSON.stringify(definition), instructions, JSON.stringify(nonApplicableGates), JSON.stringify(gateRepositories));
     },
-    goalForTask, goalById, goalForRepository,
+    goalForTask, goalById, goalForRepository, deliveredCommits,
     forgeDeliveryActive: (id: number) => db.prepare(`SELECT 1 WHERE ${forgeDeliveryActive("?")}`).get(id) !== undefined,
     insertPlan(operationId: string, attemptId: string | null, plan: Plan) {
       return db.prepare(`INSERT INTO plans (operation_id, version, attempt_id, plan)
@@ -677,7 +685,8 @@ export function openRecord(path: string) {
       db.prepare("INSERT INTO milestones (operation_id, position, name) VALUES (?, ?, ?)").run(operationId, position, name);
     },
     runningOperations() {
-      return db.prepare("SELECT id FROM operations WHERE state = 'running' ORDER BY rowid").all().map(row => row.id as string);
+      return db.prepare(`SELECT o.id FROM operations o JOIN goals g ON g.id = o.goal_id
+        WHERE o.state = 'running' AND g.state <> 'accepted' ORDER BY o.rowid`).all().map(row => row.id as string);
     },
     operationIdForGoal(goalId: string) {
       return db.prepare("SELECT id FROM operations WHERE goal_id = ?").get(goalId)?.id as string | undefined;
@@ -832,20 +841,15 @@ export function openRecord(path: string) {
         { address: string; goalId: string; operationId: string } | undefined;
     },
     workRepositoryForGoal: (goalId: string) => readWorkRepository("goal_id", goalId),
-    goalAcceptance(id: string) {
-      return db.prepare(`SELECT g.state,
-        CASE WHEN w.delivered_checkout IS NOT NULL OR
-          (SELECT pr.stage = 'ready' AND json_extract(pr.request, '$.commit') = w.result_commit
-           FROM pull_request_effects pr WHERE pr.work_repository_id = w.id ORDER BY pr.rowid DESC LIMIT 1)
-        THEN w.result_commit END AS commitId
-        FROM goals g LEFT JOIN work_repositories w ON w.goal_id = g.id WHERE g.id = ?`)
-        .get(id) as { state: Goal["state"]; commitId: string | null } | undefined;
-    },
     acceptGoal(id: string) {
       db.prepare("UPDATE goals SET state = 'accepted' WHERE id = ?").run(id);
       db.prepare("UPDATE work_repositories SET branch_reserved = 0 WHERE goal_id = ?").run(id);
     },
     retirementCandidates(goalId: string) {
+      const operation = db.prepare("SELECT id, director_id FROM operations WHERE goal_id = ?").get(goalId);
+      if (operation) return db.prepare(`SELECT id AS agentId FROM agents WHERE (id = ? OR operation_id = ?)
+        AND NOT EXISTS (SELECT 1 FROM retirements WHERE agent_id = agents.id) ORDER BY rowid`)
+        .all(operation.director_id, operation.id) as { agentId: string }[];
       return db.prepare(`SELECT s.id AS agentId FROM agents s WHERE s.role_kind = 'specialist'
         AND EXISTS (SELECT 1 FROM attempts a JOIN goals g ON g.task_id = a.task_id WHERE a.agent_id = s.id AND g.id = ?)
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = s.id)
@@ -1140,7 +1144,8 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, workRepository, workRepositoryById, operation, operationStatuses, attempt, message, transaction, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
+    agent, task, workRepository, workRepositoryById, operation, operationStatuses, deliveredCommits, attempt, message, transaction,
+    waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase, latestPlan, planVersion, waitingOperationLaunches, launchCompletions,
     repositorySources: () => (db.prepare("SELECT DISTINCT source FROM work_repositories ORDER BY source").all() as { source: string }[])
       .map(row => row.source),
@@ -1164,7 +1169,7 @@ export function openRecord(path: string) {
         CASE WHEN EXISTS (SELECT 1 FROM git_effects e WHERE e.work_repository_id = w.id) THEN w.result_commit END) END AS resultCommit
       FROM goals g JOIN tasks t ON t.id = g.task_id LEFT JOIN attempts a ON a.id = t.attempt_id
       LEFT JOIN work_repositories w ON w.goal_id = g.id ORDER BY g.rowid`).all() as
-      (Omit<Status["goals"][number], "delivery" | "deliveryError"> & { branch: string | null; checkout: string | null; deliveryError: string | null })[])
+      (Omit<Status["goals"][number], "delivery" | "deliveryError" | "acceptCommits"> & { branch: string | null; checkout: string | null; deliveryError: string | null })[])
       .map(({ branch, checkout, deliveryError, ...row }) => ({ ...row, delivery: branch && checkout ? { branch, checkout } : null,
         ...(deliveryError !== null && { deliveryError }) })),
     pushStatus(taskId: string) {

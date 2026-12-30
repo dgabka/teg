@@ -38,11 +38,13 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
   }
   return {
     status: (): Status => {
-      const operations = record.operationStatuses();
+      const withAcceptance = <T extends { state: string }>(item: T, goalId: string) =>
+        item.state === "ready" ? { ...item, acceptCommits: record.deliveredCommits(goalId) } : item;
+      const operations = record.operationStatuses().map(operation => withAcceptance(operation, operation.goalId));
       const retries = new Map(waitingLaunchRetries(record).map(({ agentId, retry }) => [agentId, retry]));
       return {
         ...(operations.length && { operations }),
-        goals: record.goalStatuses(), tasks: record.taskStatuses().map(task => {
+        goals: record.goalStatuses().map(goal => withAcceptance(goal, goal.id)), tasks: record.taskStatuses().map(task => {
           const push = record.pushStatus(task.id);
           const pullRequest = record.pullRequestStatus(task.id);
           return { ...task, ...(push && { push }), ...(pullRequest && { pullRequest }) };
@@ -82,6 +84,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
       }
       if (reply.operations) {
         for (const { nonApplicableGates: _, milestones: _milestones, state, ...operation } of record.operationStatuses(false)) {
+          if (state === "accepted") continue;
           // Older extensions only understand the planning/running projection.
           const legacyState = state === "planning" ? "planning" : "running";
           const taskCounts = { pending: 0, ready: 0, assigned: 0, done: 0, failed: 0 };

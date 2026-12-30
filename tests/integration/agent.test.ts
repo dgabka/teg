@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -685,14 +685,14 @@ for (const [scenario, name] of [
       }
       const lastMessage = input.findLastIndex(entry => entry.role === "user");
       const notice = text(input[lastMessage]);
-      if (ciFix && /^Operation: .+$/m.test(notice)) {
+      if ((ciFix || verdicts) && /^Operation: .+$/m.test(notice)) {
         const operationId = /^Operation: (.+)$/m.exec(notice)![1];
         const outputs = input.slice(lastMessage + 1).filter(entry => entry.type === "function_call_output");
         if (notice.includes("Final Milestone passed") && !outputs.length) {
-          return { tool: "report_operation_outcome", args: { operationId, planVersion: 1, summary: "Update both APIs",
+          return { tool: "report_operation_outcome", args: { operationId, planVersion: verdicts ? 2 : 1, summary: "Update both APIs",
             deliveries: repositories.map(({ repository }, i) => ({ repository, branch, title: `Update API ${i}`, description: "Repair the shared API" })) } };
         }
-        if (notice.includes("Forge Gate failed.")) {
+        if (ciFix && notice.includes("Forge Gate failed.")) {
           if (!outputs.length) return { tool: "read", args: { path: /API test \(job 100\): (.+)$/m.exec(notice)![1] } };
           if (outputs.length === 1) {
             assert.match(outputs[0].output!, /Expected shared API in CI/);
@@ -864,7 +864,7 @@ for (const [scenario, name] of [
       if (needsFix) assert.match(stdout, /Round 2: passed \(2 rounds total\)/);
     }
     if (verdicts) {
-      await waitFor(() => record.operationStatuses()[0].state === "delivering", "Verdict Gates did not pass");
+      await waitFor(() => record.operationStatuses()[0].state === "ready", "Both local branches were not delivered");
       const [milestone] = record.operationStatuses()[0].milestones!;
       assert.equal(milestone.state, "passed");
       assert.equal(milestone.round?.number, 2);
@@ -899,6 +899,32 @@ for (const [scenario, name] of [
       const parent = addFix && i === 0 ? record.attempt(first.attemptId!)?.reported?.commit :
         ciFix ? fixtureGit(repositories[i].source, "rev-parse", "main") : repositories[i].first;
       assert.equal(fixtureGit(kernelDir, "rev-parse", `${task.resultCommit}^`), parent);
+    }
+    if (verdicts || ciFix) {
+      const [{ goalId }] = record.operationStatuses();
+      const retiring = record.agentStatuses().filter(agent => agent.roleKind !== "chief");
+      const workspaces = retiring.flatMap(({ agentId }) => repositories.flatMap(({ repository }) => {
+        const workspace = record.workspace(agentId, repository);
+        return workspace ? [{ ...workspace, agentId }] : [];
+      }));
+      for (const { path } of workspaces) assert.ok(existsSync(path));
+      if (dirtyQA) assert.equal(workspaces.filter(({ agentId }) => agentId === kept[0].agentId).length, 2);
+      const run = (...args: string[]) => promisify(execFile)(process.execPath, [programs.cli, ...args], { env: rex.env });
+      const commits = [libraryHead!, second.resultCommit!];
+      assert.ok((await run("status")).stdout.includes(`    teg accept ${goalId} ${commits.join(" ")}\n`));
+      assert.equal((await run("accept", goalId, commits[1], commits[0])).stdout, `Goal ${goalId} accepted\n`);
+      await waitFor(() => retiring.every(({ agentId }) => record.agent(agentId)?.state === "retired") &&
+        record.events().filter(event => event.kind === "workspace-removed" || event.kind === "workspace-kept").length === workspaces.length,
+      "Acceptance did not finish cleanup");
+      for (const { path } of workspaces) assert.equal(existsSync(path), kept.some(workspace => workspace.path === path), path);
+      assert.deepEqual((await rex.listBlocks(session)).map(block => block.block_id), [record.agent(chief.agentId)!.blockId]);
+      const { stdout } = await run("status");
+      assert.match(stdout, /: accepted \| Goal:/);
+      assert.ok(!stdout.includes(`teg accept ${goalId}`));
+      if (dirtyQA) {
+        assert.match(stdout, /Kept Workspaces:\n[^\n]+\n\s+" M api\.txt"/);
+        assert.equal(readFileSync(join(kept[0].path, "api.txt"), "utf8"), "QA scratch");
+      } else assert.deepEqual(record.keptWorkspaces(), []);
     }
   } finally {
     await daemon.close();

@@ -120,7 +120,7 @@ test("a 4b0b5ac Record keeps its CLI status and resumes unfinished work after mi
   assert.deepEqual(legacy.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
-test("a 4b0b5ac Record resumes delivery and retirement without changing CLI status", async t => {
+test("a 4b0b5ac Record resumes delivery and retirement and reports current CLI status", async t => {
   const fixture = (extension: string) => readFileSync(new URL(`./fixtures/delivery-4b0b5ac.${extension}`, import.meta.url), "utf8");
   const root = mkdtempSync(testRootPrefix());
   t.after(() => rmSync(root, { recursive: true, force: true }));
