@@ -119,8 +119,10 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
     else if (pr) print(`    Pull request: ${pr.error} | ${pr.state === "retrying" ? "retry scheduled" : "stopped"}${gate}`);
     if (pr && "forgeGateError" in pr) print(`      CI read failed: ${pr.forgeGateError} | retry scheduled`);
     if (pr && "forgeGateWaiver" in pr) {
-      const { author, at, commit } = pr.forgeGateWaiver;
-      print(`      Waived by ${author} at ${new Date(at).toISOString()} for ${commit}`);
+      const waiver = pr.forgeGateWaiver;
+      const author = waiver.author === "director" ? `Director ${waiver.directorId}` : "user";
+      const reason = waiver.author === "director" ? `: ${JSON.stringify(waiver.reason)}` : "";
+      print(`      Waived by ${author} at ${new Date(waiver.at).toISOString()} for ${waiver.commit}${reason}`);
     }
     if (pr && "forgeRerun" in pr && pr.forgeRerun) {
       const rerun = pr.forgeRerun;

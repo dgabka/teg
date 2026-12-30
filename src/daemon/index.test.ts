@@ -89,14 +89,14 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   } finally { await restarted.close(); }
 });
 
-test("Chief reads a configured verdict-only Operation definition without its instructions", async t => {
+test("Chief reads the configured forge Gate waiver grant but not verdict instructions", async t => {
   const root = await mkdtemp(testRootPrefix());
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = testPaths(root);
   await Promise.all([paths.runtime, paths.config].map(path => mkdir(path, { recursive: true })));
   const model = { provider: "openai-codex", id: "gpt-6.2-sol", thinking: "low" };
   const definition = { name: "review", director: "lead", planner: "engineer", staffing: { engineer: 1 },
-    reviewCycleLimit: 2 };
+    reviewCycleLimit: 2, allowForgeGateWaiver: true };
   const gate = { name: "review diff", kind: "verdict", role: "engineer" };
   await writeFile(join(paths.config, "role.md"), "# Role\n");
   await writeFile(join(paths.config, "review.md"), "é".repeat(32 * 1024)); // Exactly 64 KiB.
@@ -461,6 +461,7 @@ test("invalid Operation definitions prevent startup at the field at fault", asyn
     [{ reviewCycleLimit: 0 }, "/reviewCycleLimit"],
     [{ reviewCycleLimit: undefined }, "/reviewCycleLimit"],
     [{ permissions: {} }, "/permissions"],
+    [{ allowForgeGateWaiver: "true" }, "/allowForgeGateWaiver"],
     [{ gates: [verdict, { ...command, name: "review" }] }, "/gates/1/name"],
     [{ gates: [{ ...verdict, role: "planner" }], staffing: { reviewer: 1 }, planner: "reviewer" }, "/gates/0/role"],
     [{ gates: [{ ...verdict, role: "missing" }] }, "/gates/0/role"],
@@ -2165,7 +2166,7 @@ for (const change of ["marking ready", "a revision"] as const) {
   });
 }
 
-test("Operation drafts survive closure and a partial ready failure without replacing either pull request", async t => {
+test("Operation drafts survive closure and a partial ready failure with a recorded Director waiver", async t => {
   const root = await realpath(await mkdtemp(testRootPrefix()));
   t.after(() => rm(root, { recursive: true, force: true }));
   const paths = testPaths(root);
@@ -2175,8 +2176,12 @@ test("Operation drafts survive closure and a partial ready failure without repla
   const repositories = ["https://github.com/owner/library", "https://github.com/owner/client"];
   const roles = new Map([["chief", { kind: "chief" as const, env: {} }], ["director", { kind: "director" as const, env: {} }],
     ["engineer", { kind: "specialist" as const, env: {} }]]);
-  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 1, gates: [] };
+  const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 1,
+    gates: [], allowForgeGateWaiver: true };
   const wiring = { ...options(paths), roles, operationDefinitions: [definition], clock, forge, host: fakeHost().host };
+  const reason = "Runner outage";
+  const waivedCommit = "2".repeat(40);
+  let directorId: string;
   const record = openRecord(paths.record);
   try {
     const kernel = createKernel(record, { ...wiring, newId: randomUUID,
@@ -2194,11 +2199,14 @@ test("Operation drafts survive closure and a partial ready failure without repla
     }
     // Resume at the verified heads, without running a Planner or Git.
     record.transaction(tx => {
-      tx.acceptPlan(operationId, tx.insertPlan(operationId, null, { segments: [] }));
+      tx.acceptPlan(operationId, tx.insertPlan(operationId, null, { segments: [{ milestone: "Verify", tasks: [] }] }));
+      tx.insertMilestone(operationId, 1, "Verify");
+      tx.reachMilestone(operationId, 1, true);
       for (const [i, work] of tx.operationWorkRepositories(operationId).entries()) tx.setResultCommit(work.id, String(i + 2).repeat(40));
       return { ok: true };
     });
     const director = record.agent(record.operation(operationId)!.directorId)!;
+    directorId = director.agentId;
     const deliveries = repositories.map(repository => ({ repository, branch: "fix/api", title: "Fix API", description: "Repair API" }));
     assert.ok(kernel.applyReport(director, { version, sequence: 1, kind: "report-operation-outcome", operationId, planVersion: 1,
       summary: "Done", deliveries }, { branches: deliveries.map(entry => ({ ...entry, status: "available" })) }).ok);
@@ -2211,7 +2219,14 @@ test("Operation drafts survive closure and a partial ready failure without repla
       const { number, nodeId, url } = pr;
       assert.ok(kernel.pullRequestFinished(draft.id, { number, nodeId, url }).ok);
       assert.ok(kernel.workflowsInspected(draft.id, ["on: push"]).ok);
-      setCI(draft.repository, draft.commit, [{ name: "Tests", url, status: "passed" }]);
+      if (draft.commit === waivedCommit) {
+        const read = kernel.pendingEffects().find(effect => effect.kind === "read-ci" && effect.id === draft.id);
+        assert.ok(read?.kind === "read-ci");
+        assert.ok(kernel.ciReadFinished(read.id, read.readAt, { commit: draft.commit,
+          results: [{ name: "Tests", url, status: "failed" }] }).ok);
+        assert.ok(kernel.applyReport(director, { version, sequence: 2, kind: "waive-operation-forge-gate", operationId,
+          commit: draft.commit, reason }).ok);
+      } else setCI(draft.repository, draft.commit, [{ name: "Tests", url, status: "passed" }]);
     }
   } finally { record.close(); }
   pullRequests[1].open = false;
@@ -2233,7 +2248,9 @@ test("Operation drafts survive closure and a partial ready failure without repla
   forge.setDraft = setDraft;
   await tick();
   assert.deepEqual(pullRequests.map(pr => pr.draft), [false, false]);
-  assert.match((await status(paths)).stdout, /: ready /);
+  const { stdout } = await status(paths);
+  assert.match(stdout, /: ready /);
+  assert.ok(stdout.includes(`Waived by Director ${directorId} at 1970-01-01T00:00:00.042Z for ${waivedCommit}: "Runner outage"`));
 });
 
 test("teg waive acts on a failed Gate in the prepared Record and reports rejection reasons", async t => {

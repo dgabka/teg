@@ -64,7 +64,7 @@ const rejectionReason = Type.Union([Type.Literal("invalid-message"), Type.Litera
   Type.Literal("unknown-goal"), Type.Literal("goal-not-ready"), Type.Literal("goal-already-accepted"),
   Type.Literal("commit-required"), Type.Literal("commit-mismatch"), Type.Literal("unexpected-commit"), Type.Literal("ci-not-rerunnable"),
   Type.Literal("forge-gate-unavailable"), Type.Literal("forge-gate-waiting"), Type.Literal("forge-gate-pending"),
-  Type.Literal("forge-gate-passed"), Type.Literal("forge-gate-already-waived")]);
+  Type.Literal("forge-gate-passed"), Type.Literal("forge-gate-already-waived"), Type.Literal("forge-gate-waiver-not-granted")]);
 const receipt = { version: Type.Literal(version), kind: Type.Literal("report-receipt"), sequence };
 const goalIds = Type.Object({ goalId: id, taskId: id }, exact);
 const goalFields = { title: Type.String(), role: id, instructions: Type.String() };
@@ -93,6 +93,7 @@ export const operationDefinitionSummary = Type.Object({
   staffing: Type.Record(Type.String({ pattern: "^[\\s\\S]*$" }), positiveLimit, exact),
   gates: Type.Array(Type.Union([verdictGateSummary, commandGateSummary])),
   reviewCycleLimit: positiveLimit,
+  allowForgeGateWaiver: Type.Optional(Type.Boolean()),
 }, exact);
 export const operationDefinition = Type.Object({ ...operationDefinitionSummary.properties,
   gates: Type.Array(Type.Union([Type.Object({ ...verdictGateSummary.properties, instructions: repositoryFields.address }, exact), commandGate])),
@@ -173,6 +174,8 @@ const milestoneStatus = Type.Object({ position: positiveLimit, name: nonblank,
 export const sendBackTask = Type.Object({ taskId: id, instructions: Type.String() }, exact);
 export const rerunFailedCI = Type.Object({ taskId: id }, exact);
 export const rerunOperationCI = Type.Object({ operationId: id, repository: repositoryFields.address }, exact);
+export const waiveOperationForgeGate = Type.Object({ operationId: id, commit: commitId,
+  reason: Type.String({ pattern: "\\S", maxLength: 2000 }) }, exact);
 export const listGoals = Type.Object({}, exact);
 const ciResultRef = Type.Object({ name: Type.String(), url: Type.String() }, exact);
 const forgeGateFailure = Type.Object({
@@ -181,7 +184,11 @@ const forgeGateFailure = Type.Object({
 }, exact);
 export type CIResultRef = Static<typeof ciResultRef>;
 export type ForgeGateFailure = Static<typeof forgeGateFailure>;
-const forgeGateWaiver = Type.Object({ commit: commitId, author: Type.Literal("user"), at: Type.Integer() }, exact);
+const forgeWaiverFields = { commit: commitId, at: Type.Integer() };
+const forgeGateWaiver = Type.Union([
+  Type.Object({ ...forgeWaiverFields, author: Type.Literal("user") }, exact),
+  Type.Object({ ...forgeWaiverFields, author: Type.Literal("director"), directorId: id, reason: waiveOperationForgeGate.properties.reason }, exact),
+]);
 export type ForgeGateWaiver = Static<typeof forgeGateWaiver>;
 const waivedGate = { forgeGate: Type.Literal("waived"), forgeGateWaiver };
 const rerunStatus = { forgeRerun: Type.Optional(Type.Union([
@@ -234,6 +241,8 @@ const baseMessages = {
     sequence, ...rerunFailedCI.properties }, exact),
   directorRerunFailedCI: Type.Object({ version: Type.Literal(version), kind: Type.Literal("rerun-operation-ci"),
     sequence, ...rerunOperationCI.properties }, exact),
+  directorWaiveForgeGate: Type.Object({ version: Type.Literal(version), kind: Type.Literal("waive-operation-forge-gate"),
+    sequence, ...waiveOperationForgeGate.properties }, exact),
   goalCreated: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goal-created"), ...goalIds.properties }, exact),
   acceptGoal: Type.Union([
     Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-goal"), goalId: id, commit: Type.Optional(commitId) }, exact),
@@ -396,7 +405,7 @@ export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
   messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
   messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates,
-  messages.directorRerunFailedCI, messages.reportVerdict,
+  messages.directorRerunFailedCI, messages.directorWaiveForgeGate, messages.reportVerdict,
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;

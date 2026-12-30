@@ -26,7 +26,7 @@ test("Chief replays unconfirmed creation, journals CI reruns and reads Goals wit
     const handlers = {}, tools = {}, file = ${JSON.stringify(file)};
     await teg({ on: (event, handler) => { handlers[event] = handler; }, registerTool: t => { tools[t.name] = t; },
       appendEntry: (customType, data) => appendFileSync(file, JSON.stringify({ type: "custom", customType, data }) + "\\n") });
-    if (tools.report_task_outcome || tools.submit_plan) throw new Error("Specialist tool registered for Chief");
+    if (tools.report_task_outcome || tools.submit_plan || tools.waive_forge_gate) throw new Error("Non-Chief tool registered for Chief");
     handlers.session_start({}, { sessionManager: { getSessionFile: () => file } });
     const input = ${JSON.stringify(input)};
     await tools.create_goal.execute("large", { ...input, instructions: "x".repeat(20000) }).then(

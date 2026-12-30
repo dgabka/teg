@@ -20,7 +20,16 @@ export function currentDelivery(tx: Tx, { id, workRepositoryId, commit }: { id: 
     tx.latestPush(workRepositoryId)?.request.id === id;
 }
 
-export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest, options: KernelOptions) {
+export function waiveOperationForgeGate(tx: Tx, directorId: string,
+  { operationId, commit, reason }: Extract<JournalReport, { kind: "waive-operation-forge-gate" }>, options: KernelOptions) {
+  const operation = tx.operation(operationId);
+  if (operation?.directorId !== directorId) return reject("invalid-message");
+  if (operation.definition.allowForgeGateWaiver !== true) return reject("forge-gate-waiver-not-granted");
+  return waiveForgeGate(tx, { goalId: operation.goalId, commit }, options, { directorId, reason });
+}
+
+export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest, options: KernelOptions,
+  director?: { directorId: string; reason: string }) {
   const goal = tx.goalById(goalId);
   if (!goal) return reject("unknown-goal");
   const works = goal.taskId ? [tx.workRepositoryForGoal(goalId)] : tx.operationWorkRepositories(tx.operationIdForGoal(goalId)!);
@@ -47,7 +56,8 @@ export function waiveForgeGate(tx: Tx, { goalId, commit }: WaiveForgeGateRequest
   const at = options.clock.now();
   // A queued or in-flight rerun must not replace the waiver with a pending Gate.
   if (delivery.rerun?.state === "requested") tx.setForgeRerun(id, null);
-  tx.setForgeGate(id, { state: "waived", waiver: { commit, author: "user", at } }, "draft", at + 30_000);
+  const waiver = director ? { commit, at, author: "director" as const, ...director } : { commit, at, author: "user" as const };
+  tx.setForgeGate(id, { state: "waived", waiver }, "draft", at + 30_000);
   releaseDrafts(tx, workRepositoryId, id, at);
   tx.appendEvent({ kind: "forge-gate-waived", workRepositoryId, at });
   return ok({ goalId, commit });

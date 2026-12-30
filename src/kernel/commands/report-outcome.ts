@@ -9,7 +9,7 @@ import { amendPlan } from "./amend-plan.ts";
 import { finishVerdictTask, recordVerdict, repeatFailedGates } from "./command-gate.ts";
 import { finishOperationDelivery, recordClosure, releaseDrafts, reportDeliveryBlocker, reportOperationOutcome, requestDelivery, resumeOperationCI } from "./delivery.ts";
 import type { BranchChecks } from "./delivery.ts";
-import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate } from "./forge-gate.ts";
+import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate, waiveOperationForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
 import { escalateOperation, startOperation } from "./operation.ts";
@@ -37,7 +37,7 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"
       : input.kind === "escalate-operation" || input.kind === "accept-plan" || input.kind === "return-plan" ||
         input.kind === "amend-plan" || input.kind === "repeat-failed-gates" || input.kind === "report-operation-outcome" ||
-        input.kind === "deliver-again" || input.kind === "rerun-operation-ci" ? "director" : "chief");
+        input.kind === "deliver-again" || input.kind === "rerun-operation-ci" || input.kind === "waive-operation-forge-gate" ? "director" : "chief");
   if (!caller.ok) return caller;
   const { agentId } = identity;
   const previous = tx.appliedReport(agentId, input.sequence);
@@ -72,8 +72,9 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
-  if (input.kind === "repeat-failed-gates") {
-    const result = repeatFailedGates(tx, agentId, input, options);
+  if (input.kind === "repeat-failed-gates" || input.kind === "waive-operation-forge-gate") {
+    const result = input.kind === "repeat-failed-gates" ? repeatFailedGates(tx, agentId, input, options)
+      : waiveOperationForgeGate(tx, agentId, input, options);
     if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }

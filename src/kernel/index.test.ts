@@ -36,12 +36,13 @@ function setup(t: { after: (close: () => void) => void }, ids = [...launchIds, "
 function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalReport, { kind: "submit-plan" }>["segments"],
   gates: NonNullable<KernelOptions["operationDefinitions"]>[number]["gates"] = [], path?: string,
   library: Pick<typeof preparedCheckout, "gitDir" | "startCommit"> = preparedCheckout, instructions = "Prepare a Plan", reviewCycleLimit = 2,
-  addresses = ["/source", "/another"]) {
+  addresses = ["/source", "/another"], allowForgeGateWaiver?: boolean) {
   const { record, roles, options } = setup(t, [], false, undefined, undefined, path);
   roles.set("lead", { kind: "chief", env: {} });
   roles.set("director", { kind: "director", env: {} });
   roles.set("planner", { kind: "specialist", env: {} });
-  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit, gates };
+  const definition = { name: "review", director: "director", planner: "planner", staffing: { planner: 1, engineer: 1 }, reviewCycleLimit, gates,
+    ...(allowForgeGateWaiver !== undefined && { allowForgeGateWaiver }) };
   const settings = { ...options, newId: randomUUID, operationDefinitions: [definition],
     workspaceDirectory: (repo: string, agentId: string) => `/workspaces${repo}/${agentId}` };
   const kernel = createKernel(record, settings);
@@ -119,11 +120,12 @@ test("the Director can add final work instead of reporting; an unchanged Operati
   assert.equal(record.operation(operationId)!.state, "accepted");
 });
 
-function operationDelivery(t: Parameters<typeof setup>[0], { initialFailure = false, changeBoth = true, limit = 2 } = {}) {
+function operationDelivery(t: Parameters<typeof setup>[0], { initialFailure = false, changeBoth = true, limit = 2,
+  allowForgeGateWaiver }: { initialFailure?: boolean; changeBoth?: boolean; limit?: number; allowForgeGateWaiver?: boolean } = {}) {
   const addresses = ["https://github.com/acme/library", "https://github.com/acme/client"];
   const { kernel, operationId, directorId, tasks, record, settings } = acceptedPlan(t, [
     { tasks: addresses.map((address, i) => planTask("task" + i, [], address)) },
-  ], [{ kind: "command", name: "Tests", command: "true" }], undefined, undefined, undefined, limit, addresses);
+  ], [{ kind: "command", name: "Tests", command: "true" }], undefined, undefined, undefined, limit, addresses, allowForgeGateWaiver);
   const director = { agentId: directorId, launchNumber: 1 };
   const heads = ["3".repeat(40), (changeBoth ? "4" : "2").repeat(40)];
   for (const [i, commit] of heads.entries()) {
@@ -220,7 +222,7 @@ function operationDelivery(t: Parameters<typeof setup>[0], { initialFailure = fa
     assert.ok(kernel.dispatchPlanTasks().ok);
     return kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
   };
-  return { kernel, director, operationId, record, clock: settings.clock, pushes, open, poll, goal, readyCalls, addresses, deliveries, addFix, finishFix,
+  return { kernel, director, operationId, record, settings, clock: settings.clock, pushes, open, poll, goal, readyCalls, addresses, deliveries, addFix, finishFix,
     nextSequence: report.sequence + 1 };
 }
 
@@ -434,6 +436,64 @@ test("rerun and user waiver target one delivered repository without another roun
   const final = kernel.status().operations![0].milestones![0];
   assert.equal(final.round?.number, 1);
   assert.equal(final.reviewCycleStop, undefined);
+});
+
+for (const grant of [undefined, false, true]) test(`a Director's forge Gate waiver uses the Operation's original grant (${grant})`, t => {
+  const { kernel, director, operationId, record, settings, pushes, open, poll, goal, readyCalls, nextSequence } =
+    operationDelivery(t, { limit: 1, allowForgeGateWaiver: grant });
+  const [first, second] = pushes;
+  for (const { id } of pushes) {
+    assert.ok(kernel.pushBranchFinished(id, { status: "pushed" }).ok);
+    open(id, true);
+  }
+  const reason = "Known flaky infrastructure check";
+  const waiver = { version: 1, sequence: nextSequence, kind: "waive-operation-forge-gate", operationId, commit: first.commit, reason } as const;
+  if (grant) assert.deepEqual(kernel.applyReport(director, waiver), { ok: false, reason: "forge-gate-waiting" });
+  poll(first.id, "failed");
+  if (!grant) {
+    const reconfigured = createKernel(record, { ...settings, operationDefinitions: settings.operationDefinitions.map(definition =>
+      ({ ...definition, allowForgeGateWaiver: true })) });
+    const before = reconfigured.status();
+    const effects = reconfigured.pendingEffects();
+    assert.deepEqual(reconfigured.applyReport(director, waiver), { ok: false, reason: "forge-gate-waiver-not-granted" });
+    assert.deepEqual(reconfigured.status(), before);
+    assert.deepEqual(reconfigured.pendingEffects(), effects);
+    return;
+  }
+
+  const chief = record.agentStatuses().find(agent => agent.roleKind === "chief")!;
+  const specialist = record.agentStatuses().find(agent => agent.roleKind === "specialist")!;
+  const other = kernel.applyReport(chief, { version: 1, kind: "start-operation", sequence: 2, definition: "review",
+    title: "Other work", instructions: "Prepare a Plan", repositories: [{ address: first.repository }] },
+    { repositories: [{ source: first.repository, repository: first.repository }], gateRepositories: {} });
+  assert.ok(other.ok && other.value && "operationId" in other.value);
+  const otherDirector = record.agent(record.operation(other.value.operationId)!.directorId)!;
+  const before = kernel.status();
+  const effects = kernel.pendingEffects();
+  for (const caller of [chief, specialist, otherDirector]) assert.equal(kernel.applyReport(caller, waiver).ok, false);
+  for (const entry of [{ ...waiver, reason: " \t" }, { ...waiver, commit: "f".repeat(40) }, { ...waiver, gate: "Tests" },
+    { ...waiver, gate: "Review" }, { ...waiver, cycles: 3 }]) assert.equal(kernel.applyReport(director, entry).ok, false);
+  assert.deepEqual(kernel.status(), before);
+  assert.deepEqual(kernel.pendingEffects(), effects);
+
+  assert.ok(kernel.applyReport(director, waiver).ok);
+  assert.ok(kernel.applyReport(director, waiver).ok);
+  assert.equal(readyCalls().length, 0);
+  const pr = kernel.status().operations![0].repositories[0].pullRequest;
+  assert.ok(pr && "forgeGateWaiver" in pr);
+  assert.deepEqual(pr.forgeGateWaiver, { commit: first.commit, author: "director", directorId: director.agentId, reason, at: 42 });
+  assert.deepEqual(kernel.applyReport(director, { ...waiver, sequence: nextSequence + 1 }),
+    { ok: false, reason: "forge-gate-already-waived" });
+  poll(second.id, "passed");
+  poll(second.id, "passed");
+  assert.equal(readyCalls().length, 2);
+  for (const call of readyCalls()) assert.ok(kernel.pullRequestDraftFinished(call.id, false, { draft: false }).ok);
+  assert.equal(goal().state, "ready");
+  assert.equal(kernel.status().operations![0].milestones![0].round?.number, 1);
+  const notice = kernel.pendingEffects().find(effect => effect.kind === "send-message" && effect.agentId === chief.agentId &&
+    effect.message.kind === "operation-notice" && effect.message.text.startsWith("Goal ready."));
+  assert.ok(notice?.kind === "send-message" && "text" in notice.message);
+  for (const detail of [director.agentId, reason, new Date(42).toISOString(), first.commit]) assert.ok(notice.message.text.includes(detail));
 });
 
 for (const newRepository of [false, true]) test(`CI repair ${newRepository ? "asks only for a newly changed repository's delivery details" : "without a commit restores the original forge Gates"}`, t => {

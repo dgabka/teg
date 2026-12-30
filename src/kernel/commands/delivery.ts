@@ -242,7 +242,11 @@ export function finishOperationDelivery(tx: Tx, operationId: string, options: Ke
       const push = tx.latestPush(work.id);
       const pr = push && tx.pullRequestEffect(push.request.id);
       if (pr?.stage !== "ready" || pr.request.commit !== work.resultCommit || !pr.result || !("url" in pr.result)) return;
-      links.push(`${work.repository}: ${pr.result.url}`);
+      const waiver = pr.ci?.state === "waived" ? pr.ci.waiver : undefined;
+      const detail = waiver?.author === "director"
+        ? `\n  Forge Gate waived by Director ${waiver.directorId} at ${new Date(waiver.at).toISOString()} for ${waiver.commit}: ${JSON.stringify(waiver.reason)}`
+        : "";
+      links.push(`${work.repository}: ${pr.result.url}${detail}`);
     }
   }
   tx.clearDeliveryCycleStop(operationId);
