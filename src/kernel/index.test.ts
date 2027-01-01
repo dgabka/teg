@@ -1331,7 +1331,7 @@ for (const recover of ["repeat", "fix"] as const) test(`a blocked QA Gate record
     { reason: "Blocked: Runner unavailable" });
 });
 
-test("a verdict attempt that settles without reporting fails its Gate", t => {
+for (const restart of [false, true]) test(`a verdict attempt interrupted by ${restart ? "restart" : "settling without reporting"} fails its Gate`, t => {
   const { kernel, directorId, operationId } = acceptedPlan(t, [{ tasks: [planTask("unused")] }],
     [{ kind: "verdict", name: "QA", role: "engineer", instructions: "Test the changes" }]);
   assert.ok(kernel.applyReport({ agentId: directorId, launchNumber: 1 }, { version: 1, kind: "amend-plan", sequence: 2,
@@ -1340,10 +1340,11 @@ test("a verdict attempt that settles without reporting fails its Gate", t => {
   const round = () => kernel.status().operations![0].milestones![0].round!;
   const qa = kernel.status().tasks.find(task => task.id === round().verdicts![0].taskId)!;
   const { identity, messageId } = startAssignedAgent(kernel, qa.agentId!);
-  assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
+  if (restart) assert.ok(kernel.recoverAgents().ok);
+  else assert.ok(kernel.applyReport(identity, { version: 1, kind: "agent-settled", sequence: 1, ...identity, lastMessageId: messageId, error: false }).ok);
   assert.equal(round().state, "failed");
   assert.equal(round().verdicts![0].result, "failed");
-  assert.equal(kernel.status().tasks.find(task => task.id === qa.id)?.failureReason, "stopped-without-report");
+  assert.equal(kernel.status().tasks.find(task => task.id === qa.id)?.failureReason, restart ? "kernel-restart" : "stopped-without-report");
 });
 
 for (const refused of [false, true]) test(`Plan dispatch ${refused ? "keeps a refused Workspace and launches another Agent" : "reuses a stopped Agent only after all Workspaces move"}`, t => {
@@ -2771,6 +2772,35 @@ for (const [metadata, reason] of [
   assert.deepEqual(record.task("task-1"), before);
   assert.equal(kernel.status().goals[0].state, "open");
   assert.ok(!record.pendingEffects().some(effect => effect.kind === "deliver-branch"));
+});
+
+test("restart fails a Chief-managed attempt once and cancels its unacknowledged assignment", t => {
+  const { kernel, record, roles } = setup(t, [...chiefIds, "task-1", ...launchIds, "attempt-1", "message-1", "notice-1",
+    "effect-2", "attempt-2", "message-2"]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  assert.ok(kernel.createGoal(plan).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  assert.ok(kernel.modelTokenFinished("effect-1", { expires: 600_000 }).ok);
+  assert.ok(kernel.blockCreated("effect-1", "block-1").ok);
+  const identity = { agentId: "agent-1", launchNumber: 1 };
+  assert.ok(kernel.hello(identity).ok);
+  assert.ok(kernel.recoverAgents().ok);
+  assert.ok(kernel.recoverAgents().ok);
+  assert.equal(record.attempt("attempt-1")?.failureReason, "kernel-restart");
+  assert.equal(record.task("task-1")?.state, "failed");
+  assert.deepEqual(kernel.pendingEffects().filter(effect => effect.kind === "send-message").map(effect => effect.agentId), ["chief"]);
+  assert.ok(kernel.stopBlockClosed(identity).ok);
+  assert.ok(kernel.recoverAgents().ok);
+  assert.ok(kernel.stopDisconnected(identity).ok);
+  assert.ok(kernel.resumeWaitingAgents([]).ok);
+  assert.equal(record.agent(identity.agentId)?.state, "stopped");
+  assert.ok(kernel.applyReport(chiefLaunch, { version: 1, kind: "send-back-task", sequence: 1,
+    taskId: "task-1", instructions: "Finish the draft" }).ok);
+  const retry = kernel.dispatch("task-1", []);
+  assert.ok(retry.ok);
+  assert.equal(retry.value.agentId, identity.agentId);
+  assert.equal(record.agent(identity.agentId)?.launchNumber, 2);
 });
 
 test("a settled attempt without an outcome fails only after its Task message and refuses a late outcome", t => {

@@ -32,9 +32,10 @@ export const reportOutcome = Type.Object({
 const checkoutError = Type.Union([Type.Literal("repository-unavailable"), Type.Literal("missing-start-commit"),
   Type.Literal("no-default-branch"), Type.Literal("remote-branch-in-use"), Type.Literal("missing-git-identity")]);
 export type CheckoutError = Static<typeof checkoutError>;
-const attemptFailure = Type.Union([Type.Literal("stopped-without-report"), Type.Literal("run-error"), Type.Literal("context-full")]);
+const attemptFailure = Type.Union([Type.Literal("kernel-restart"), Type.Literal("stopped-without-report"), Type.Literal("run-error"), Type.Literal("context-full")]);
 export type AttemptFailure = Static<typeof attemptFailure>;
 export const attemptFailureText: Record<AttemptFailure, string> = {
+  "kernel-restart": "Kernel restarted before the Agent reported an outcome",
   "stopped-without-report": "Agent stopped without reporting an outcome",
   "run-error": "Agent run ended in an error",
   "context-full": "Agent run ended in an error: model context is full",

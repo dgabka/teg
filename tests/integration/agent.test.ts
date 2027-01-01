@@ -669,6 +669,7 @@ test("the Director returns a 100-Task Plan and accepts the revision in the same 
 for (const [scenario, name] of [
   ["clean", "one Engineer completes a two-repository Plan across command Gates in the same Conversation"],
   ["dirty", "an Engineer that leaves an untracked file is not reused"],
+  ["restart", "the Director amends an interrupted Task and the same Engineer uses its uncommitted draft after restart"],
   ["blocked", "the Director amends a blocked Task and the same Conversation completes it"],
   ["fix", "the Director reads a failed command Gate output and adds a fix that passes the Milestone"],
   ["addition", "Chief adds the missing consumer repository after escalation and both branches are delivered"],
@@ -676,6 +677,10 @@ for (const [scenario, name] of [
   ["verdict", "a reviewer and QA resume their Conversations and verify a fix in two repositories"],
   ["verdict-dirty", "QA with an edited Workspace is replaced by an Agent at the exact heads"],
 ]) test(name, { timeout: 45_000, skip: linux }, async t => {
+  const restart = scenario === "restart";
+  const draft = restart || scenario === "blocked";
+  const interrupted = Promise.withResolvers<string>();
+  let interruptedAttempt: string | undefined;
   const dirty = scenario === "dirty";
   const needsFix = scenario === "fix";
   const ciFix = scenario === "ci-fix";
@@ -758,7 +763,8 @@ for (const [scenario, name] of [
         }
       }
       if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
-      if (last.includes('Plan Task "library": Attempt reported blocked')) {
+      if (last.includes('Plan Task "library": Attempt reported blocked') ||
+        (restart && last.includes('Plan Task "library": Attempt failed: Kernel restarted'))) {
         const submitted = input.find(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))!;
         return { tool: "amend_plan", args: { operationId: /^Operation: (.+)$/m.exec(text(submitted))![1], planVersion: 1,
           changes: [{ kind: "update-task", key: "library", instructions: "Use the API draft" }] } };
@@ -860,7 +866,7 @@ for (const [scenario, name] of [
         const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.repository)}: `))!;
         const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.repository)}: `.length)) as string;
         if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty && !addition);
-        if (scenario === "blocked" && !second && !retry) {
+        if (draft && !second && !retry) {
           return { tool: "bash", args: { command: `printf 'shared API\\n' > ${JSON.stringify(join(workspace, "draft.txt"))}` } };
         }
         if (retry) assert.ok(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")));
@@ -870,7 +876,11 @@ for (const [scenario, name] of [
           `git commit -m 'Add ${second ? "consumer" : "library"} API'; git rev-parse HEAD` } };
       }
       if (outputs.length === 1) {
-        if (scenario === "blocked" && !second && !retry) {
+        if (draft && !second && !retry) {
+          if (restart) {
+            interruptedAttempt = attemptId;
+            return interrupted.promise;
+          }
           return { tool: "report_task_outcome", args: { attemptId, result: "blocked", summary: "Need approval to use the draft" } };
         }
         const commit = outputs[0].output!.trim().split("\n").at(-1);
@@ -886,9 +896,10 @@ for (const [scenario, name] of [
   const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
     ["planner", { kind: "specialist" as const, env }], ["engineer", { kind: "specialist" as const, env }],
     ["review", { kind: "specialist" as const, env }], ["qa", { kind: "specialist" as const, env }]]);
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+  const start = () => startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
     host: rex.host, modelLogin: scriptedLogin(endpoint.url),
     ...(ciFix && { clock, forge, forges: [{ host: "forge.example.invalid", kind: "github" as const }] }) });
+  let daemon = await start();
   const record = openRecord(paths.record);
   const deadline = Date.now() + (verdicts || ciFix || addition ? 38_000 : needsFix ? 29_000 : 22_000);
   const tasks = () => record.taskStatuses().filter(task => task.planTask);
@@ -904,13 +915,21 @@ for (const [scenario, name] of [
     const [chief] = record.agentStatuses();
     await waitFor(() => record.agent(chief.agentId)?.state === "idle", "Chief did not connect");
     await rex.submitPrompt(session, record.agent(chief.agentId)!.blockId!, prompt);
+    if (restart) {
+      await waitFor(() => !!interruptedAttempt, "The Engineer did not write the draft");
+      await daemon.close();
+      interrupted.resolve("Interrupted");
+      daemon = await start();
+      assert.equal(record.attempt(interruptedAttempt!)?.failureReason, "kernel-restart");
+      assert.equal(record.agent(chief.agentId)?.launchNumber, chief.launchNumber + 1);
+    }
     await waitFor(() => tasks().length === (addFix ? 3 : 2) && tasks().every(task => task.state === "done"), "The Engineer did not complete the Plan");
     if (modelAssertion) throw modelAssertion;
     const [first, second, fix] = tasks();
     assert.equal(first.agentId === second.agentId, !dirty && !addition);
     assert.notEqual(first.attemptId, second.attemptId);
-    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty || addition ? 1 : scenario === "blocked" || addFix ? 3 : 2);
-    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || addFix || addition ? 2 : 1);
+    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty || addition ? 1 : draft || addFix ? 3 : 2);
+    assert.equal(record.operationStatuses()[0].planVersion, draft || addFix || addition ? 2 : 1);
     const libraryHead = fix?.resultCommit ?? first.resultCommit;
     if (ciFix) {
       await waitFor(() => mock.reads.some(read => read.repository === library.repository && read.commit === libraryHead), "Fixed CI was not read");

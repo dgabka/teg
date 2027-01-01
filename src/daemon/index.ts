@@ -653,6 +653,7 @@ export async function startDaemon(options: DaemonOptions) {
         "Stop any blocks from the old kernel; preserve the Record and Workspaces and contact the maintainer for recovery.");
     }
     kernel.recoverFailedLaunches();
+    kernel.recoverAgents();
     listener = await listenForLauncher(options.launcherSocket, kernel, forge, runEffects, agentId => {
       if (!stop.aborted && (record.retirement(agentId) || record.stopPhase(agentId))) void runEffects().catch(crash);
     }, identifyOperation);

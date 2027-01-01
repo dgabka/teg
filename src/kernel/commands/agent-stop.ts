@@ -1,5 +1,5 @@
 import { attemptFailureText } from "../../protocol/index.ts";
-import type { JournalReport, LaunchIdentity } from "../../protocol/index.ts";
+import type { AttemptFailure, JournalReport, LaunchIdentity } from "../../protocol/index.ts";
 import type { Tx } from "../../record/index.ts";
 import { finishVerdictTask } from "./command-gate.ts";
 import { launch } from "./launch.ts";
@@ -20,14 +20,7 @@ export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<
     const attempt = last === null ? undefined : tx.unreportedAssignment(agentId);
     if (attempt && tx.acknowledgedTaskMessage(agentId, attempt.id)) {
       const reason = report.error ? (report.contextFull ? "context-full" : "run-error") : "stopped-without-report";
-      tx.failUnreportedAttempt(attempt.id, reason);
-      tx.appendEvent({ kind: "attempt-failed", agentId, taskId: attempt.taskId, error: reason, at });
-      const verdict = tx.verdictTask(attempt.taskId);
-      if (verdict) finishVerdictTask(tx, verdict, { reason: attemptFailureText[reason] }, options);
-      else {
-        tx.finishTask(attempt.taskId, "failed");
-        requestTaskNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
-      }
+      failAttempt(tx, agentId, attempt, reason, options);
       // Record the stop before dispatch can reuse this now-idle Agent.
       requestIdleStops(tx, options, agentId);
     }
@@ -35,10 +28,37 @@ export function recordSettled(tx: Tx, identity: LaunchIdentity, report: Extract<
   return ok(undefined);
 }
 
+function failAttempt(tx: Tx, agentId: string, attempt: { id: string; taskId: string }, reason: AttemptFailure, options: KernelOptions) {
+  const at = options.clock.now();
+  tx.failUnreportedAttempt(attempt.id, reason);
+  tx.appendEvent({ kind: "attempt-failed", agentId, taskId: attempt.taskId, error: reason, at });
+  const verdict = tx.verdictTask(attempt.taskId);
+  if (verdict) finishVerdictTask(tx, verdict, { reason: attemptFailureText[reason] }, options);
+  else {
+    tx.finishTask(attempt.taskId, "failed");
+    requestTaskNotice(tx, attempt.taskId, `Attempt failed: ${attemptFailureText[reason]}.`, options);
+  }
+}
+
+export function recoverAgents(tx: Tx, options: KernelOptions) {
+  for (const identity of tx.interruptedAgents()) {
+    const attempt = tx.unreportedAssignment(identity.agentId);
+    if (attempt) failAttempt(tx, identity.agentId, attempt, "kernel-restart", options);
+    // A reported attempt can still have an unacknowledged brief. Only its effect should replay.
+    tx.cancelTaskDelivery(identity.agentId, null, options.clock.now());
+    requestStop(tx, identity, options);
+  }
+  return ok(undefined);
+}
+
+function requestStop(tx: Tx, identity: LaunchIdentity, options: KernelOptions) {
+  tx.setStopPhase(identity.agentId, "closing");
+  tx.appendEvent({ ...identity, kind: "agent-stop-requested", at: options.clock.now() });
+}
+
 export function requestIdleStops(tx: Tx, options: KernelOptions, agentId?: string) {
   for (const identity of tx.stopCandidates(agentId)) {
-    tx.setStopPhase(identity.agentId, "closing");
-    tx.appendEvent({ ...identity, kind: "agent-stop-requested", at: options.clock.now() });
+    requestStop(tx, identity, options);
   }
   return ok(undefined);
 }

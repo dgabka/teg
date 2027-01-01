@@ -2,7 +2,7 @@ import { maxFrameBytes, version } from "../protocol/index.ts";
 import type { AcceptGoalRequest, GoalsReply, JournalReport, LaunchIdentity, OperationStarted, RaiseLimitRequest, ReportOutcome, SandboxProbeResult, Status, WaiveForgeGateRequest, WaiveMilestoneGateRequest } from "../protocol/index.ts";
 import type { BranchDelivery, CheckoutResult, CommandGateResult, CopyCommitResult, DraftResult, ForgeLogTails, ModelTokenResult, PullRequestResult, PushResult, RecordStore, RerunResult, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 import { acceptGoal, agentBlockClosed, agentDisconnected, workspaceRemovalFinished } from "./commands/accept-goal.ts";
-import { requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
+import { recoverAgents, requestIdleStops, resumeWaitingAgents, stopBlockClosed, stopDisconnected } from "./commands/agent-stop.ts";
 import { commandGateFinished, waiveMilestoneGate } from "./commands/command-gate.ts";
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
@@ -121,6 +121,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     },
     launchesAllowed,
     pendingEffects: () => record.pendingEffects(options.clock.now()),
+    recoverAgents: () => record.transaction(tx => recoverAgents(tx, options)),
     requestIdleStops: () => record.transaction(tx => requestIdleStops(tx, options)),
     resumeWaitingAgents: (connected: readonly string[]) => record.transaction(tx => {
       if (!launchesAllowed()) return reject("sandbox-probe-failed");

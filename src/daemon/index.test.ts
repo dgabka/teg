@@ -84,8 +84,8 @@ test("startup loads the configured Specialist and Checkout into the launch speci
   const restarted = await startDaemon(startup);
   try {
     assert.ok(!blocks.has(oldChief));
-    assert.ok(blocks.has(specialist));
-    assert.deepEqual([...blocks.values()].map(block => block.visible), [false, true]);
+    assert.ok(!blocks.has(specialist));
+    assert.deepEqual([...blocks.values()].map(block => block.visible), [true]);
   } finally { await restarted.close(); }
 });
 
@@ -285,7 +285,10 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
     await receive(messages.launchSpec, reader);
     socket.write(encode({ agentId, launchNumber, kind: "hello", version }));
     await receive(messages.helloReply, reader);
-    await receive(messages.operationMessage, reader);
+    for (const message of [await receive(messages.operationMessage, reader), await receive(messages.operationNotice, reader),
+      await receive(messages.notice, reader)]) {
+      socket.write(encode({ version, kind: "message-ack", id: message.id }));
+    }
     const before = requests.length;
     clock.advance(240_000);
     await daemon.renewModelTokens();
@@ -295,7 +298,9 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
   assert.equal(aborted, true);
 
   const retried: { command: string; timeoutMs: number; contents: string }[] = [];
+  const resumeGate = Promise.withResolvers<void>();
   const restarted = await startDaemon({ ...settings, sandbox: fakeSandbox(undefined, async ({ path, command, timeoutMs }) => {
+    await resumeGate.promise;
     try { retried.push({ command, timeoutMs, contents: await readFile(join(path, "file.txt"), "utf8") }); }
     finally { await rm(path, { recursive: true, force: true }); }
     return command === "first" ? { exitCode: 0, tail: "" } : { timedOut: true, tail: "partial output\n" };
@@ -303,9 +308,14 @@ test("a command Gate leaves the queue free, ignores Workspace refs, and retries 
   const resumed = createConnection(paths.launcherSocket);
   try {
     const reader = lines(resumed);
+    resumeGate.resolve();
+    assert.equal(restarted.agent(director.agentId)?.state, "stopped");
+    for (let i = 0; i < 200 && !restarted.agent(director.agentId)?.blockId; i++) await delay(10);
     const { agentId, launchNumber } = restarted.agent(director.agentId)!;
+    assert.equal(launchNumber, director.launchNumber + 1);
     resumed.write(encode({ agentId, launchNumber, kind: "launch-request", version }));
     const spec = await receive(messages.launchSpec, reader);
+    assert.equal(spec.sessionId, director.spec.sessionId);
     resumed.write(encode({ agentId, launchNumber, kind: "hello", version }));
     await receive(messages.helloReply, reader);
     let notice;
@@ -1194,7 +1204,7 @@ test("invalid Task sources finish on replay and on submission without blocking v
     const valid = await restarted.createGoal(editGoal(source, first, "fix/another"));
     assert.ok(valid.ok);
     assert.ok(restarted.task(valid.value.taskId)?.attemptId);
-    assert.equal(blocks.size, 2);
+    assert.equal(blocks.size, 1);
     const observed = openRecord(paths.record);
     try {
       assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout"));
@@ -1254,13 +1264,13 @@ test("the kernel provisions a repository with more than 1 MiB of branch names ac
 
   const restarted = await startDaemon(wiring);
   try {
-    assert.equal(restarted.task(taskId)?.state, "assigned");
-    assert.equal(blocks.size, 1);
+    assert.equal(restarted.task(taskId)?.state, "failed");
+    assert.equal(blocks.size, 0);
     fixtureGit(source, "remote", "remove", "origin");
     const later = await restarted.createGoal(editGoal(source, first, "fix/another"));
     assert.ok(later.ok);
     assert.equal(restarted.task(later.value.taskId)?.state, "assigned");
-    assert.equal(blocks.size, 2);
+    assert.equal(blocks.size, 1);
     const observed = openRecord(paths.record);
     try { assert.ok(!observed.pendingEffects().some(effect => effect.kind === "fetch-checkout")); }
     finally { observed.close(); }
@@ -1453,7 +1463,7 @@ for (const restartAt of ["before copy", "after copy", "after branch delivery"] a
       const { stdout } = await status(paths);
       assert.ok(stdout.includes(`${goalId}: ready | Title: Edit file.txt. | Task: ${taskId} | Result commit: ${report.commit} | Branch: ${branch} | Teg checkout: ${gitDir}`));
       assert.ok(stdout.includes(`${taskId}: done | Role: engineer | Agent: ${identity.agentId} | Attempt: ${report.attemptId} | Result commit: ${report.commit}`));
-      assert.ok(stdout.includes(`${identity.agentId}: starting | Launch: ${identity.launchNumber}`));
+      assert.ok(stdout.includes(`${identity.agentId}: stopped | Launch: ${identity.launchNumber}`));
       assert.match(stdout, /Startup probe: passed \(test-runtime\)/);
       fixtureGit(workspace(identity.agentId), "switch", "--detach");
       fixtureGit(gitDir, "update-ref", "-d", `refs/heads/teg/${taskId}/${identity.agentId}`);
@@ -1722,12 +1732,16 @@ for (const recovery of ["foreign branch", "before draft creation", "after draft 
       assert.equal(record.events().filter(event => event.kind === "goal-ready").length, 1);
       const chief = kernel.status().agents.find(agent => agent.roleKind === "chief")!;
       const firstAttempt = record.attempt(record.task(taskId)!.attemptId!)!;
-      const specialist = record.agent(firstAttempt.agentId)!;
-      assert.ok(kernel.hello(specialist).ok);
+      assert.equal(record.agent(firstAttempt.agentId)?.state, "stopped");
       assert.ok(kernel.applyReport(chief, { version, kind: "send-back-task", sequence: 1, taskId, instructions: "Revise it." }).ok);
       passStartupProbe(kernel);
-      const dispatched = kernel.dispatch(taskId, [specialist.agentId]);
+      const dispatched = kernel.dispatch(taskId, []);
       assert.ok(dispatched.ok);
+      const specialist = record.agent(firstAttempt.agentId)!;
+      const login = kernel.pendingEffects().find(effect => effect.kind === "model-token")!;
+      assert.ok(kernel.modelTokenFinished(login.id, { expires: clock.now() + 600_000 }).ok);
+      assert.ok(kernel.blockCreated(login.id, "revised-block").ok);
+      assert.ok(kernel.hello(specialist).ok);
       const path = workspace(specialist.agentId);
       await mkdir(join(path, ".github/workflows"), { recursive: true });
       await writeFile(join(path, ".github/workflows/ci.yaml"), "on: [pull_request]\n");
@@ -2058,6 +2072,8 @@ for (const command of ["ls-remote", "clone", "push"] as const) {
     const bin = join(paths.root, "bin");
     await mkdir(bin);
     for (const name of ["gh", "pi"]) await writeFile(join(bin, name), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    // The setup daemon used a fake Host, so there is no Rex session to clean up on restart.
+    await writeFile(join(bin, "rex"), '#!/bin/sh\n[ "$6" = session.list ] && echo \'{"sessions":[]}\'\n', { mode: 0o700 });
     async function start() {
       const kernel = spawn(process.execPath, [join(import.meta.dirname, "index.ts"), "--rex-socket", paths.rexSocket], {
         env: { ...process.env, HOME: paths.root, XDG_RUNTIME_DIR: paths.runtime, PATH: `${bin}:${process.env.PATH}` },
@@ -2489,7 +2505,8 @@ test("a non-descendant or missing commit does not change the Task or its result"
   } finally { await daemon.close(); }
 });
 
-test("daemon startup replays an unfinished block only after the current probe passes", { timeout: 5000 }, async () => {
+for (const chief of [false, true]) test(chief ? "startup replays Chief's unfinished block only after the current probe passes"
+  : "startup closes a Specialist's unfinished block by label without replaying it", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);
   try {
@@ -2497,18 +2514,19 @@ test("daemon startup replays an unfinished block only after the current probe pa
     await mkdir(paths.state, { recursive: true });
     const ids = ["probe-1", "agent-1", "a11a1b37-7cea-4f4a-9a05-de7df8010303", "effect-1"];
     const { host, blocks } = fakeHost();
+    const settings = { ...options(paths), roles: chief ? new Map([["lead", { kind: "chief" as const, env: {} }]]) : roles };
     const record = openRecord(paths.record);
     try {
-      const kernel = createKernel(record, { ...options(paths), agentDirectory: () => paths.piProfile,
+      const kernel = createKernel(record, { ...settings, agentDirectory: () => paths.piProfile,
         workspaceDirectory: (repo, agent) => repositoryPaths(paths.state, repo).workspace(agent),
         newId: () => ids.shift()!, clock: fakeClock() });
       passStartupProbe(kernel);
-      assert.ok(kernel.launch({ role: "engineer" }).ok);
+      assert.ok(kernel.launch({ role: chief ? "lead" : "engineer" }).ok);
       assert.ok(kernel.modelTokenFinished("effect-1", { expires: Date.now() + 3_600_000 }).ok);
       // The Host succeeded but the daemon stopped before reporting the result.
       const effect = record.pendingEffects()[0];
       assert.equal(effect.kind, "create-block");
-      await host.createBlock({ id: effect.id, visible: false, sessionId: await host.ensureSession(effect.sessionLabel),
+      await host.createBlock({ id: effect.id, visible: chief, sessionId: await host.ensureSession(effect.sessionLabel),
         command: [process.execPath, programs.launcher, paths.launcherSocket, "agent-1", "1"] });
       assert.equal(record.agent("agent-1")?.blockId, null);
     } finally {
@@ -2518,7 +2536,7 @@ test("daemon startup replays an unfinished block only after the current probe pa
     execFileSync(process.execPath, ["--input-type=module", "-e",
       'import { createServer } from "node:net"; createServer().listen(process.argv[1], () => process.exit())',
       paths.launcherSocket]);
-    const failing = await startDaemon({ ...options(paths), sandbox: fakeSandbox(async () => ["write user Checkout"]),
+    const failing = await startDaemon({ ...settings, sandbox: fakeSandbox(async () => ["write user Checkout"]),
       host: { ...host, async createBlock() { assert.fail("failed probe allowed replay"); } } });
     try {
       assert.deepEqual(await failing.launch({ role: "engineer" }), { ok: false, reason: "sandbox-probe-failed" });
@@ -2534,13 +2552,19 @@ test("daemon startup replays an unfinished block only after the current probe pa
     const retried: string[] = [];
     const clock = fakeClock(Date.now() + 7_200_000);
     const { modelLogin, requests } = fakeModelLogin(async () => ({ expires: clock.now() + 3_600_000 }));
-    const daemon = await startDaemon({ ...options(paths), modelLogin, clock, host: { ...host, async createBlock(request) {
+    const daemon = await startDaemon({ ...settings, modelLogin, clock, host: { ...host, async createBlock(request) {
       assert.equal(requests.length, 1, "expired credentials must be reissued before replaying block creation");
       retried.push(request.id);
       assert.deepEqual(request.command.slice(-3), [paths.launcherSocket, "agent-1", "1"]);
       return host.createBlock(request);
     } } });
     try {
+      if (!chief) {
+        assert.equal(daemon.agent("agent-1")?.state, "stopped");
+        assert.deepEqual(retried, []);
+        assert.equal(blocks.size, 0);
+        return;
+      }
       assert.deepEqual(retried, ["effect-1"]);
       assert.equal(blocks.size, 1);
       assert.equal(daemon.agent("agent-1")?.blockId, "block:effect-1");

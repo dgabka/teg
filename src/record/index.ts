@@ -46,6 +46,7 @@ import { verdictGates } from "./migrations/040-verdict-gates.ts";
 import { reviewCycleLimits } from "./migrations/041-review-cycle-limits.ts";
 import { closedPullRequests } from "./migrations/044-closed-pull-requests.ts";
 import { ciReviewCycleStops } from "./migrations/045-ci-review-cycle-stops.ts";
+import { interruptedAttempts } from "./migrations/046-interrupted-attempts.ts";
 import { operationOutcomes } from "./migrations/043-operation-outcomes.ts";
 import { milestoneGateWaivers } from "./migrations/042-milestone-gate-waivers.ts";
 
@@ -525,6 +526,14 @@ export function openRecord(path: string) {
     setSettled(agentId: string, error: boolean | null) {
       db.prepare("UPDATE agents SET settled_error = ? WHERE id = ?").run(error === null ? null : Number(error), agentId);
     },
+    interruptedAgents() {
+      // Before login succeeds no block can exist. Afterwards Rex may have created it even without a recorded ID.
+      return db.prepare(`SELECT id AS agentId, launch_number AS launchNumber FROM agents
+        WHERE role_kind <> 'chief' AND stop_phase IS NULL AND (block_id IS NOT NULL OR EXISTS (
+          SELECT 1 FROM effects b JOIN model_effects m ON m.block_effect_id = b.id
+          WHERE b.agent_id = agents.id AND b.launch_number = agents.launch_number AND json_extract(m.result, '$.expires') IS NOT NULL))
+          AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = agents.id) ORDER BY rowid`).all() as LaunchIdentity[];
+    },
     stopCandidates(agentId?: string) {
       return db.prepare(`SELECT id AS agentId, launch_number AS launchNumber FROM agents
         WHERE (? IS NULL OR id = ?) AND role_kind <> 'chief' AND state = 'idle' AND block_id IS NOT NULL AND settled_error IS NOT NULL
@@ -626,9 +635,10 @@ export function openRecord(path: string) {
     addressChiefNotices(agentId: string) {
       db.prepare("UPDATE messages SET agent_id = ? WHERE agent_id IS NULL").run(agentId);
     },
-    cancelTaskDelivery(agentId: string, attemptId: string, at: number) {
+    cancelTaskDelivery(agentId: string, attemptId: string | null, at: number) {
       db.prepare(`UPDATE messages SET requested = 0, cancelled_at = ? WHERE agent_id = ? AND acknowledged_at IS NULL
-        AND cancelled_at IS NULL AND json_extract(message, '$.attemptId') = ?`).run(at, agentId, attemptId);
+        AND cancelled_at IS NULL AND json_extract(message, '$.kind') = 'task-message'
+        AND (? IS NULL OR json_extract(message, '$.attemptId') = ?)`).run(at, agentId, attemptId, attemptId);
     },
     resendMessages(agentId: string) {
       return db.prepare(`UPDATE messages SET requested = 1 WHERE agent_id = ? AND acknowledged_at IS NULL
@@ -1153,7 +1163,8 @@ export function openRecord(path: string) {
       if (typeof version === "number" && version >= 0 && version <= 42) db.exec(operationOutcomes);
       if (typeof version === "number" && version >= 0 && version <= 43) db.exec(closedPullRequests);
       if (typeof version === "number" && version >= 0 && version <= 44) db.exec(ciReviewCycleStops);
-      else if (version !== 45) throw new Error(`Unsupported Record schema: ${version}`);
+      if (typeof version === "number" && version >= 0 && version <= 45) db.exec(interruptedAttempts);
+      else if (version !== 46) throw new Error(`Unsupported Record schema: ${version}`);
       return { ok: true };
     });
     db.exec("PRAGMA foreign_keys = ON");
@@ -1244,7 +1255,9 @@ export function openRecord(path: string) {
     pendingEffects: (now = Number.MAX_SAFE_INTEGER) => [
       ...db.prepare(`SELECT ${modelColumns} FROM model_effects WHERE result IS NULL ORDER BY rowid`)
         .all().map(row => { const { result: _, ...effect } = modelRow(row); return effect; }),
-      ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL AND NOT EXISTS (
+      ...db.prepare(`SELECT ${effectColumns} FROM effects WHERE block_id IS NULL AND EXISTS (
+        SELECT 1 FROM agents a WHERE a.id = effects.agent_id AND a.launch_number = effects.launch_number AND a.stop_phase IS NULL)
+        AND NOT EXISTS (
         SELECT 1 FROM model_effects m WHERE m.block_effect_id = effects.id
           AND (m.result IS NULL OR json_extract(m.result, '$.error') IS NOT NULL))
         AND NOT EXISTS (SELECT 1 FROM retirements r WHERE r.agent_id = effects.agent_id) ORDER BY rowid`)
