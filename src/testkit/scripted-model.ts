@@ -1,8 +1,28 @@
 import { once } from "node:events";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
+import type { ModelLogin } from "../kernel/index.ts";
+
+export function scriptedModelLogin(baseUrl: string): ModelLogin {
+  // The scripted Codex endpoint uses an unsigned placeholder, not a real login.
+  const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
+  return { async issue({ agentDirs }) {
+    const expires = Date.now() + 3_600_000;
+    for (const dir of agentDirs) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
+        type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
+      } }), { mode: 0o600 });
+      await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl } } }));
+      await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
+    }
+    return { expires };
+  } };
+}
 
 type Reply = string | { text: string; inputTokens: number } | { error: "context_length_exceeded" }
   | { tool: string; args: Record<string, unknown> };

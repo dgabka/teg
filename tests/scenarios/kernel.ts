@@ -1,27 +1,13 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
 import { rexHost } from "../../src/adapters/host-rex/index.ts";
 import { startDaemon } from "../../src/daemon/index.ts";
 import { tegPaths } from "../../src/paths.ts";
-import { fakeForge, fakeModelLogin, fixtureGit } from "../../src/testkit/index.ts";
+import { fakeForge, fixtureGit, scriptedModelLogin } from "../../src/testkit/index.ts";
 
 // Run from the disposable installation with the private Rex and scripted model.
 const [socket, baseUrl, flow, source, snapshot] = process.argv.slice(2);
 const paths = tegPaths();
-const { modelLogin } = fakeModelLogin(async ({ agentDirs }) => {
-  // The scripted Codex endpoint uses an unsigned placeholder, not a real login.
-  const claim = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64url");
-  const expires = Date.now() + 3_600_000;
-  for (const dir of agentDirs) {
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, "auth.json"), JSON.stringify({ "openai-codex": {
-      type: "oauth", access: `fixture.${claim}.test`, refresh: "not-issued-by-teg", expires,
-    } }), { mode: 0o600 });
-    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { "openai-codex": { baseUrl } } }));
-    await writeFile(join(dir, "settings.json"), JSON.stringify({ transport: "sse", cacheWarming: "off" }));
-  }
-  return { expires };
-});
+const modelLogin = scriptedModelLogin(baseUrl);
 const fake = fakeForge();
 const reads: { repository: string; commit: string; draft: boolean; head: string }[] = [];
 let offset = 0;

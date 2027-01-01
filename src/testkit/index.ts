@@ -7,7 +7,7 @@ import { createSession, listBlocks, listSessions, rexHost, submitPrompt } from "
 import type { CIReadResult, CIResult, Forge, ForgePullRequest, Host, Kernel, ModelLogin, Sandbox } from "../kernel/index.ts";
 import { testPaths, testRootPrefix, within } from "../paths.ts";
 
-export { startScriptedModel } from "./scripted-model.ts";
+export { scriptedModelLogin, startScriptedModel } from "./scripted-model.ts";
 export { bareRepository, fixtureGit, fixtureGitConfig } from "./repositories.ts";
 export { expectedProbeChecks, sandboxProbeFixture } from "./sandbox-probe.ts";
 

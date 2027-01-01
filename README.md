@@ -75,27 +75,42 @@ Remove `localSockets: true` from any Role in `config.json`. No Role can grant ac
 
 ## Declare Operation definitions
 
-Add a Role with `kind: "director"` and an optional top-level `operationDefinitions` array to `config.json`. For example, with `lead` as the Director Role and `engineer` and `reviewer` as Specialist Roles:
+For work that needs a Plan and independent verification, add a Director Role (`kind: "director"`) and Specialist Roles (`kind: "specialist"`) to `roles`. Each Role needs its own name, model and instructions, as in the setup above. For this example, `lead` returns or accepts the Planner's Plan and adds fix Tasks when verification or CI fails. `planner` divides the work into Tasks, and one `engineer` implements them. `reviewer` reviews the changes and `qa` runs the projects' own tests without a browser. Neither verdict Role writes commits.
+
+Add this `operationDefinitions` entry to the same `config.json`:
 
 ```json
 {
   "operationDefinitions": [{
     "name": "reviewed-change",
     "director": "lead",
-    "planner": "engineer",
-    "staffing": { "engineer": 2, "reviewer": 1 },
+    "planner": "planner",
+    "staffing": { "planner": 1, "engineer": 1, "reviewer": 1, "qa": 1 },
     "gates": [
-      { "name": "test", "kind": "command", "command": "npm test" },
-      { "name": "review", "kind": "verdict", "role": "reviewer", "instructions": "review.md" }
+      { "name": "sample-file", "kind": "command", "command": "test -s README.md" },
+      { "name": "review", "kind": "verdict", "role": "reviewer", "instructions": "review.md" },
+      { "name": "qa", "kind": "verdict", "role": "qa", "instructions": "qa.md" }
     ],
     "reviewCycleLimit": 3
   }]
 }
 ```
 
-Staffing maxima and `reviewCycleLimit` are positive integers. Include the planner and every verdict Role in `staffing`. Definition names are unique in the file; Gate names are unique within each definition. A command Gate may name one `repository` address. A verdict Gate's Markdown file is resolved relative to `config.json` unless absolute, must not be empty, and is limited to 64 KiB.
+Staffing maxima and `reviewCycleLimit` are positive integers. Include the planner and every verdict Role in `staffing`. Definition names are unique in the file; Gate names are unique within each definition. A verdict Gate's Markdown file is resolved relative to `config.json` unless absolute, must not be empty, and is limited to 64 KiB. Tell `review.md` what defects to look for and `qa.md` which test commands to run. Use absolute tool paths in the Role instructions for tools not available on the default `PATH`.
+
+The kernel runs a command Gate on a clean export of the exact result commit, in every repository unless the Gate names one `repository` address. It starts `/bin/sh` with `PATH=/usr/bin:/bin`, not the caller's `PATH` or a Role's environment. On NixOS, use absolute paths to tools available to the sandbox or set `PATH` in the command itself, for example `PATH=/nix/store/<node-output>/bin:/usr/bin:/bin npm test` with the actual Node output path and project test dependencies available.
 
 Chief's `list_goals` tool includes definitions without verdict instructions. `truncated: true` means not all entries fit in the reply.
+
+Add both absolute Checkout paths to `checkouts`, then ask Chief: “Use `reviewed-change` to update the shared API in `/absolute/path/to/library` and its client in `/absolute/path/to/consumer`. Start one Operation for both.” Chief calls `start_operation` with both repositories. After a Milestone passes, the next segment can start. At the final Milestone, the kernel delivers drafts and waits for CI across both repositories.
+
+Use the commands printed by `teg status` with the exact current commits:
+
+| Action | Command |
+| --- | --- |
+| Accept the ready Goal and remove its clean Workspaces | `teg accept GOAL COMMIT...` (all delivered commits, any order; omit only if nothing was delivered) |
+| Waive a failed command or verdict Gate | `teg waive GOAL COMMIT... --gate NAME` (all current Milestone heads; only the named Gate) |
+| Raise a stopped Milestone's review-cycle Limit | `teg raise-limit GOAL CYCLES COMMIT...` (new total Limit and all current Milestone heads) |
 
 ## Development only
 
