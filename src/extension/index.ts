@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import {
   acceptPlan, agentCommandFrameLimit, agentDelivery, amendPlan, channelEnv, channelFd, chiefGoal, decode, deliverAgain, encode, escalateOperation, helloResponse,
   identitySchema, journalReport, launchEnv, lines, listGoals, messages, receive, reportOperationOutcome, reportOutcome, rerunFailedCI, rerunOperationCI, sameLaunch,
-  repeatFailedGates, reportVerdict, returnPlan, sendBackTask, sendOperationInstruction, startOperation, submitPlan, validate, version, waiveOperationForgeGate,
+  addOperationRepository, repeatFailedGates, reportVerdict, returnPlan, sendBackTask, sendOperationInstruction, startOperation, submitPlan, validate, version, waiveOperationForgeGate,
 } from "../protocol/index.ts";
 import type { GoalsReply, JournalReport, ReportReceipt } from "../protocol/index.ts";
 
@@ -23,7 +23,7 @@ type Pi = {
   appendEntry(customType: string, data: object): void;
   registerTool(tool: {
     name: string; label: string; description: string; parameters: typeof reportOutcome | typeof chiefGoal | typeof listGoals |
-      typeof sendBackTask | typeof sendOperationInstruction | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
+      typeof sendBackTask | typeof addOperationRepository | typeof sendOperationInstruction | typeof rerunFailedCI | typeof startOperation | typeof escalateOperation | typeof submitPlan |
       typeof acceptPlan | typeof returnPlan | typeof amendPlan | typeof deliverAgain | typeof reportOperationOutcome | typeof repeatFailedGates |
       typeof reportVerdict | typeof rerunOperationCI | typeof waiveOperationForgeGate;
     execute(id: string, input: unknown): Promise<{ content: { type: "text"; text: string }[] }>;
@@ -140,6 +140,14 @@ export default async function teg(pi: Pi) {
           const receipt = await submit({ kind: "start-operation", ...validate(startOperation, input) });
           if (!receipt.result || !("operationId" in receipt.result)) throw new Error("Missing Operation result");
           return { content: [{ type: "text", text: JSON.stringify(receipt.result) }] };
+        },
+      });
+      pi.registerTool({ name: "add_operation_repository", label: "Add Operation repository", parameters: addOperationRepository,
+        description: "Add one repository by address or absolute Checkout path. The Director is notified when it is ready.",
+        async execute(_id, input) {
+          if (!submit) throw new Error("No Teg Conversation is open");
+          await submit({ kind: "add-operation-repository", ...validate(addOperationRepository, input) });
+          return { content: [{ type: "text", text: "Repository addition requested." }] };
         },
       });
       pi.registerTool({ name: "send_operation_instruction", label: "Send instruction to Director", parameters: sendOperationInstruction,
@@ -323,7 +331,7 @@ export default async function teg(pi: Pi) {
         const receipt = Promise.withResolvers<ReportReceipt>();
         const subject = { "create-goal": "Goal", "send-back-task": "Task send-back", "report-outcome": "Task outcome",
           "rerun-failed-ci": "CI rerun", "rerun-operation-ci": "CI rerun", "waive-operation-forge-gate": "Forge Gate waiver",
-          "agent-settled": "Settled run", "start-operation": "Operation start", "send-operation-instruction": "Director instruction",
+          "agent-settled": "Settled run", "start-operation": "Operation start", "add-operation-repository": "Repository addition", "send-operation-instruction": "Director instruction",
           "escalate-operation": "Operation escalation", "submit-plan": "Plan", "accept-plan": "Plan acceptance", "return-plan": "Plan return",
           "amend-plan": "Plan amendment", "report-operation-outcome": "Operation outcome", "deliver-again": "Delivery", "repeat-failed-gates": "Gate repeat", "report-verdict": "Verdict" }[command.kind];
         const disconnected = () => receipt.reject(new Error(

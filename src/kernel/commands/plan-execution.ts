@@ -39,6 +39,7 @@ export function dispatchPlanTasks(tx: Tx, options: KernelOptions) {
       if (round && (round.state === "failed" || !complete) && stopAtReviewCycleLimit(tx, operationId, milestone, round.number,
         round.state === "failed" ? "failed-round" : "open-tasks", options)) break;
       if (complete) {
+        if (tx.pendingAdditions(operationId).length) break;
         if (milestone.state === "reached") {
           verifyMilestone(tx, operationId, milestone, options);
           if (tx.currentMilestone(operationId)?.position === milestone.position &&
@@ -64,7 +65,11 @@ function retryAgent(tx: Tx, task: Task) {
   if ((task.state !== "pending" && task.state !== "ready") || !task.attemptId) return;
   const attempt = tx.attempt(task.attemptId)!;
   if (attempt.failureReason === "run-error" || attempt.failureReason === "context-full") return;
-  if (tx.agent(attempt.agentId)?.role === task.role) return attempt.agentId;
+  if (tx.agent(attempt.agentId)?.role === task.role && coversRepositories(tx, task, attempt.agentId)) return attempt.agentId;
+}
+
+function coversRepositories(tx: Tx, task: Task, agentId: string) {
+  return workspaceSources(tx, task)?.every(({ checkout }) => tx.workspaceIntent(agentId, checkout.repository));
 }
 
 function prepareAssignment(tx: Tx, task: Task, operationId: string, planVersion: number, reserved: Set<string>, options: KernelOptions) {
@@ -98,8 +103,8 @@ function dispatchVerdicts(tx: Tx, operationId: string, position: number, round: 
     const count = occupied.get(task.role) ?? 0;
     if (task.state !== "ready" || count >= staffing[task.role]) continue;
     const sources = workspaceSources(tx, task);
-    if (!sources || sources.length !== round.heads.length || sources.some(({ checkout, commit }) =>
-      !round.heads.some(head => head.repository === checkout.repository && head.commit === commit))) return reject("invalid-message");
+    if (!sources || round.heads.some(head =>
+      !sources.some(({ checkout, commit }) => head.repository === checkout.repository && head.commit === commit))) return reject("invalid-message");
     const agents = new Map(tx.planAgents(operationId, task.role).map(agent => [agent.agentId, agent]));
     const candidates = tx.earlierVerdictAgents(operationId, gate).flatMap(agentId => {
       const agent = agents.get(agentId);
@@ -118,7 +123,7 @@ function dispatchVerdicts(tx: Tx, operationId: string, position: number, round: 
 function prepareWorkspaces(tx: Tx, task: Task, agents: Agent[], options: KernelOptions, planVersion?: number) {
   const moves = tx.workspaceMoves(task.id, planVersion);
   const refused = new Set(moves.filter(move => move.result?.moved === false).map(move => move.request.agentId));
-  const prepared = moves.find(move => move.result?.moved && !refused.has(move.request.agentId) &&
+  const prepared = moves.find(move => move.result?.moved && !refused.has(move.request.agentId) && coversRepositories(tx, task, move.request.agentId) &&
     agents.some(agent => agent.agentId === move.request.agentId))?.request;
   if (prepared) {
     if (tx.stopPhase(prepared.agentId) !== "stopped" || tx.agent(prepared.agentId)?.launchNumber !== prepared.launchNumber) {
@@ -164,7 +169,7 @@ export function workspaceMoved(tx: Tx, id: string, result: WorkspaceMove) {
 }
 
 export function finishPlanSegment(tx: Tx, task: Task, options: KernelOptions) {
-  if (!task.planTask || !task.operationId) return;
+  if (!task.planTask || !task.operationId || tx.pendingAdditions(task.operationId).length) return;
   const milestone = tx.currentMilestone(task.operationId);
   if (milestone?.state !== "pending" || milestone.position !== task.planTask.milestone ||
     tx.planTasks(task.operationId).some(candidate => candidate.planTask!.milestone === milestone.position &&

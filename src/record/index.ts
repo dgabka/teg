@@ -97,7 +97,7 @@ export type SendMessageEffect = { kind: "send-message"; id: string; agentId: str
   forgeFiles?: ForgeMessageFiles; attachment?: AgentFile; attachments?: AgentFile[] };
 // Effects from Records predating Goals lack the resolved repository.
 export type FetchCheckoutEffect = { kind: "fetch-checkout"; id: string } & (
-  { taskId: string; source: string; repository?: string } | { workRepositoryId: number });
+  { taskId: string; source: string; repository?: string } | { workRepositoryId: number; addToOperation?: string });
 export type CreateWorkspaceEffect = Workspace & {
   kind: "create-workspace"; id: string; taskId: string; agentId: string; repository: string;
   commit: string; launchNumber: number; identity?: GitIdentity;
@@ -838,9 +838,21 @@ export function openRecord(path: string) {
           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.operation_id = o.id AND t.planning = 1)
         ORDER BY o.rowid`).all() as { operationId: string }[];
     },
-    operationRepositoryOwner(workRepositoryId: number) {
+    pendingAdditions(operationId: string) {
+      return db.prepare(`SELECT w.address, w.repository FROM git_effects e JOIN work_repositories w ON w.id = e.work_repository_id
+        WHERE e.result IS NULL AND json_extract(e.request, '$.addToOperation') = ?`).all(operationId) as
+        { address: string; repository: string }[];
+    },
+    attachRepository(id: number, goalId: string, operationId: string, position: number | undefined) {
+      db.prepare("UPDATE work_repositories SET goal_id = ? WHERE id = ?").run(goalId, id);
+      if (position !== undefined) db.prepare(`UPDATE milestones SET bases = json_insert(bases, '$[#]',
+        json_object('repository', w.repository, 'base', w.start_commit)) FROM work_repositories w
+        WHERE w.id = ? AND operation_id = ? AND position = ? AND bases IS NOT NULL`).run(id, operationId, position);
+    },
+    operationRepositoryOwner(workRepositoryId: number, addition?: string) {
       return db.prepare(`SELECT w.address, o.goal_id AS goalId, o.id AS operationId
-        FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id WHERE w.id = ?`).get(workRepositoryId) as
+        FROM work_repositories w JOIN operations o ON o.goal_id = w.goal_id OR o.id = ?
+        WHERE w.id = ?`).get(addition ?? null, workRepositoryId) as
         { address: string; goalId: string; operationId: string } | undefined;
     },
     workRepositoryForGoal: (goalId: string) => readWorkRepository("goal_id", goalId),
@@ -907,7 +919,7 @@ export function openRecord(path: string) {
           planTask?.milestone ?? null, planTask?.key ?? null, planTask ? JSON.stringify(planTask.dependencies) : null);
     },
     insertWorkRepository(taskId: string | null, { goalId, repository, source, branch, startCommit, deliveryKind, address }:
-      Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string; address?: string }) {
+      Pick<WorkRepository, "repository" | "source" | "branch" | "startCommit" | "deliveryKind"> & { goalId: string | null; address?: string }) {
       return Number(db.prepare(`INSERT INTO work_repositories
         (task_id, goal_id, repository, source, branch, branch_reserved, start_commit, result_commit, delivery_kind, address)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -1147,7 +1159,7 @@ export function openRecord(path: string) {
     throw error;
   }
   return {
-    agent, task, workRepository, workRepositoryById, operation, operationStatuses, deliveredCommits, attempt, message, transaction,
+    agent, task, workRepository, workRepositoryById, operation, operationWorkRepositories, operationStatuses, deliveredCommits, attempt, message, transaction,
     waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase, latestPlan, planVersion, waitingOperationLaunches, launchCompletions,
     repositorySources: () => (db.prepare("SELECT DISTINCT source FROM work_repositories ORDER BY source").all() as { source: string }[])

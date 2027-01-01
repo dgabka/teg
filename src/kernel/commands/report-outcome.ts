@@ -12,7 +12,7 @@ import type { BranchChecks } from "./delivery.ts";
 import { currentDelivery, currentResult, rerunFailedCI, resumeForgeGate, waiveOperationForgeGate } from "./forge-gate.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestTaskNotice } from "./notice.ts";
-import { escalateOperation, sendOperationInstruction, startOperation } from "./operation.ts";
+import { addOperationRepository, escalateOperation, sendOperationInstruction, startOperation } from "./operation.ts";
 import type { OperationRepositories } from "./operation.ts";
 import { finishPlanSegment } from "./plan-execution.ts";
 import { ok, reject } from "./result.ts";
@@ -73,6 +73,12 @@ export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalRepo
     if (!identified || !("repositories" in identified)) return reject("invalid-message");
     const result = startOperation(tx, input, identified, options);
     if (result.ok) tx.recordAppliedReport(agentId, input, result.value.goalId, result.value);
+    return result;
+  }
+  if (input.kind === "add-operation-repository") {
+    if (!identified || "repositories" in identified) return reject("invalid-message");
+    const result = addOperationRepository(tx, input, identified, options);
+    if (result.ok) tx.recordAppliedReport(agentId, input);
     return result;
   }
   if (input.kind === "send-operation-instruction") {

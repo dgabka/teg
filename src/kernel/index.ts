@@ -7,7 +7,7 @@ import { commandGateFinished, waiveMilestoneGate } from "./commands/command-gate
 import { acknowledgeMessage, dispatch, messageSent } from "./commands/dispatch.ts";
 import { ciReadFinished, ciRerunFinished, forgeLogsFetched, waiveForgeGate } from "./commands/forge-gate.ts";
 import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
-import { preparePlanningTasks } from "./commands/operation.ts";
+import { preparePlanningTasks, remainingNonApplicableGates } from "./commands/operation.ts";
 import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
 import { prepareDeliveries, pullRequestChecked } from "./commands/delivery.ts";
 import type { ReportPreflight } from "./commands/report-outcome.ts";
@@ -40,7 +40,11 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     status: (): Status => {
       const withAcceptance = <T extends { state: string }>(item: T, goalId: string) =>
         item.state === "ready" ? { ...item, acceptCommits: record.deliveredCommits(goalId) } : item;
-      const operations = record.operationStatuses().map(operation => withAcceptance(operation, operation.goalId));
+      const operations = record.operationStatuses().map(operation => {
+        if (operation.nonApplicableGates.length) operation.nonApplicableGates =
+          remainingNonApplicableGates(record.operation(operation.id)!, record.operationWorkRepositories(operation.id));
+        return withAcceptance(operation, operation.goalId);
+      });
       const retries = new Map(waitingLaunchRetries(record).map(({ agentId, retry }) => [agentId, retry]));
       return {
         ...(operations.length && { operations }),

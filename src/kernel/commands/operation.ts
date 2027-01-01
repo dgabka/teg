@@ -24,6 +24,19 @@ export function repositoryKey(address: string) {
   return `remote:${host.toLowerCase().replace(/\.$/, "")}/${path}`;
 }
 
+// Preserve the original list for replay of the start receipt, including its attachment.
+export function remainingNonApplicableGates(operation: NonNullable<ReturnType<Tx["operation"]>>,
+  repositories: ReturnType<Tx["operationWorkRepositories"]>) {
+  const { definition, gateRepositories, nonApplicableGates } = operation;
+  const keys = new Set(repositories.map(work => repositoryKey(work.repository ?? work.address)));
+  const applicable = new Set(definition.gates.flatMap(gate => {
+    if (gate.kind !== "command" || !gate.repository) return [];
+    const address = Object.hasOwn(gateRepositories, gate.repository) ? gateRepositories[gate.repository] : gate.repository;
+    return keys.has(repositoryKey(address)) ? [gate.name] : [];
+  }));
+  return nonApplicableGates.filter(name => !applicable.has(name));
+}
+
 export function startOperation(tx: Tx, input: StartOperation, preflight: OperationRepositories, options: KernelOptions) {
   const { title, instructions, repositories, sequence } = input;
   if (!title.trim() || title.includes("\0") || mentionsInternalReference(title, [...tx.goalWorkIds(), ...tx.attemptAndAgentIds()])) {
@@ -92,22 +105,39 @@ export function startOperation(tx: Tx, input: StartOperation, preflight: Operati
     tx.requestMessage(directorId, validate(messages.operationMessage, { ...message, file, text: "Read the attached Operation request." }),
       { name: file, text });
   }
-  repositories.forEach(({ address, keepLocal }, i) => {
-    const resolved = preflight.repositories[i];
-    const repository = "repository" in resolved ? resolved.repository : null;
-    const source = "source" in resolved ? resolved.source : address;
-    const workRepositoryId = tx.insertWorkRepository(null, { goalId, address, repository, source, branch: null, startCommit: null,
-      deliveryKind: deliveryKind(repository, keepLocal, options) });
-    if ("error" in resolved) {
-      tx.appendEvent({ kind: "checkout-failed", workRepositoryId, error: resolved.error, at });
-      requestOperationNotice(tx, { goalId, operationId }, `Checkout failed for ${JSON.stringify(address)}: ${resolved.error}.`, options);
-    } else tx.requestGit({ kind: "fetch-checkout", id: options.newId(), workRepositoryId });
-  });
+  repositories.forEach((request, i) => prepareRepository(tx, { goalId, operationId }, request, preflight.repositories[i], options));
   let result: OperationStarted = { goalId, operationId, nonApplicableGates };
   if (Buffer.byteLength(encode({ version, kind: "report-receipt", sequence, status: "applied", result })) - 1 > maxFrameBytes) {
     result = { goalId, operationId, nonApplicableGateCount: nonApplicableGates.length, nonApplicableGatesFile: `operation-${sequence}-gates.json` };
   }
   return ok(result);
+}
+
+function prepareRepository(tx: Tx, target: { goalId: string; operationId: string }, { address, keepLocal }: StartOperation["repositories"][number],
+  resolved: Awaited<ReturnType<Git["identify"]>>, options: KernelOptions, addingForDirector?: string) {
+  // Unlike initial repositories, additions join the Goal only after checkout succeeds.
+  const repository = "repository" in resolved ? resolved.repository : null;
+  const workRepositoryId = tx.insertWorkRepository(null, { goalId: addingForDirector ? null : target.goalId, address, repository,
+    source: "source" in resolved ? resolved.source : address, branch: null, startCommit: null,
+    deliveryKind: deliveryKind(repository, keepLocal, options) });
+  if ("error" in resolved) {
+    tx.appendEvent({ kind: "checkout-failed", workRepositoryId, error: resolved.error, at: options.clock.now() });
+    const text = `Checkout failed for ${JSON.stringify(address)}: ${resolved.error}.`;
+    requestOperationNotice(tx, target, text, options);
+    if (addingForDirector) requestOperationNotice(tx, target, text, options, addingForDirector);
+  } else tx.requestGit({ kind: "fetch-checkout", id: options.newId(), workRepositoryId,
+    ...(addingForDirector && { addToOperation: target.operationId }) });
+}
+
+export function addOperationRepository(tx: Tx, { operationId, repository }: Extract<JournalReport, { kind: "add-operation-repository" }>,
+  resolved: Awaited<ReturnType<Git["identify"]>>, options: KernelOptions) {
+  const operation = tx.operation(operationId);
+  if (!operation || operation.state === "ready" || operation.state === "accepted") return reject("invalid-message");
+  const key = repositoryKey("repository" in resolved ? resolved.repository : repository.address);
+  const known = [...tx.operationWorkRepositories(operationId), ...tx.pendingAdditions(operationId)];
+  if (known.some(work => work.address === repository.address || repositoryKey(work.repository ?? work.address) === key)) return reject("invalid-message");
+  prepareRepository(tx, { goalId: operation.goalId, operationId }, repository, resolved, options, operation.directorId);
+  return ok(undefined);
 }
 
 export function preparePlanningTasks(tx: Tx, options: KernelOptions) {

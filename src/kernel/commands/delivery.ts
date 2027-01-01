@@ -32,7 +32,7 @@ export function prepareDeliveries(tx: Tx, directorId: string, report: Outcome) {
   const { operationId } = report;
   const operation = tx.operation(operationId);
   if (operation?.directorId !== directorId) return reject("invalid-message");
-  if (operation.state !== "delivering") return reject("operation-not-deliverable");
+  if (operation.state !== "delivering" || tx.pendingAdditions(operationId).length) return reject("operation-not-deliverable");
   if (report.kind === "deliver-again") {
     const { repository } = report;
     const work = changedRepositories(tx, operationId).find(work => work.repository === repository);
@@ -231,7 +231,7 @@ export function releaseDrafts(tx: Tx, workRepositoryId: number, id: string, at: 
 
 export function finishOperationDelivery(tx: Tx, operationId: string, options: KernelOptions) {
   const { goalId, state } = tx.operation(operationId)!;
-  if (state !== "delivering") return;
+  if (state !== "delivering" || tx.pendingAdditions(operationId).length) return;
   const links = [];
   for (const work of changedRepositories(tx, operationId)) {
     if (work.deliveryKind === "local") {

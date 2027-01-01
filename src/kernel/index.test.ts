@@ -159,6 +159,9 @@ test("the Director can add final work instead of reporting; an unchanged Operati
   assert.ok(kernel.applyReport(director, final).ok);
   assert.ok(kernel.applyReport(director, final).ok);
   assert.equal(record.operation(operationId)!.state, "ready");
+  const repository = "/late";
+  assert.equal(kernel.applyReport(record.agentStatuses()[0], { version: 1, kind: "add-operation-repository", sequence: 2,
+    operationId, repository: { address: repository } }, { repository, source: repository }).ok, false);
   assert.equal(record.transaction(tx => ({ ok: true, goal: tx.goalById(operation.goalId) })).goal?.state, "ready");
   assert.equal(kernel.pendingEffects().some(effect => effect.kind === "deliver-branch" || effect.kind === "push-branch"), false);
   assert.ok(kernel.acceptGoal({ goalId: operation.goalId }).ok);
@@ -332,6 +335,27 @@ test("Operation delivery reserves all names together and waits for both verified
   assert.ok(listed.ok);
   assert.deepEqual(listed.value.operations!.map(operation => operation.id), [unrelated.value.operationId]);
   assert.deepEqual(kernel.acceptGoal({ goalId, commits: [first, second] }), { ok: false, reason: "goal-already-accepted" });
+});
+
+test("after failed CI a new repository starts at its own base and joins the fix round", t => {
+  const { kernel, operationId, record, pushes, open, poll, addFix, finishFix } = operationDelivery(t);
+  for (const { id } of pushes) {
+    assert.ok(kernel.pushBranchFinished(id, { status: "pushed" }).ok);
+    open(id, true);
+  }
+  poll(pushes[0].id, "failed");
+  const repository = "/new-client";
+  const [chief] = record.agentStatuses();
+  const add = { version: 1, kind: "add-operation-repository", sequence: 2, operationId, repository: { address: repository } } as const;
+  assert.equal(kernel.applyReport(chief, add, { source: repository, repository: "git@github.com:acme/client.git" }).ok, false);
+  assert.ok(kernel.applyReport(chief, add, { repository, source: repository }).ok);
+  const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout" && "addToOperation" in effect)!;
+  const base = "6".repeat(40);
+  assert.ok(kernel.checkoutFinished(fetch.id, { ...preparedCheckout, repository, gitDir: "/new-client.git", startCommit: base }).ok);
+  assert.ok(addFix(repository).ok);
+  const commit = "7".repeat(40);
+  assert.deepEqual(finishFix(commit).map(gate => gate.commit), [...pushes.map(push => push.commit), commit]);
+  assert.deepEqual(kernel.status().operations![0].milestones![0].bases?.at(-1), { repository, base });
 });
 
 test("an Operation fix pauses CI and pushes only its verified revision to the same pull request", t => {
@@ -802,6 +826,55 @@ for (const repository of ["/source", "/another"]) test(`a fix in ${repository} i
     [{ exitCode: 0, tail: "" }, { exitCode: 1, tail: "a failed test" }, { exitCode: 0, tail: "" }]);
 });
 
+for (const fails of [false, true]) test(`repository addition during the final round: ${fails ? "failed checkout" : "expanded coverage"}`, t => {
+  const repository = "https://github.com/example/client";
+  const { kernel, operationId, record, directorId, tasks } = acceptedPlan(t, [{ tasks: [planTask("first")] }],
+    [{ kind: "command", name: "Tests", command: "true" }, { kind: "command", name: "Client", command: "true", repository }]);
+  const director = record.agent(directorId)!;
+  const [chief] = record.agentStatuses();
+  assert.ok(kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence: 2, operationId, planVersion: 1,
+    changes: [{ kind: "cancel-task", key: "first" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const runs = () => kernel.pendingEffects().filter(effect => effect.kind === "run-command-gate");
+  const add = { version: 1, kind: "add-operation-repository", sequence: 2, operationId, repository: { address: repository, keepLocal: true } } as const;
+  assert.ok(kernel.applyReport(chief, add, { source: repository, repository }).ok);
+  const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
+  const amend = () => kernel.applyReport(director, { version: 1, kind: "amend-plan", sequence: 3, operationId, planVersion: 2,
+    changes: [{ kind: "add-task", task: planTask("client", [], repository), at: { segment: 1 } }] });
+  assert.equal(amend().ok, false);
+  assert.equal(runs().length, 2);
+  for (const run of runs()) assert.ok(kernel.commandGateFinished(run.id, run.commit, { exitCode: 0, tail: "" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const status = () => kernel.status().operations![0];
+  assert.equal(status().state, "verifying");
+  assert.equal(status().milestones![0].round?.heads.length, 2);
+  const base = "4".repeat(40);
+  assert.ok(kernel.checkoutFinished(fetch.id, fails ? { error: "repository-unavailable" } :
+    { ...preparedCheckout, repository, gitDir: "/client.git", startCommit: base }).ok);
+  const recipients = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" &&
+    effect.message.kind === "operation-notice" && effect.message.text.includes(repository) ? [effect.agentId] : []);
+  if (fails) {
+    assert.deepEqual(recipients, [chief.agentId, directorId]);
+    assert.ok(kernel.dispatchPlanTasks().ok);
+    assert.equal(status().state, "delivering");
+    assert.equal(status().repositories.length, 2);
+    return;
+  }
+  assert.deepEqual(recipients, [directorId]);
+  assert.equal(status().repositories[2].deliveryKind, "local");
+  assert.deepEqual(status().milestones![0].bases?.at(-1), { repository, base });
+  assert.deepEqual(status().nonApplicableGates, []);
+  assert.ok(amend().ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const task = tasks()[1];
+  assert.equal(record.agent(task.agentId!)!.spec.workspaces?.length, 3);
+  const { identity } = startAssignedAgent(kernel, task.agentId!);
+  assert.ok(kernel.reportOutcome(identity, { attemptId: task.attemptId!, result: "done", summary: "Checked" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  assert.deepEqual(runs().map(run => run.repository), ["/source", "/another", repository, repository]);
+  assert.ok(runs().every(run => run.round === 2));
+});
+
 test("a fix added during a passing round is verified before the next segment", t => {
   const { kernel, operationId, directorId, tasks } = acceptedPlan(t, [
     { milestone: "First", tasks: [planTask("first")] }, { tasks: [planTask("later")] },
@@ -1072,6 +1145,31 @@ function startAssignedAgent(kernel: ReturnType<typeof createKernel>, agentId: st
   assert.ok(kernel.acknowledgeMessage(identity, message.id).ok);
   return { identity, messageId: message.id };
 }
+
+test("a queued verdict gets all Workspaces but examines only the round's original heads", t => {
+  const { kernel, operationId, record, directorId } = acceptedPlan(t, [{ tasks: [planTask("unused")] }],
+    ["Review", "QA"].map(name => ({ kind: "verdict", name, role: "engineer", instructions: "Inspect the changes" })));
+  assert.ok(kernel.applyReport(record.agent(directorId)!, { version: 1, kind: "amend-plan", sequence: 2,
+    operationId, planVersion: 1, changes: [{ kind: "cancel-task", key: "unused" }] }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const round = () => kernel.status().operations![0].milestones![0].round!;
+  const [first, second] = round().verdicts!;
+  const original = record.attempt(record.task(first.taskId)!.attemptId!)!;
+  const { identity } = startAssignedAgent(kernel, original.agentId);
+  const repository = "/extra";
+  assert.ok(kernel.applyReport(record.agentStatuses()[0], { version: 1, kind: "add-operation-repository", sequence: 2,
+    operationId, repository: { address: repository } }, { repository, source: repository }).ok);
+  const fetch = kernel.pendingEffects().find(effect => effect.kind === "fetch-checkout")!;
+  assert.ok(kernel.checkoutFinished(fetch.id, { ...preparedCheckout, repository, gitDir: "/extra.git" }).ok);
+  assert.equal(record.agent(original.agentId)!.spec.workspaces?.length, 2);
+  assert.ok(kernel.applyReport(identity, { version: 1, kind: "report-verdict", sequence: 1,
+    attemptId: original.id, decision: "accept", findings: "Reviewed" }).ok);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const queued = record.task(second.taskId)!;
+  assert.equal(round().heads.length, 2);
+  assert.ok(!queued.instructions.includes(repository));
+  assert.equal(record.agent(record.attempt(queued.attemptId!)!.agentId)!.spec.workspaces?.length, 3);
+});
 
 test("a verdict Task gets complete maximum-size Gate instructions and Goal request", t => {
   const instructions = "x".repeat(64 * 1024);
@@ -1666,14 +1764,19 @@ for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-reposit
       const segments = [{ tasks: [{ key: "library", role: "engineer", instructions: "Update library", dependencies: [], repository: "/source" }] }];
       assert.ok(kernel.applyReport(planner, { version: 1, kind: "submit-plan", sequence: 1, attemptId, segments }).ok);
       const operation = record.operation(operationId)!;
-      // Age the launch specification by recording a second prepared repository, without a Chief addition command.
-      assert.ok(record.transaction(tx => {
-        const repository = "/new-repository";
-        const work = tx.insertWorkRepository(null, { goalId: operation.goalId, address: repository, repository,
-          source: repository, branch: null, startCommit: null, deliveryKind: "local" });
-        tx.setWorkCheckout(work, { ...preparedCheckout, repository, gitDir: "/checkouts/new.git" });
-        return { ok: true };
-      }).ok);
+      const repository = "/new-repository";
+      const add = { version: 1, kind: "add-operation-repository", sequence: 2, operationId, repository: { address: repository } } as const;
+      const identified = { source: repository, repository };
+      assert.equal(kernel.applyReport(planner, add, identified).ok, false);
+      assert.equal(kernel.applyReport(record.agent(operation.directorId)!, add, identified).ok, false);
+      assert.ok(kernel.applyReport(chief, add, identified).ok);
+      assert.ok(kernel.applyReport(chief, add).ok);
+      assert.equal(kernel.applyReport(chief, { ...add, sequence: 3 }, identified).ok, false);
+      const pending = kernel.pendingEffects().filter(effect => effect.kind === "fetch-checkout");
+      assert.equal(pending.length, 1);
+      assert.ok(kernel.checkoutFinished(pending[0].id, { ...preparedCheckout, repository, gitDir: "/checkouts/new.git" }).ok);
+      assert.ok(kernel.applyReport(chief, add).ok);
+      assert.equal(kernel.applyReport(chief, { ...add, sequence: 3 }, identified).ok, false);
       const director = record.agent(operation.directorId)!;
       const returned = { version: 1, kind: "return-plan", sequence: 1, operationId, planVersion: 1, instructions: "Include the new repository" } as const;
       assert.ok(kernel.applyReport(director, returned).ok);

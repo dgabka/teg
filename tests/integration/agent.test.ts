@@ -624,6 +624,7 @@ for (const [scenario, name] of [
   ["dirty", "an Engineer that leaves an untracked file is not reused"],
   ["blocked", "the Director amends a blocked Task and the same Conversation completes it"],
   ["fix", "the Director reads a failed command Gate output and adds a fix that passes the Milestone"],
+  ["addition", "Chief adds the missing consumer repository after escalation and both branches are delivered"],
   ["ci-fix", "the Director reads failed CI logs and delivers a verified fix to the same draft"],
   ["verdict", "a reviewer and QA resume their Conversations and verify a fix in two repositories"],
   ["verdict-dirty", "QA with an edited Workspace is replaced by an Agent at the exact heads"],
@@ -631,6 +632,7 @@ for (const [scenario, name] of [
   const dirty = scenario === "dirty";
   const needsFix = scenario === "fix";
   const ciFix = scenario === "ci-fix";
+  const addition = scenario === "addition";
   const verdicts = scenario.startsWith("verdict");
   const dirtyQA = scenario === "verdict-dirty";
   const addFix = needsFix || verdicts || ciFix;
@@ -683,17 +685,31 @@ for (const [scenario, name] of [
         timeoutMs: 8_000 }] : ciFix ? [{ kind: "command" as const, name: "API file", command: "test -s api.txt", timeoutMs: 8_000 }] : [] };
   const firstTask = { key: "library", role: "engineer", repository: library.repository, instructions: "Write the shared API", dependencies: [] };
   const secondTask = { key: "consumer", role: "engineer", repository: consumer.repository, instructions: "Use the shared API", dependencies: ["library"] };
-  const segments = verdicts || ciFix ? [{ tasks: [firstTask, secondTask] }]
+  const segments = addition ? [{ tasks: [firstTask] }] : verdicts || ciFix ? [{ tasks: [firstTask, secondTask] }]
     : [{ milestone: "Library", tasks: [firstTask] }, { tasks: [secondTask] }];
   const prompt = "Start the library and consumer work";
   let modelAssertion: unknown;
-  const endpoint = await startScriptedModel(Array.from({ length: verdicts || ciFix ? 54 : needsFix ? 36 : 24 }, () => (body: string) => {
+  const endpoint = await startScriptedModel(Array.from({ length: verdicts || ciFix || addition ? 54 : needsFix ? 36 : 24 }, () => (body: string) => {
     const { input } = JSON.parse(body) as { input: { role?: string; type?: string; content?: { text?: string }[]; output?: string }[] };
     const text = (entry: typeof input[number]) => entry.content?.map(part => part.text).join("\n") ?? "";
     try {
       const last = text(input.at(-1)!);
       if (last === prompt) return { tool: "start_operation", args: { title: "Build the client", instructions: goalRequest,
-        definition: definition.name, repositories: repositories.map(({ address }) => ({ address })) } };
+        definition: definition.name, repositories: (addition ? [library] : repositories).map(({ address }) => ({ address })) } };
+      if (addition && /^Operation: .+$/m.test(last)) {
+        const operationId = /^Operation: (.+)$/m.exec(last)![1];
+        if (last.includes("Final Milestone passed") && last.includes("planVersion 1")) {
+          return { tool: "escalate_operation", args: { operationId, text: "The consumer repository is needed" } };
+        }
+        if (last.includes("The consumer repository is needed")) {
+          return { tool: "add_operation_repository", args: { operationId, repository: { address: consumer.address, keepLocal: true } } };
+        }
+        if (last.includes("Repository added:")) {
+          assert.ok(last.includes(consumer.repository));
+          return { tool: "amend_plan", args: { operationId, planVersion: 1,
+            changes: [{ kind: "add-task", at: { segment: 1 }, task: secondTask }] } };
+        }
+      }
       if (/Plan version 1 submitted\./.test(last)) return { tool: "accept_plan", args: { operationId: /^Operation: (.+)$/m.exec(last)![1], planVersion: 1 } };
       if (last.includes('Plan Task "library": Attempt reported blocked')) {
         const submitted = input.find(entry => entry.role === "user" && text(entry).includes("Plan version 1 submitted."))!;
@@ -702,11 +718,11 @@ for (const [scenario, name] of [
       }
       const lastMessage = input.findLastIndex(entry => entry.role === "user");
       const notice = text(input[lastMessage]);
-      if ((ciFix || verdicts) && /^Operation: .+$/m.test(notice)) {
+      if ((ciFix || verdicts || addition) && /^Operation: .+$/m.test(notice)) {
         const operationId = /^Operation: (.+)$/m.exec(notice)![1];
         const outputs = input.slice(lastMessage + 1).filter(entry => entry.type === "function_call_output");
         if (notice.includes("Final Milestone passed") && !outputs.length) {
-          return { tool: "report_operation_outcome", args: { operationId, planVersion: verdicts ? 2 : 1, summary: "Update both APIs",
+          return { tool: "report_operation_outcome", args: { operationId, planVersion: verdicts || addition ? 2 : 1, summary: "Update both APIs",
             deliveries: repositories.map(({ repository }, i) => ({ repository, branch, title: `Update API ${i}`, description: "Repair the shared API" })) } };
         }
         if (ciFix && notice.includes("Forge Gate failed.")) {
@@ -796,7 +812,7 @@ for (const [scenario, name] of [
         const workspace = /^Workspace: (.+)$/m.exec(brief)![1];
         const from = brief.split("\n").find(line => line.startsWith(`${JSON.stringify(library.repository)}: `))!;
         const libraryWorkspace = JSON.parse(from.slice(`${JSON.stringify(library.repository)}: `.length)) as string;
-        if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty);
+        if (second) assert.equal(input.slice(0, taskIndex).some(entry => entry.role === "user" && text(entry).includes("Write the shared API")), !dirty && !addition);
         if (scenario === "blocked" && !second && !retry) {
           return { tool: "bash", args: { command: `printf 'shared API\\n' > ${JSON.stringify(join(workspace, "draft.txt"))}` } };
         }
@@ -827,7 +843,7 @@ for (const [scenario, name] of [
     host: rex.host, modelLogin: scriptedLogin(endpoint.url),
     ...(ciFix && { clock, forge, forges: [{ host: "forge.example.invalid", kind: "github" as const }] }) });
   const record = openRecord(paths.record);
-  const deadline = Date.now() + (verdicts || ciFix ? 38_000 : needsFix ? 29_000 : 22_000);
+  const deadline = Date.now() + (verdicts || ciFix || addition ? 38_000 : needsFix ? 29_000 : 22_000);
   const tasks = () => record.taskStatuses().filter(task => task.planTask);
   async function waitFor(condition: () => boolean, message: string) {
     while (!condition()) {
@@ -844,10 +860,10 @@ for (const [scenario, name] of [
     await waitFor(() => tasks().length === (addFix ? 3 : 2) && tasks().every(task => task.state === "done"), "The Engineer did not complete the Plan");
     if (modelAssertion) throw modelAssertion;
     const [first, second, fix] = tasks();
-    assert.equal(first.agentId === second.agentId, !dirty);
+    assert.equal(first.agentId === second.agentId, !dirty && !addition);
     assert.notEqual(first.attemptId, second.attemptId);
-    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty ? 1 : scenario === "blocked" || addFix ? 3 : 2);
-    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || addFix ? 2 : 1);
+    assert.equal(record.agent(second.agentId!)!.launchNumber, dirty || addition ? 1 : scenario === "blocked" || addFix ? 3 : 2);
+    assert.equal(record.operationStatuses()[0].planVersion, scenario === "blocked" || addFix || addition ? 2 : 1);
     const libraryHead = fix?.resultCommit ?? first.resultCommit;
     if (ciFix) {
       await waitFor(() => mock.reads.some(read => read.repository === library.repository && read.commit === libraryHead), "Fixed CI was not read");
@@ -866,6 +882,11 @@ for (const [scenario, name] of [
       assert.ok(mock.reads.some(read => read.commit === original));
       assert.equal(fixtureGit(library.source, "rev-parse", branch), libraryHead);
       assert.equal(fixtureGit(consumer.source, "rev-parse", branch), second.resultCommit);
+    }
+    if (addition) {
+      await waitFor(() => record.operationStatuses()[0].state === "ready", "Both local branches were not delivered");
+      assert.deepEqual(record.operationStatuses()[0].repositories.map(work => work.localBranch?.commit),
+        [libraryHead, second.resultCommit]);
     }
     if (scenario === "clean" || needsFix) {
       await waitFor(() => record.operationStatuses()[0].state === "delivering", "Command Gates did not pass");

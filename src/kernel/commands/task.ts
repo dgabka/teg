@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { maxFrameBytes } from "../../protocol/index.ts";
 import type { CheckoutError, CreateGoalRequest, SendBackTask } from "../../protocol/index.ts";
 import type { Checkout, CheckoutResult, Task, Tx, Workspace } from "../../record/index.ts";
+import { finishOperationDelivery } from "./delivery.ts";
 import type { KernelOptions } from "./launch.ts";
 import { requestAuthenticatedBlock } from "./model-token.ts";
 import { requestOperationNotice, requestTaskNotice } from "./notice.ts";
@@ -107,29 +108,38 @@ function validCheckout(work: { repository: string | null; startCommit: string | 
 }
 
 function operationCheckoutFinished(tx: Tx, id: string, workRepositoryId: number, result: CheckoutResult,
-  previous: unknown, options: KernelOptions) {
+  previous: unknown, options: KernelOptions, addition?: string) {
   if (previous !== null) return isDeepStrictEqual(previous, result) ? ok(undefined) : reject("invalid-message");
   const work = tx.workRepositoryById(workRepositoryId);
-  const owner = tx.operationRepositoryOwner(workRepositoryId);
+  const owner = tx.operationRepositoryOwner(workRepositoryId, addition);
   if (!work || !owner) return reject("invalid-message");
   const at = options.clock.now();
+  const { address, ...operation } = owner;
+  const director = addition && tx.operation(addition)!.directorId;
   if ("error" in result) {
     tx.appendEvent({ kind: "checkout-failed", workRepositoryId, error: result.error, at });
-    const { address, ...operation } = owner;
-    requestOperationNotice(tx, operation, `Checkout failed for ${JSON.stringify(address)}: ${result.error}.`, options);
+    const text = `Checkout failed for ${JSON.stringify(address)}: ${result.error}.`;
+    requestOperationNotice(tx, operation, text, options);
+    if (director) requestOperationNotice(tx, operation, text, options, director);
   } else {
     if (!validCheckout(work, result)) return reject("invalid-message");
     tx.setWorkCheckout(workRepositoryId, result);
+    if (director) {
+      const milestone = tx.currentMilestone(owner.operationId) ?? tx.finalMilestone(owner.operationId);
+      tx.attachRepository(workRepositoryId, owner.goalId, owner.operationId, milestone?.position);
+      requestOperationNotice(tx, operation, `Repository added: ${JSON.stringify(result.repository)} at ${result.startCommit}. You can now add Tasks in it.`, options, director);
+    }
     tx.appendEvent({ kind: "checkout-fetched", workRepositoryId, at });
   }
   tx.finishGit(id, result);
+  if (addition && tx.operationOutcome(addition)) finishOperationDelivery(tx, addition, options);
   return ok(undefined);
 }
 
 export function checkoutFinished(tx: Tx, id: string, result: CheckoutResult, options: KernelOptions) {
   const effect = tx.gitEffect(id);
   if (effect?.request.kind !== "fetch-checkout") return reject("invalid-message");
-  if ("workRepositoryId" in effect.request) return operationCheckoutFinished(tx, id, effect.request.workRepositoryId, result, effect.result, options);
+  if ("workRepositoryId" in effect.request) return operationCheckoutFinished(tx, id, effect.request.workRepositoryId, result, effect.result, options, effect.request.addToOperation);
   const { taskId } = effect.request;
   const previous = effect.result;
   const task = tx.task(taskId);

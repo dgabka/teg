@@ -104,7 +104,7 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
           ? { branches: await Promise.all(kernel.operationBranches(hello, command).map(async target =>
             ({ ...target, status: await git.checkBranch(target) }))) }
           : result.value === "chief" && command.kind === "start-operation" && kernel.needsOperationIdentification(hello, command)
-          ? await identifyOperation(command) : result.value === "chief" && command.kind === "create-goal" && command.repository
+          ? await identifyOperation(command) : result.value === "chief" && (command.kind === "create-goal" || command.kind === "add-operation-repository") && command.repository
             ? await git.identify(command.repository.address) : undefined;
         if (socket.destroyed) return;
         const applied = kernel.applyReport(connection.identity, command, identified);

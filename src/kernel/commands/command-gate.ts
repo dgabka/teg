@@ -5,7 +5,7 @@ import type { CommandGateResult, Tx, VerdictResult } from "../../record/index.ts
 import type { KernelOptions } from "./launch.ts";
 import { requestOperationNotice } from "./notice.ts";
 import { requestOperationOutcome } from "./delivery.ts";
-import { repositoryKey } from "./operation.ts";
+import { remainingNonApplicableGates, repositoryKey } from "./operation.ts";
 import { ok, reject } from "./result.ts";
 import { stopAtReviewCycleLimit } from "./review-cycle-limit.ts";
 
@@ -19,7 +19,7 @@ export function recordMilestoneBases(tx: Tx, operationId: string, milestone: Mil
 export function verifyMilestone(tx: Tx, operationId: string, milestone: Milestone, options: KernelOptions, repeat?: { note?: string }) {
   const { position } = milestone;
   const latest = tx.latestGateRound(operationId, position);
-  if (latest?.state === "running") return;
+  if (latest?.state === "running" || tx.pendingAdditions(operationId).length) return;
   const repositories = tx.operationWorkRepositories(operationId);
   const heads = repositoryHeads(repositories);
   const unchanged = latest && isDeepStrictEqual(latest.heads, heads);
@@ -48,7 +48,9 @@ export function verifyMilestone(tx: Tx, operationId: string, milestone: Mileston
       if (evidence && verdictPassed(evidence.result)) carriedPasses.add(gate);
     }
   }
-  const { definition, nonApplicableGates, gateRepositories, goalId } = tx.operation(operationId)!;
+  const operation = tx.operation(operationId)!;
+  const { definition, gateRepositories, goalId } = operation;
+  const nonApplicableGates = remainingNonApplicableGates(operation, repositories);
   const waived = new Set(waivers.map(waiver => waiver.gate));
   const gates = definition.gates.filter(gate => !carriedPasses.has(gate.name) && !waived.has(gate.name));
   const verdicts = gates.filter(gate => gate.kind === "verdict").map(gate => gate.name);
@@ -122,6 +124,7 @@ export function repeatFailedGates(tx: Tx, directorId: string, { operationId, not
   if (milestone.stopCause || round.number >= tx.reviewCycleLimit(operationId)) {
     return reject("gate-repeat-refused", "The review-cycle Limit has stopped this Milestone.");
   }
+  if (tx.pendingAdditions(operationId).length) return reject("gate-repeat-refused", "A repository checkout is pending.");
   if (hasOpenTasks(tx, operationId, milestone.position)) return reject("gate-repeat-refused", "A fix Task is still open.");
   verifyMilestone(tx, operationId, milestone, options, { note });
   return ok(undefined);
@@ -241,7 +244,7 @@ function repositoryHeads(repositories: ReturnType<Tx["operationWorkRepositories"
 
 function passVerifiedMilestone(tx: Tx, operationId: string, { position, name }: Milestone, options: KernelOptions) {
   const round = tx.latestGateRound(operationId, position);
-  if (round?.state !== "passed" || hasOpenTasks(tx, operationId, position) ||
+  if (round?.state !== "passed" || tx.pendingAdditions(operationId).length || hasOpenTasks(tx, operationId, position) ||
     !isDeepStrictEqual(round.heads, repositoryHeads(tx.operationWorkRepositories(operationId)))) return;
   tx.passVerifiedMilestone(operationId, position);
   requestOperationOutcome(tx, operationId, options);

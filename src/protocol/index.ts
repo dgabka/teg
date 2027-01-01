@@ -100,9 +100,11 @@ export const operationDefinition = Type.Object({ ...operationDefinitionSummary.p
 }, exact);
 export type OperationDefinition = Static<typeof operationDefinition>;
 export const composedOperationDefinition = Type.Omit(operationDefinition, ["name", "allowForgeGateWaiver"]);
+const operationRepository = Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact);
+export const addOperationRepository = Type.Object({ operationId: id, repository: operationRepository }, exact);
 export const startOperation = Type.Object({ title: Type.String(), instructions: Type.String(), definition: Type.Optional(nonblank),
   composedDefinition: Type.Optional(composedOperationDefinition),
-  repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact), { minItems: 1 }),
+  repositories: Type.Array(operationRepository, { minItems: 1 }),
 }, exact);
 export const escalateOperation = Type.Object({ operationId: id, text: nonblank }, exact);
 export const sendOperationInstruction = Type.Object({ operationId: id, text: nonblank }, exact);
@@ -227,6 +229,8 @@ const baseMessages = {
   }, exact),
   chiefStartOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("start-operation"),
     sequence, ...startOperation.properties }, exact),
+  chiefAddOperationRepository: Type.Object({ version: Type.Literal(version), kind: Type.Literal("add-operation-repository"),
+    sequence, ...addOperationRepository.properties }, exact),
   chiefSendOperationInstruction: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-operation-instruction"),
     sequence, ...sendOperationInstruction.properties }, exact),
   directorEscalateOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("escalate-operation"),
@@ -409,7 +413,7 @@ export const agentDelivery = Type.Union([
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
-  messages.chiefStartOperation, messages.chiefSendOperationInstruction, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
+  messages.chiefStartOperation, messages.chiefAddOperationRepository, messages.chiefSendOperationInstruction, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
   messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates,
   messages.directorRerunFailedCI, messages.directorWaiveForgeGate, messages.reportVerdict,
 ]);
