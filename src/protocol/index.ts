@@ -74,6 +74,23 @@ export const chiefGoal = Type.Object({ ...goalFields, repository: Type.Optional(
   ...repositoryFields, address: chiefRepositoryAddress,
   keepLocal: Type.Optional(Type.Boolean({ description: "Keep the result as a local branch even on a known forge." })),
 }, exact)) }, exact);
+export const readDiscussion = Type.Object({
+  number: sequence, repository: Type.Optional(chiefRepositoryAddress),
+}, exact);
+const discussionEntry = { author: Type.String({ minLength: 1 }), body: Type.Union([Type.String(), Type.Null()]) };
+const discussionState = [Type.Literal("open"), Type.Literal("closed")] as const;
+const discussionFields = { ...discussionEntry, number: sequence, title: Type.String(),
+  comments: Type.Array(Type.Object(discussionEntry, exact)) };
+const discussion = Type.Union([
+  Type.Object({ kind: Type.Literal("issue"), ...discussionFields, state: Type.Union([...discussionState]) }, exact),
+  Type.Object({ kind: Type.Literal("pull-request"), ...discussionFields, state: Type.Union([...discussionState, Type.Literal("merged")]),
+    reviews: Type.Array(Type.Object({ ...discussionEntry, state: Type.String() }, exact)),
+    reviewComments: Type.Array(Type.Object({ ...discussionEntry, path: Type.String(),
+      line: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]) }, exact)),
+  }, exact),
+]);
+export type Discussion = Static<typeof discussion>;
+const discussionReply = { version: Type.Literal(version), kind: Type.Literal("discussion-reply") };
 const nonblank = Type.String({ pattern: "\\S" });
 const verdictDecision = Type.Union([Type.Literal("accept"), Type.Literal("reject")]);
 export const reportVerdict = Type.Object({ attemptId: id, decision: verdictDecision,
@@ -378,6 +395,12 @@ const chiefPullRequest = Type.Object({
 }, exact);
 export const messages = {
   ...baseMessages,
+  readDiscussion: Type.Object({ version: Type.Literal(version), kind: Type.Literal("read-discussion"), ...readDiscussion.properties }, exact),
+  discussionReply: Type.Union([
+    Type.Object({ ...discussionReply, discussion }, exact),
+    Type.Object({ ...discussionReply, file: absolutePath }, exact),
+    Type.Object({ ...discussionReply, error: Type.String({ minLength: 1 }) }, exact),
+  ]),
   listGoals: Type.Object({ version: Type.Literal(version), kind: Type.Literal("list-goals"),
     includeOperationDefinitions: Type.Optional(Type.Boolean()), includeOperations: Type.Optional(Type.Boolean()) }, exact),
   goalsReply: Type.Object({ version: Type.Literal(version), kind: Type.Literal("goals-reply"),
@@ -390,6 +413,8 @@ export const messages = {
     }, exact)),
   }, exact),
 };
+export type ReadDiscussion = Static<typeof readDiscussion>;
+export type DiscussionReply = Static<typeof messages.discussionReply>;
 export type GoalsReply = Static<typeof messages.goalsReply>;
 export const userCommand = Type.Union([messages.statusRequest, messages.createGoal, messages.acceptGoal, messages.waiveForgeGate,
   messages.waiveMilestoneGate, messages.raiseLimit]);
@@ -409,7 +434,7 @@ export type CreateGoalRequest = Omit<Static<typeof messages.createGoal>, "kind" 
 export const launchResponse = Type.Union([messages.launchSpec, messages.rejection]);
 export const helloResponse = Type.Union([messages.helloReply, messages.rejection]);
 export const agentDelivery = Type.Union([
-  messages.taskMessage, messages.notice, messages.operationMessage, messages.operationNotice, messages.reportReceipt, messages.goalsReply, messages.rejection,
+  messages.taskMessage, messages.notice, messages.operationMessage, messages.operationNotice, messages.reportReceipt, messages.goalsReply, messages.discussionReply, messages.rejection,
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
@@ -419,7 +444,7 @@ export const journalReport = Type.Union([
 ]);
 export type RerunFailedCI = Static<typeof rerunFailedCI>;
 export type SendBackTask = Static<typeof sendBackTask>;
-export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, journalReport]);
+export const agentCommand = Type.Union([messages.messageAck, messages.listGoals, messages.readDiscussion, journalReport]);
 export type ReportOutcome = Static<typeof reportOutcome>;
 export type JournalReport = Static<typeof journalReport>;
 export type ReportReceipt = Static<typeof messages.reportReceipt>;

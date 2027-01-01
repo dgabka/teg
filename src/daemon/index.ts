@@ -17,7 +17,7 @@ import type { AgentFile, CommandGateEffect, DraftResult, ForgeLogTails, ForgeMes
 import {
   decodeAgentCommand, encode, lines, maxFrameBytes, maxLaunchFrameBytes, messages, ProtocolError, receive, sameLaunch, userCommand, version,
 } from "../protocol/index.ts";
-import type { CreateGoalRequest, Hello, JournalReport, LaunchIdentity, RejectionReason, ReportOutcome } from "../protocol/index.ts";
+import type { CreateGoalRequest, DiscussionReply, Hello, JournalReport, LaunchIdentity, ReadDiscussion, RejectionReason, ReportOutcome } from "../protocol/index.ts";
 import { loadConfiguration } from "./configuration.ts";
 import { runStartupProbe } from "./sandbox-probe.ts";
 
@@ -53,7 +53,37 @@ type IdentifyOperation = (command: Extract<JournalReport, { kind: "start-operati
   repositories: Awaited<ReturnType<typeof git.identify>>[]; gateRepositories: Record<string, string>;
 }>;
 
-async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Connection>, runEffects: () => Promise<void>,
+async function readDiscussion(socket: Socket, kernel: Kernel, forge: Forge, identity: LaunchIdentity, chief: boolean,
+  { repository, number }: ReadDiscussion): Promise<DiscussionReply | undefined> {
+  const reply = { version, kind: "discussion-reply" } as const;
+  const unavailable = { ...reply, error: "Repository unavailable for this Agent or not on a readable forge." };
+  if (chief && repository !== undefined) {
+    const identified = await git.identify(repository);
+    if (socket.destroyed) return;
+    if ("error" in identified) return unavailable;
+    repository = identified.repository;
+  }
+  const target = kernel.discussionTarget(identity, repository);
+  if (!target.ok) return unavailable;
+  const address = target.value.repository;
+  const result = await forge.readDiscussion({ repository: address, number }).catch(() => ({ error: "Forge read failed" }));
+  if (socket.destroyed) return;
+  const current = kernel.discussionTarget(identity, repository);
+  if (!current.ok || current.value.repository !== address) return unavailable;
+  const inline = { ...reply, ...result };
+  if (Buffer.byteLength(encode(inline)) - 1 <= maxFrameBytes) return inline;
+  if ("error" in result) return { ...reply, error: "Forge read failed" };
+
+  const name = `discussion-${randomUUID()}.json`;
+  try {
+    await writeAgentFile(current.value.agentDir, { name, text: JSON.stringify(result.discussion) });
+    return { ...reply, file: join(current.value.agentDir, name) };
+  } catch {
+    return { ...reply, error: "Could not write the discussion file." };
+  }
+}
+
+async function handle(socket: Socket, kernel: Kernel, forge: Forge, connected: Map<string, Connection>, runEffects: () => Promise<void>,
   disconnected: (agentId: string) => void, identifyOperation: IdentifyOperation) {
   const reader = lines(socket.iterator({ destroyOnReturn: false }), maxLaunchFrameBytes, maxFrameBytes);
   const reject = (reason: RejectionReason) => {
@@ -99,6 +129,9 @@ async function handle(socket: Socket, kernel: Kernel, connected: Map<string, Con
         const reply = kernel.listGoals(connection.identity, command.includeOperationDefinitions, command.includeOperations);
         if (!reply.ok) { reject(reply.reason); return; }
         socket.write(encode(reply.value));
+      } else if (command.kind === "read-discussion") {
+        const reply = await readDiscussion(socket, kernel, forge, connection.identity, result.value === "chief", command);
+        if (reply && !socket.destroyed) socket.write(encode(reply));
       } else if (command.kind !== "message-ack") {
         const identified = result.value === "director" && (command.kind === "report-operation-outcome" || command.kind === "deliver-again")
           ? { branches: await Promise.all(kernel.operationBranches(hello, command).map(async target =>
@@ -187,10 +220,10 @@ async function listen(path: string, handleConnection: (socket: Socket) => Promis
   };
 }
 
-async function listenForLauncher(path: string, kernel: Kernel, runEffects: () => Promise<void>,
+async function listenForLauncher(path: string, kernel: Kernel, forge: Forge, runEffects: () => Promise<void>,
   disconnected: (agentId: string) => void, identifyOperation: IdentifyOperation) {
   const connected = new Map<string, Connection>();
-  const close = await listen(path, socket => handle(socket, kernel, connected, runEffects, disconnected, identifyOperation));
+  const close = await listen(path, socket => handle(socket, kernel, forge, connected, runEffects, disconnected, identifyOperation));
   return {
     hasLauncher: (agentId: string) => connected.has(agentId),
     running: () => [...connected.keys()],
@@ -620,7 +653,7 @@ export async function startDaemon(options: DaemonOptions) {
         "Stop any blocks from the old kernel; preserve the Record and Workspaces and contact the maintainer for recovery.");
     }
     kernel.recoverFailedLaunches();
-    listener = await listenForLauncher(options.launcherSocket, kernel, runEffects, agentId => {
+    listener = await listenForLauncher(options.launcherSocket, kernel, forge, runEffects, agentId => {
       if (!stop.aborted && (record.retirement(agentId) || record.stopPhase(agentId))) void runEffects().catch(crash);
     }, identifyOperation);
     let closeUser: (() => Promise<void>) | undefined;

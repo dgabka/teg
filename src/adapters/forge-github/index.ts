@@ -30,6 +30,17 @@ const response = Type.Object({
   head: Type.Object({ ref: Type.String(), repo: Type.Object({ full_name: Type.String() }) }),
 });
 const invalidResponse = { error: "Unexpected GitHub pull request response" };
+const invalidDiscussion = { error: "Unexpected GitHub discussion response" };
+const entry = Type.Object({ user: Type.Union([Type.Object({ login: Type.String({ minLength: 1 }) }), Type.Null()]),
+  body: Type.Union([Type.String(), Type.Null()]) });
+const issue = Type.Composite([entry, Type.Object({
+  number: Type.Integer(), title: Type.String(), state: Type.Union([Type.Literal("open"), Type.Literal("closed")]),
+  pull_request: Type.Optional(Type.Object({ merged_at: Type.Optional(Type.Union([Type.String(), Type.Null()])) })),
+})]);
+const review = Type.Composite([entry, Type.Object({ state: Type.String() })]);
+const line = Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()]));
+const reviewComment = Type.Composite([entry, Type.Object({ path: Type.String(), line, original_line: line })]);
+const comment = ({ user, body }: typeof entry.static) => ({ author: user?.login ?? "[deleted]", body });
 const apiVersion = ["-H", "X-GitHub-Api-Version: 2022-11-28"];
 
 export function githubForge(run = runGh): Forge {
@@ -55,6 +66,34 @@ export function githubForge(run = runGh): Forge {
   }
   const invalidRepository = { error: "Invalid GitHub repository address" };
   return {
+    async readDiscussion({ repository, number }) {
+      const repo = target(repository);
+      if (!repo) return invalidRepository;
+      if (!Number.isSafeInteger(number) || number < 1) return { error: "Invalid GitHub issue or pull request number" };
+      const endpoint = `repos/${repo.slug}/issues/${number}`;
+      const result = await api({ ...repo, endpoint }, "GET", apiVersion, invalidDiscussion);
+      if (!result.ok) return { error: result.error };
+      if (!Value.Check(issue, result.value) || result.value.number !== number) return invalidDiscussion;
+      const pages = (endpoint: string) => api({ ...repo, endpoint }, "GET", ["--paginate", "--slurp", ...apiVersion], invalidDiscussion);
+      const reply = await pages(`${endpoint}/comments`);
+      if (!reply.ok) return { error: reply.error };
+      if (!Value.Check(Type.Array(Type.Array(entry)), reply.value)) return invalidDiscussion;
+      const { title, state, pull_request } = result.value;
+      const discussion = { number, title, ...comment(result.value), comments: reply.value.flat().map(comment) };
+      if (!pull_request) return { discussion: { ...discussion, kind: "issue", state } };
+
+      const pull = `${repo.endpoint}/${number}`;
+      const [reviews, reviewComments] = await Promise.all([pages(`${pull}/reviews`), pages(`${pull}/comments`)]);
+      if (!reviews.ok) return { error: reviews.error };
+      if (!reviewComments.ok) return { error: reviewComments.error };
+      if (!Value.Check(Type.Array(Type.Array(review)), reviews.value) ||
+        !Value.Check(Type.Array(Type.Array(reviewComment)), reviewComments.value)) return invalidDiscussion;
+      return { discussion: { ...discussion, kind: "pull-request", state: pull_request.merged_at ? "merged" : state,
+        reviews: reviews.value.flat().map(item => ({ ...comment(item), state: item.state })),
+        reviewComments: reviewComments.value.flat().map(item => ({ ...comment(item), path: item.path,
+          line: item.line ?? item.original_line ?? null })),
+      } };
+    },
     async readJobLogTail({ repository, jobId }) {
       const repo = target(repository);
       if (!repo) return invalidRepository;

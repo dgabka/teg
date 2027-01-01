@@ -953,6 +953,67 @@ test("an Agent's report is answered while another Agent's effect runs", { timeou
   }
 });
 
+test("forge reads leave the effect queue free and do not record forge errors", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(testRootPrefix());
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = testPaths(root);
+  await mkdir(paths.runtime);
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const discussion = { kind: "issue" as const, number: 42, title: "Test", state: "open" as const, author: "author",
+    body: "A small issue", comments: [] };
+  const stopping = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const { forge } = fakeForge(async ({ number }) => {
+    if (number === 42) return { discussion };
+    if (number === 405) {
+      stopping.resolve();
+      await stopped.promise;
+    } else {
+      started.resolve();
+      await gate.promise;
+    }
+    return { error: "Issue not found" };
+  });
+  const daemon = await startDaemon({ ...options(paths), roles: new Map([["engineer", { env: {} }], ["lead", { kind: "chief" as const, env: {} }]]),
+    forge, host: fakeHost().host });
+  const record = openRecord(paths.record);
+  const db = new DatabaseSync(paths.record, { readOnly: true });
+  const socket = createConnection(paths.launcherSocket);
+  const reader = lines(socket);
+  const repository = "https://github.com/example/project";
+  const request = { version, kind: "read-discussion", repository };
+  const reply = { version, kind: "discussion-reply" };
+  let closing: Promise<void> | undefined;
+  try {
+    const [chief] = record.agentStatuses();
+    const identity = { agentId: chief.agentId, launchNumber: chief.launchNumber };
+    socket.write(encode({ ...identity, version, kind: "launch-request" }));
+    await receive(messages.launchSpec, reader);
+    socket.write(encode({ ...identity, version, kind: "hello" }));
+    await receive(messages.helloReply, reader);
+    socket.write(encode({ ...request, number: 404 }));
+    await Promise.race([started.promise, delay(1000, "not started", { ref: false }).then(() => assert.fail("Forge read did not start"))]);
+    const launch = await Promise.race([daemon.launch({ role: "engineer" }), delay(1000, "blocked", { ref: false })]);
+    assert.ok(typeof launch !== "string" && launch.ok, "Forge read held up the launch effect");
+    const revision = () => db.prepare("PRAGMA data_version").get()?.data_version;
+    const before = revision();
+    gate.resolve();
+    assert.deepEqual(await receive(messages.discussionReply, reader), { ...reply, error: "Issue not found" });
+    assert.equal(revision(), before, "Forge failure changed the Record");
+    socket.write(encode({ ...request, number: 42 }));
+    assert.deepEqual(await receive(messages.discussionReply, reader), { ...reply, discussion });
+    assert.equal(revision(), before, "Forge response changed the Record");
+
+    socket.write(encode({ ...request, number: 405 }));
+    await stopping.promise;
+    closing = daemon.close();
+    await closing;
+    stopped.resolve();
+    await delay(0); // Let the pending read finish after the daemon closed its Record.
+  } finally { gate.resolve(); stopped.resolve(); socket.destroy(); db.close(); record.close(); await (closing ?? daemon.close()); }
+});
+
 test("the launcher socket rejects malformed messages, a wrong hello, and oversized non-Plan commands", { timeout: 5000 }, async () => {
   const root = await mkdtemp(testRootPrefix());
   const paths = testPaths(root);

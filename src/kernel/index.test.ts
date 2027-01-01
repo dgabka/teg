@@ -74,6 +74,54 @@ function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalR
   return { record, settings, kernel, operationId, directorId: director.agentId, tasks, notices };
 }
 
+test("Director and Specialist read only repositories in their Operation, defaulting to the Specialist's Task", t => {
+  const repository = "https://github.com/example/project.git";
+  const sibling = "https://github.com/example/library";
+  const { kernel, record, tasks, directorId } = acceptedPlan(t, [{ tasks: [planTask("work", [], repository)] }],
+    [], undefined, preparedCheckout, undefined, undefined, [repository, sibling]);
+  assert.ok(kernel.dispatchPlanTasks().ok);
+  const specialist = record.agent(tasks()[0].agentId!)!;
+  assert.ok(specialist);
+  const director = record.agent(directorId)!;
+  for (const agent of [director, specialist]) {
+    const allowed = kernel.discussionTarget(agent, "git@github.com:example/library.git");
+    assert.ok(allowed.ok);
+    assert.equal(allowed.value.repository, sibling);
+    assert.equal(kernel.discussionTarget(agent, "https://github.com/example/other").ok, false);
+  }
+  assert.equal(kernel.discussionTarget(director).ok, false);
+  const taskRepository = kernel.discussionTarget(specialist);
+  assert.ok(taskRepository.ok);
+  assert.equal(taskRepository.value.repository, repository);
+});
+
+test("Chief's forge reads refuse mirror-only and unknown hosts", t => {
+  const { kernel, roles } = setup(t, chiefIds, true, [
+    { host: "mirror.example", kind: "github", mirrorOnly: true },
+    { host: "forge.example", kind: "github" },
+  ]);
+  roles.set("lead", { kind: "chief", env: {} });
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = { agentId: "chief", launchNumber: 1 };
+  for (const host of ["mirror.example", "unknown.example"]) {
+    assert.equal(kernel.discussionTarget(chief, `https://${host}/example/project`).ok, false);
+  }
+  assert.ok(kernel.discussionTarget(chief, "https://forge.example/example/project").ok);
+});
+
+test("a standalone Specialist reads its Task repository but no other repository", t => {
+  const { kernel } = setup(t, ["task-1", "fetch-1", "agent-1", conversation, "workspace-1", "attempt-1", "message-1"]);
+  const repository = "https://github.com/example/project";
+  assert.ok(kernel.createGoal({ ...goalInput, repository: { ...start, repository } }).ok);
+  assert.ok(kernel.checkoutFinished("fetch-1", { ...preparedCheckout, repository }).ok);
+  assert.ok(kernel.dispatch("task-1", []).ok);
+  const specialist = { agentId: "agent-1", launchNumber: 1 };
+  const allowed = kernel.discussionTarget(specialist);
+  assert.ok(allowed.ok);
+  assert.equal(allowed.value.repository, repository);
+  assert.equal(kernel.discussionTarget(specialist, "https://github.com/example/other").ok, false);
+});
+
 test("Chief can compose an Operation definition and the Record retains it on restart", t => {
   const root = mkdtempSync(testRootPrefix());
   t.after(() => rmSync(root, { recursive: true, force: true }));

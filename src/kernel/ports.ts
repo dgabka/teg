@@ -1,4 +1,4 @@
-import type { CheckoutError, CIResultRef, LaunchSpec } from "../protocol/index.ts";
+import type { CheckoutError, CIResultRef, Discussion, LaunchSpec } from "../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, GitIdentity, ModelProvider, ModelTokenResult, PushBranch, PushResult, RerunResult, WorkflowRun, Workspace, WorkspaceMove, WorkspaceRemoval } from "../record/index.ts";
 
 export interface Sandbox {
@@ -49,6 +49,7 @@ export type CIResult = CIResultRef & {
 export type CIReadResult = { commit: string; results: readonly CIResult[] } | (ForgeError & { closed?: true });
 
 export interface Forge {
+  readDiscussion(request: { repository: string; number: number }): Promise<{ discussion: Discussion } | ForgeError>;
   /** Finds the open pull request for a branch. Closed ones can belong to earlier work. */
   findPullRequest(request: { repository: string; branch: string }): Promise<ForgePullRequest | null | ForgeError>;
   readPullRequest(request: { repository: string; number: number }): Promise<ForgePullRequest | ForgeError>;

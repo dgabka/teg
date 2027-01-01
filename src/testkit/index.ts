@@ -19,7 +19,7 @@ export function fakeModelLogin(issue: ModelLogin["issue"] = async () => ({ expir
   return { modelLogin, requests };
 }
 
-export function fakeForge() {
+export function fakeForge(readDiscussion: Forge["readDiscussion"] = async () => ({ error: "Discussion not found" })) {
   const pullRequests: (ForgePullRequest & Parameters<Forge["openDraft"]>[0])[] = [];
   const ci = new Map<string, Map<string, readonly CIResult[]>>();
   const reads: { repository: string; commit: string }[] = [];
@@ -27,6 +27,7 @@ export function fakeForge() {
   const logReads: Parameters<Forge["readJobLogTail"]>[0][] = [];
   const reruns: Parameters<Forge["rerunFailedJobs"]>[0][] = [];
   const forge = {
+    readDiscussion,
     async readJobLogTail(request) {
       logReads.push(request);
       const tail = jobLogs.get(request.jobId);

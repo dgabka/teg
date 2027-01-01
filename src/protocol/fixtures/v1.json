@@ -1,4 +1,12 @@
 [
+  { "schema": "readDiscussion", "line": "{\"version\":1,\"kind\":\"read-discussion\",\"number\":42,\"repository\":\"/checkout\"}", "valid": true },
+  { "schema": "readDiscussion", "line": "{\"version\":1,\"kind\":\"read-discussion\",\"number\":42}", "valid": true },
+  { "schema": "readDiscussion", "line": "{\"version\":1,\"kind\":\"read-discussion\",\"number\":0}", "valid": false },
+  { "schema": "readDiscussion", "line": "{\"version\":1,\"kind\":\"read-discussion\",\"number\":42,\"sequence\":1}", "valid": false },
+  { "schema": "discussionReply", "line": "{\"version\":1,\"kind\":\"discussion-reply\",\"discussion\":{\"kind\":\"pull-request\",\"number\":42,\"title\":\"Fix\",\"state\":\"merged\",\"author\":\"octocat\",\"body\":null,\"comments\":[],\"reviews\":[{\"author\":\"reviewer\",\"body\":\"LGTM\",\"state\":\"APPROVED\"}],\"reviewComments\":[{\"author\":\"reviewer\",\"body\":\"Rename\",\"path\":\"src/main.ts\",\"line\":4}]}}", "valid": true },
+  { "schema": "discussionReply", "line": "{\"version\":1,\"kind\":\"discussion-reply\",\"file\":\"/agents/chief/discussion.json\"}", "valid": true },
+  { "schema": "discussionReply", "line": "{\"version\":1,\"kind\":\"discussion-reply\",\"error\":\"GitHub API call failed\"}", "valid": true },
+  { "schema": "discussionReply", "line": "{\"version\":1,\"kind\":\"discussion-reply\",\"file\":\"/agents/chief/discussion.json\",\"error\":\"failed\"}", "valid": false },
   { "schema": "statusRequest", "line": "{\"version\":1,\"kind\":\"status-request\"}", "valid": true },
   { "schema": "statusRequest", "line": "{\"version\":1,\"kind\":\"status-request\",\"taskId\":\"task-1\"}", "valid": false },
   { "schema": "acceptGoal", "line": "{\"version\":1,\"kind\":\"accept-goal\",\"goalId\":\"goal-1\"}", "valid": true },

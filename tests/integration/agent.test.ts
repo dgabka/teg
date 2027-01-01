@@ -178,6 +178,53 @@ function scriptedLogin(baseUrl: string) {
   }).modelLogin;
 }
 
+test("Chief reads a complete oversized forge issue from a private file", { timeout: 20_000, skip: linux }, async t => {
+  const rex = await startPrivateRex();
+  t.after(() => rex.close());
+  const { paths } = rex;
+  const session = await rex.createSession("teg");
+  const { author } = await bareRepository(paths.home);
+  const repository = "https://github.com/example/project.git";
+  fixtureGit(author, "remote", "add", "origin", repository);
+  const discussion = { kind: "issue" as const, number: 42, title: "Report", state: "open" as const,
+    author: "reporter", body: "é".repeat(maxFrameBytes / 2) + " complete", comments: [{ author: "reviewer", body: "Last comment" }] };
+  const output = (body: string) => JSON.parse(body).input.filter((item: { type: string }) =>
+    item.type === "function_call_output").at(-1)?.output as string;
+  const endpoint = await startScriptedModel([
+    { tool: "read_discussion", args: { number: 42, repository: author } },
+    body => {
+      const { file } = JSON.parse(output(body));
+      return { tool: "read", args: { path: file } };
+    },
+    "Read the issue",
+  ]);
+  t.after(() => endpoint.close());
+  const roles = new Map([["lead", { kind: "chief" as const, env: { PATH: rex.env.PATH, TERM: "xterm-256color",
+    PI_OFFLINE: "1", PI_TELEMETRY: "0", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" } }]]);
+  const reads: unknown[] = [];
+  const { forge } = fakeForge(async input => {
+    reads.push(input);
+    return { discussion };
+  });
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, userCheckouts: [author],
+    host: rex.host, modelLogin: scriptedLogin(endpoint.url), forge });
+  const record = openRecord(paths.record);
+  try {
+    const [chief] = record.agentStatuses();
+    const deadline = Date.now() + 12_000;
+    while (daemon.agent(chief.agentId)?.state !== "idle" && Date.now() < deadline) await delay(50);
+    const agent = daemon.agent(chief.agentId)!;
+    await rex.submitPrompt(session, agent.blockId!, "Read issue #42");
+    while (!endpoint.requests[2]?.body && Date.now() < deadline) await delay(50);
+    assert.ok(endpoint.requests[1]?.body, "Chief did not receive the tool reply");
+    const { file } = JSON.parse(output(endpoint.requests[1].body));
+    assert.equal(dirname(file), agent.spec.agentDir);
+    assert.deepEqual(reads, [{ repository, number: 42 }]);
+    assert.ok(endpoint.requests[2]?.body, "Chief did not read the file");
+    assert.deepEqual(JSON.parse(output(endpoint.requests[2].body)), discussion);
+  } finally { record.close(); await daemon.close(); }
+});
+
 test("Chief receives a queued notice after connecting and acknowledges it only after persistence", {
   timeout: 20_000, skip: linux,
 }, async t => {

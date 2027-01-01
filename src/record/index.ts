@@ -511,6 +511,9 @@ export function openRecord(path: string) {
   const tx = {
     agent, task, workRepository, workRepositoryById, operation, attempt, message, workspaceIntent, waitingForWorkspace, sandboxProbe, launchModelStatus, retirement,
     stopPhase, taskWorkRepository, operationWorkRepositories, latestPlan, waitingOperationLaunches, launchCompletions,
+    directedOperationId(agentId: string) {
+      return db.prepare("SELECT id FROM operations WHERE director_id = ?").get(agentId)?.id as string | undefined;
+    },
     planningTask(operationId: string) {
       const row = db.prepare("SELECT id FROM tasks WHERE operation_id = ? AND planning = 1").get(operationId);
       if (row) return task(row.id as string);

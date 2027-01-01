@@ -10,6 +10,7 @@ import { blockCreated, ensureChief, hello, launch } from "./commands/launch.ts";
 import { preparePlanningTasks, remainingNonApplicableGates } from "./commands/operation.ts";
 import { dispatchPlanTasks, workspaceMoved } from "./commands/plan-execution.ts";
 import { prepareDeliveries, pullRequestChecked } from "./commands/delivery.ts";
+import { discussionTarget } from "./commands/read-discussion.ts";
 import type { ReportPreflight } from "./commands/report-outcome.ts";
 import { authenticationRejection, modelTokenFinished, prepareAuthenticatedBlock, recoverFailedLaunches, renewModelTokens, retryLaunchLogins, waitingLaunchRetries } from "./commands/model-token.ts";
 import { applyReport, branchDelivered, copyCommitFinished, pullRequestDraftFinished, pullRequestFinished, pushBranchFinished, reportOutcome, workflowsInspected } from "./commands/report-outcome.ts";
@@ -59,6 +60,8 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         keptWorkspaces: record.keptWorkspaces(), probe: record.sandboxProbe()?.result ?? null,
       };
     },
+    discussionTarget: (identity: LaunchIdentity, repository?: string) =>
+      record.transaction(tx => discussionTarget(tx, identity, repository, options)),
     listGoals({ agentId, launchNumber }: LaunchIdentity, includeOperationDefinitions = false, includeOperations = false) {
       const agent = record.agent(agentId);
       if (agent?.launchNumber !== launchNumber) return reject("launch-mismatch");
