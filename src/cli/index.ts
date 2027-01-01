@@ -29,6 +29,11 @@ function printStatus({ goals, operations, tasks, agents, keptWorkspaces, probe }
     console.log("Operations:");
     for (const operation of operations) {
       console.log(`  ${operation.id}: ${operation.state} | Goal: ${operation.goalId} | Title: ${operation.title} | Definition: ${operation.definition} | Director: ${operation.directorId}`);
+      if (operation.composedDefinition) {
+        const { director, planner, staffing, gates, reviewCycleLimit } = operation.composedDefinition;
+        console.log(`    Composed definition | Director: ${director} | Planner: ${planner} | Staffing: ${JSON.stringify(staffing)} | Review-cycle Limit: ${reviewCycleLimit}`);
+        for (const gate of gates) console.log(`    Gate: ${JSON.stringify(gate)}`);
+      }
       printAcceptance(operation.goalId, operation.acceptCommits);
       for (const repository of operation.repositories) {
         const checkout = repository.checkoutError ? `Checkout failed: ${repository.checkoutError}`

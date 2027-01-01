@@ -133,7 +133,7 @@ export default async function teg(pi: Pi) {
         },
       });
       pi.registerTool({ name: "start_operation", label: "Start Operation", parameters: startOperation,
-        description: "Start an Operation from a configured definition. Give repository addresses or absolute Checkout paths, not branches. " +
+        description: "Start an Operation from either a configured definition name or a composedDefinition. Verdict Gate instructions are text. Give repository addresses or absolute Checkout paths, not branches. " +
           "If nonApplicableGatesFile is returned, read it in your private directory for the complete list.",
         async execute(_id, input) {
           if (!submit) throw new Error("No Teg Conversation is open");

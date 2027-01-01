@@ -99,7 +99,9 @@ export const operationDefinition = Type.Object({ ...operationDefinitionSummary.p
   gates: Type.Array(Type.Union([Type.Object({ ...verdictGateSummary.properties, instructions: repositoryFields.address }, exact), commandGate])),
 }, exact);
 export type OperationDefinition = Static<typeof operationDefinition>;
-export const startOperation = Type.Object({ title: Type.String(), instructions: Type.String(), definition: nonblank,
+export const composedOperationDefinition = Type.Omit(operationDefinition, ["name", "allowForgeGateWaiver"]);
+export const startOperation = Type.Object({ title: Type.String(), instructions: Type.String(), definition: Type.Optional(nonblank),
+  composedDefinition: Type.Optional(composedOperationDefinition),
   repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact), { minItems: 1 }),
 }, exact);
 export const escalateOperation = Type.Object({ operationId: id, text: nonblank }, exact);
@@ -268,6 +270,7 @@ const baseMessages = {
       acceptCommits: Type.Optional(Type.Array(commitId)),
     }, exact)),
     operations: Type.Optional(Type.Array(Type.Object({ ...operationOverview.properties, nonApplicableGates: Type.Array(nonblank),
+      composedDefinition: Type.Optional(composedOperationDefinition),
       state: Type.Union([operationOverview.properties.state, Type.Literal("verifying"), Type.Literal("delivering"),
         Type.Literal("ready"), Type.Literal("accepted")]),
       acceptCommits: Type.Optional(Type.Array(commitId)),
@@ -453,8 +456,26 @@ export const launchEnv = "TEG_LAUNCH_IDENTITY";
 
 export class ProtocolError extends Error {}
 
+export function composedDefinitionError(value: unknown): string | undefined {
+  let error = Value.Errors(composedOperationDefinition, value).First();
+  if (!error) return undefined;
+  if (error.errors.length && error.value && typeof error.value === "object") {
+    const kind = "kind" in error.value ? error.value.kind : undefined;
+    const index = kind === "verdict" ? 0 : kind === "command" ? 1 : -1;
+    if (index < 0) return `composedDefinition${error.path}/kind: Expected verdict or command`;
+    error = error.errors[index].First() ?? error;
+  }
+  return `composedDefinition${error.path}: ${error.message}`;
+}
+
 export function validate<T extends TSchema>(schema: T, value: unknown): Static<T> {
-  if (!Value.Check(schema, value)) throw new ProtocolError("Message does not match its schema");
+  const raw: unknown = value;
+  if (!Value.Check(schema, value)) {
+    const detail = (schema as TSchema) === startOperation && raw && typeof raw === "object" && "composedDefinition" in raw
+      ? composedDefinitionError(raw.composedDefinition) : undefined;
+    const error = Value.Errors(schema, value).First();
+    throw new ProtocolError(`Message does not match its schema${detail ? `: ${detail}` : error ? `: ${error.path || "/"}: ${error.message}` : ""}`);
+  }
   return value;
 }
 

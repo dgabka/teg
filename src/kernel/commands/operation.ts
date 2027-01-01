@@ -31,8 +31,38 @@ export function startOperation(tx: Tx, input: StartOperation, preflight: Operati
   }
   if (Buffer.byteLength(JSON.stringify(instructions)) > maxFrameBytes / 2 || Buffer.byteLength(encode(input)) - 1 > maxFrameBytes ||
     repositories.length !== preflight.repositories.length) return reject("invalid-message");
-  const definition = options.operationDefinitions?.find(candidate => candidate.name === input.definition);
-  if (!definition || options.roles.get(definition.director)?.kind !== "director") return reject("invalid-message");
+  if ((input.definition === undefined) === (input.composedDefinition === undefined)) return reject("invalid-message", "definition: supply exactly one definition or composedDefinition");
+  const composed = input.composedDefinition;
+  if (composed) {
+    const requireRole = (name: string, kind: "director" | "specialist", field: string) => {
+      const role = options.roles.get(name);
+      if (!role || (role.kind ?? "specialist") !== kind) return `${field}: expected a ${kind} Role`;
+    };
+    const directorError = requireRole(composed.director, "director", "composedDefinition/director");
+    if (directorError) return reject("invalid-message", directorError);
+    for (const name of Object.keys(composed.staffing)) {
+      const error = requireRole(name, "specialist", `composedDefinition/staffing/${name}`);
+      if (error) return reject("invalid-message", error.slice(0, 2048));
+    }
+    const staffed = (name: string, field: string) => requireRole(name, "specialist", field) ??
+      (Object.hasOwn(composed.staffing, name) ? undefined : `${field}: Role is not in staffing`);
+    const plannerError = staffed(composed.planner, "composedDefinition/planner");
+    if (plannerError) return reject("invalid-message", plannerError);
+    const names = new Set<string>();
+    for (const [i, gate] of composed.gates.entries()) {
+      const field = `composedDefinition/gates/${i}`;
+      if (names.has(gate.name)) return reject("invalid-message", `${field}/name: Duplicate Gate name`);
+      names.add(gate.name);
+      if (gate.kind === "verdict") {
+        const error = staffed(gate.role, `${field}/role`);
+        if (error) return reject("invalid-message", error);
+        if (!gate.instructions.trim() || Buffer.byteLength(gate.instructions) > 65536) return reject("invalid-message", `${field}/instructions: Expected nonempty text of at most 64 KiB`);
+      }
+    }
+  }
+  const definition = composed ? { ...composed, name: "composed", composed: true as const }
+    : options.operationDefinitions?.find(candidate => candidate.name === input.definition);
+  if (!definition || options.roles.get(definition.director)?.kind !== "director") return reject("invalid-message", "definition: Unknown definition");
   const keys = new Set(repositories.map(({ address }, i) => {
     const resolved = preflight.repositories[i];
     return repositoryKey("repository" in resolved ? resolved.repository : address);

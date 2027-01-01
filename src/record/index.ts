@@ -350,11 +350,14 @@ export function openRecord(path: string) {
   }
   function operationStatuses(includeDeliveries = true): OperationStatus[] {
     return (db.prepare(`SELECT o.id, o.goal_id AS goalId, o.director_id AS directorId, ${operationState} AS state,
-      json_extract(o.definition, '$.name') AS definition, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
+      json_extract(o.definition, '$.name') AS definition, o.definition AS definition_json, g.title, o.non_applicable_gates, o.accepted_plan_version AS planVersion
       FROM operations o JOIN goals g ON g.id = o.goal_id ORDER BY o.rowid`).all() as
-      (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones" | "acceptCommits"> &
-        { non_applicable_gates: string; planVersion: number | null })[])
-      .map(({ non_applicable_gates, planVersion, ...row }) => ({ ...row, nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
+      (Omit<OperationStatus, "repositories" | "nonApplicableGates" | "planVersion" | "milestones" | "acceptCommits" | "composedDefinition"> &
+        { definition_json: string; non_applicable_gates: string; planVersion: number | null })[])
+      .map(({ definition_json, non_applicable_gates, planVersion, ...row }) => {
+        const { name: _name, composed, ...definition } = JSON.parse(definition_json);
+        return { ...row, ...(composed && { composedDefinition: definition as NonNullable<OperationStatus["composedDefinition"]> }),
+        nonApplicableGates: JSON.parse(non_applicable_gates) as string[],
         ...(planVersion !== null && { planVersion, milestones: (db.prepare(
           `SELECT ${milestoneColumns} FROM milestones WHERE operation_id = ? ORDER BY position`)
           .all(row.id) as Parameters<typeof milestoneRow>[0][]).map(milestoneRow).map(({ stopCause, ...milestone }) => {
@@ -382,7 +385,7 @@ export function openRecord(path: string) {
           (Omit<OperationStatus["repositories"][number], "checkoutError" | "push" | "pullRequest" | "localBranch"> & { id: number; checkoutError: CheckoutError | null })[])
           .map(({ id, checkoutError, ...repository }) => ({ ...repository, ...(checkoutError !== null && { checkoutError }),
             ...(includeDeliveries && deliveryStatus(id, repository.deliveryKind)) })),
-      }));
+      }; });
   }
   function deliveryStatus(id: number, kind: "local" | "github") {
     if (kind === "github") {

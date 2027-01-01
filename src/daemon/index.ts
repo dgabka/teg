@@ -325,10 +325,17 @@ export async function startDaemon(options: DaemonOptions) {
       gateRepositories[gate.repository] = "repository" in identified ? identified.repository : gate.repository;
     }
   }
-  const identifyOperation: IdentifyOperation = async ({ repositories }) => {
+  const identifyOperation: IdentifyOperation = async ({ repositories, composedDefinition }) => {
     const identified = new Map<string, Awaited<ReturnType<typeof git.identify>>>();
     for (const { address } of repositories) if (!identified.has(address)) identified.set(address, await git.identify(address));
-    return { repositories: repositories.map(({ address }) => identified.get(address)!), gateRepositories };
+    const operationGateRepositories = { ...gateRepositories };
+    for (const gate of composedDefinition?.gates ?? []) {
+      if (gate.kind !== "command" || !gate.repository || Object.hasOwn(operationGateRepositories, gate.repository)) continue;
+      if (!isAbsolute(gate.repository) && !gate.repository.startsWith("file://") && /^[^/]+:/.test(gate.repository)) continue;
+      const result = await git.identify(gate.repository);
+      operationGateRepositories[gate.repository] = "repository" in result ? result.repository : gate.repository;
+    }
+    return { repositories: repositories.map(({ address }) => identified.get(address)!), gateRepositories: operationGateRepositories };
   };
   const modelLogin = options.modelLogin ?? piModelLogin(piProfile!);
   const forge = options.forge ?? githubForge();

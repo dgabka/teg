@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
-import { agentCommandFrameLimit, journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
+import { agentCommandFrameLimit, composedDefinitionError, journalReport, ProtocolError, reportOutcome as outcomeSchema, validate } from "../../protocol/index.ts";
 import type { CopyRejection, JournalReport, LaunchIdentity, ReportOutcome } from "../../protocol/index.ts";
 import type { BranchDelivery, CopyCommitResult, DraftResult, PullRequestResult, PushResult, Tx } from "../../record/index.ts";
 import type { Git } from "../ports.ts";
@@ -31,7 +31,16 @@ export type ReportPreflight = Awaited<ReturnType<Git["identify"]>> | OperationRe
 export function applyReport(tx: Tx, identity: LaunchIdentity, input: JournalReport, options: KernelOptions,
   identified?: ReportPreflight, launchesAllowed = false) {
   try { validate(journalReport, input); }
-  catch (error) { if (error instanceof ProtocolError) return reject("invalid-message"); throw error; }
+  catch (error) {
+    if (error instanceof ProtocolError) {
+      if (input.kind === "start-operation" && input.composedDefinition !== undefined) {
+        const detail = composedDefinitionError(input.composedDefinition);
+        if (detail) return reject("invalid-message", detail.slice(0, 2048));
+      }
+      return reject("invalid-message");
+    }
+    throw error;
+  }
   if (Buffer.byteLength(JSON.stringify(input)) > agentCommandFrameLimit(input.kind)) return reject("invalid-message");
   const caller = authorize(tx, identity, input.kind === "agent-settled" ? "any"
     : input.kind === "report-outcome" || input.kind === "submit-plan" || input.kind === "report-verdict" ? "specialist"

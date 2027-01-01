@@ -83,7 +83,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
         if (tooLarge()) { reply.goals.pop(); reply.truncated = true; break; }
       }
       if (reply.operations) {
-        for (const { nonApplicableGates: _, milestones: _milestones, state, ...operation } of record.operationStatuses(false)) {
+        for (const { nonApplicableGates: _, milestones: _milestones, composedDefinition: _composedDefinition, state, ...operation } of record.operationStatuses(false)) {
           if (state === "accepted") continue;
           // Older extensions only understand the planning/running projection.
           const legacyState = state === "planning" ? "planning" : "running";
@@ -144,7 +144,7 @@ export function createKernel(record: RecordStore, options: KernelOptions) {
     needsOperationIdentification: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "start-operation" }>) =>
       record.transaction(tx => ok(launchesAllowed() && tx.agent(agentId)?.launchNumber === launchNumber &&
         input.sequence > (tx.lastAppliedReport(agentId) ?? 0) &&
-        (options.operationDefinitions?.some(definition => definition.name === input.definition) ?? false))).value,
+        (input.composedDefinition !== undefined || (options.operationDefinitions?.some(definition => definition.name === input.definition) ?? false)))).value,
     operationBranches: ({ agentId, launchNumber }: LaunchIdentity, input: Extract<JournalReport, { kind: "report-operation-outcome" | "deliver-again" }>) =>
       record.transaction(tx => {
         if (tx.agent(agentId)?.launchNumber !== launchNumber || input.sequence <= (tx.lastAppliedReport(agentId) ?? 0)) return ok([]);

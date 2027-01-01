@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { agentCommand, decode, decodeAgentCommand, encode, lines, maxFrameBytes, maxLaunchFrameBytes, messages,
-  ProtocolError, receive, userCommand, version } from "./index.ts";
+  ProtocolError, receive, startOperation, userCommand, validate, version } from "./index.ts";
 
 const fixtures = JSON.parse(readFileSync(new URL("./fixtures/v1.json", import.meta.url), "utf8")) as {
   schema: keyof typeof messages;
@@ -16,6 +16,13 @@ for (const { schema, line, valid } of fixtures) {
     else assert.throws(() => decode(messages[schema], line), ProtocolError);
   });
 }
+
+test("a malformed composed Gate identifies the field in the tool error", () => {
+  const request = { title: "Review", instructions: "Check", repositories: [{ address: "/source" }],
+    composedDefinition: { director: "lead", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 1,
+      gates: [{ kind: "command", name: "test", command: "true", timeoutMs: 0 }] } };
+  assert.throws(() => validate(startOperation, request), /composedDefinition\/gates\/0\/timeoutMs/);
+});
 
 test("launch specifications distinguish a single Workspace from multiple Workspaces", () => {
   const base = { version, kind: "launch-spec", sessionId: "a11a1b37-7cea-4f4a-9a05-de7df8010303", agentDir: "/agent",

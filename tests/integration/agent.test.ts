@@ -410,7 +410,7 @@ for (const fullContext of [false, true]) test(`an Agent that settles ${fullConte
   }
 });
 
-test("Chief starts a two-repository Operation and its hidden Director escalates to Chief", {
+for (const composed of [false, true]) test(`Chief starts a two-repository Operation (${composed ? "composed" : "configured"}) and its hidden Director escalates to Chief`, {
   timeout: 25_000, skip: linux,
 }, async t => {
   const rex = await startPrivateRex();
@@ -431,11 +431,14 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
   const question = "Which library should take priority?";
   const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
     gates: [{ kind: "command" as const, name: "Check the second library", command: "true", repository: two.author },
-      { kind: "command" as const, name: "Check a third library", command: "true", repository: join(paths.home, "three") }] };
+      { kind: "command" as const, name: "Check a third library", command: "true", repository: join(paths.home, "three") },
+      ...(composed ? [{ kind: "verdict" as const, name: "Review", role: "engineer", instructions: "Inspect the changes carefully" }] : [])] };
+  const { name: _name, ...composedDefinition } = definition;
   const answer = (body: string) => {
     const { input } = JSON.parse(body) as { input: { content?: { text?: string }[] }[] };
     const text = input.at(-1)?.content?.map(part => part.text).join("\n") ?? "";
-    if (text === prompt) return { tool: "start_operation", args: { title, instructions, definition: definition.name,
+    if (text === prompt) return { tool: "start_operation", args: { title, instructions,
+      ...(composed ? { composedDefinition } : { definition: definition.name }),
       repositories: [{ address: one.author }, { address: two.source, keepLocal: true }] } };
     const operationId = /^Operation: (.+)$/m.exec(text)?.[1];
     if (operationId && text.includes(instructions)) return { tool: "escalate_operation", args: { operationId, text: question } };
@@ -448,7 +451,7 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
   const roles = new Map([["lead", { kind: "chief" as const, env }], ["director", { kind: "director" as const, env }],
     ["engineer", { kind: "specialist" as const, env }]]);
-  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: [definition],
+  const daemon = await startDaemon({ ...paths, recordPath: paths.record, roles, operationDefinitions: composed ? [] : [definition],
     host: rex.host, modelLogin: scriptedLogin(endpoint.url) });
   const record = openRecord(paths.record);
   try {
@@ -475,6 +478,10 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
     const directorRequest = endpoint.requests.find(request => request.body.includes(instructions) &&
       request.body.includes(`Operation: ${operation.id}`) && !request.body.includes(prompt));
     assert.ok(directorRequest?.body.includes(one.author) && directorRequest.body.includes(two.source));
+    if (composed) {
+      assert.ok(directorRequest?.body.includes("Inspect the changes carefully"));
+      assert.deepEqual(operation.composedDefinition, composedDefinition);
+    }
     assert.equal(daemon.agent(operation.directorId)?.roleKind, "director");
     assert.equal(daemon.agent(operation.directorId)?.spec.workspace, undefined);
     assert.equal(operation.state, "planning");
@@ -483,6 +490,7 @@ test("Chief starts a two-repository Operation and its hidden Director escalates 
     const { stdout } = await promisify(execFile)(process.execPath, [programs.cli, "status"], { env: rex.env });
     assert.ok(stdout.includes(`${operation.id}: planning`) && stdout.includes(operation.directorId));
     assert.match(stdout, /Command Gate does not apply: "Check a third library"/);
+    if (composed) assert.match(stdout, /Composed definition.*Review-cycle Limit: 2/);
     assert.doesNotMatch(stdout, /Command Gate does not apply: "Check the second library"/);
     await waitFor(() => {
       const agents = record.agentStatuses().filter(agent => agent.roleKind !== "chief");

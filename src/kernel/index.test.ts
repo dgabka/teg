@@ -74,6 +74,51 @@ function acceptedPlan(t: Parameters<typeof setup>[0], segments: Extract<JournalR
   return { record, settings, kernel, operationId, directorId: director.agentId, tasks, notices };
 }
 
+test("Chief can compose an Operation definition and the Record retains it on restart", t => {
+  const root = mkdtempSync(testRootPrefix());
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "record.sqlite");
+  const { record, roles, options } = setup(t, [], false, undefined, undefined, path);
+  roles.set("lead", { kind: "chief", env: {} });
+  roles.set("director", { kind: "director", env: {} });
+  roles.set("planner", { kind: "specialist", env: {} });
+  const settings = { ...options, newId: randomUUID };
+  const kernel = createKernel(record, settings);
+  passStartupProbe(kernel);
+  assert.ok(kernel.ensureChief([]).ok);
+  const chief = record.agentStatuses()[0];
+  const composedDefinition = { director: "director", planner: "planner", staffing: { planner: 1 }, reviewCycleLimit: 2,
+    gates: [{ kind: "verdict" as const, name: "review", role: "planner", instructions: "Inspect changes" }] };
+  const request = { version: 1 as const, kind: "start-operation" as const, sequence: 1, title: "Review", instructions: "Check",
+    composedDefinition, repositories: [{ address: "/source" }] };
+  const preflight = { gateRepositories: {}, repositories: [{ source: "/source", repository: "/source" }] };
+  const { reviewCycleLimit: _limit, ...withoutLimit } = composedDefinition;
+  for (const [bad, field] of [
+    [{ ...request, definition: "review" }, "definition"],
+    [{ ...request, composedDefinition: { ...composedDefinition, director: "unknown" } }, "director"],
+    [{ ...request, composedDefinition: { ...composedDefinition, gates: [{ ...composedDefinition.gates[0], role: "engineer" }] } }, "role"],
+    [{ ...request, composedDefinition: withoutLimit }, "reviewCycleLimit"],
+    [{ ...request, composedDefinition: { ...composedDefinition, allowForgeGateWaiver: true } }, "allowForgeGateWaiver"],
+    [{ ...request, composedDefinition: { ...composedDefinition, gates: [{ kind: "command", name: "test", command: "true", timeoutMs: 0 }] } }, "timeoutMs"],
+    [{ ...request, composedDefinition: { ...composedDefinition, gates: [...composedDefinition.gates, composedDefinition.gates[0]] } }, "name"],
+  ] as const) {
+    const result = kernel.applyReport(chief, bad as JournalReport, preflight);
+    assert.equal(result.ok, false);
+    assert.ok(!result.ok && result.detail?.includes(field), JSON.stringify(result));
+    assert.equal(record.operationStatuses().length, 0);
+    assert.equal(record.goalStatuses().length, 0);
+  }
+  const result = kernel.applyReport(chief, request, preflight);
+  assert.ok(result.ok && result.value && "operationId" in result.value);
+  const saved = record.operation(result.value.operationId)!;
+  assert.equal(saved.definition.gates[0].kind, "verdict");
+  const reopened = openRecord(path);
+  try {
+    assert.deepEqual(createKernel(reopened, settings).status().operations?.[0].composedDefinition, composedDefinition);
+    assert.deepEqual(reopened.operation(result.value.operationId)!.definition, saved.definition);
+  } finally { reopened.close(); }
+});
+
 const planTask = (key: string, dependencies: string[] = [], repository?: string) => ({
   key, role: "engineer", instructions: `Work on ${key}`, dependencies, ...(repository && { repository }),
 });
