@@ -105,6 +105,7 @@ export const startOperation = Type.Object({ title: Type.String(), instructions: 
   repositories: Type.Array(Type.Object({ address: chiefRepositoryAddress, keepLocal: Type.Optional(Type.Boolean()) }, exact), { minItems: 1 }),
 }, exact);
 export const escalateOperation = Type.Object({ operationId: id, text: nonblank }, exact);
+export const sendOperationInstruction = Type.Object({ operationId: id, text: nonblank }, exact);
 const planTask = Type.Object({ key: id, role: id, instructions: Type.String(), dependencies: Type.Array(id),
   repository: Type.Optional(repositoryFields.address) }, exact);
 const segments = Type.Array(Type.Object({ milestone: Type.Optional(nonblank), tasks: Type.Array(planTask) }, exact));
@@ -226,6 +227,8 @@ const baseMessages = {
   }, exact),
   chiefStartOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("start-operation"),
     sequence, ...startOperation.properties }, exact),
+  chiefSendOperationInstruction: Type.Object({ version: Type.Literal(version), kind: Type.Literal("send-operation-instruction"),
+    sequence, ...sendOperationInstruction.properties }, exact),
   directorEscalateOperation: Type.Object({ version: Type.Literal(version), kind: Type.Literal("escalate-operation"),
     sequence, ...escalateOperation.properties }, exact),
   directorAcceptPlan: Type.Object({ version: Type.Literal(version), kind: Type.Literal("accept-plan"), sequence, ...acceptPlan.properties }, exact),
@@ -406,7 +409,7 @@ export const agentDelivery = Type.Union([
 ]);
 export const journalReport = Type.Union([
   messages.reportOutcome, messages.agentSettled, messages.chiefCreateGoal, messages.chiefSendBackTask, messages.chiefRerunFailedCI,
-  messages.chiefStartOperation, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
+  messages.chiefStartOperation, messages.chiefSendOperationInstruction, messages.directorEscalateOperation, messages.submitPlan, messages.directorAcceptPlan, messages.directorReturnPlan,
   messages.directorAmendPlan, messages.directorDeliverAgain, messages.directorReportOperationOutcome, messages.directorRepeatFailedGates,
   messages.directorRerunFailedCI, messages.directorWaiveForgeGate, messages.reportVerdict,
 ]);

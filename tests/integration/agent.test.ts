@@ -429,6 +429,8 @@ for (const composed of [false, true]) test(`Chief starts a two-repository Operat
   const instructions = "Review both libraries for flaky tests";
   const prompt = "Start the library review";
   const question = "Which library should take priority?";
+  const userAnswer = "Prioritize the second library";
+  let operationToAnswer = "";
   const definition = { name: "review", director: "director", planner: "engineer", staffing: { engineer: 1 }, reviewCycleLimit: 2,
     gates: [{ kind: "command" as const, name: "Check the second library", command: "true", repository: two.author },
       { kind: "command" as const, name: "Check a third library", command: "true", repository: join(paths.home, "three") },
@@ -437,6 +439,7 @@ for (const composed of [false, true]) test(`Chief starts a two-repository Operat
   const answer = (body: string) => {
     const { input } = JSON.parse(body) as { input: { content?: { text?: string }[] }[] };
     const text = input.at(-1)?.content?.map(part => part.text).join("\n") ?? "";
+    if (text === userAnswer) return { tool: "send_operation_instruction", args: { operationId: operationToAnswer, text: userAnswer } };
     if (text === prompt) return { tool: "start_operation", args: { title, instructions,
       ...(composed ? { composedDefinition } : { definition: definition.name }),
       repositories: [{ address: one.author }, { address: two.source, keepLocal: true }] } };
@@ -445,7 +448,7 @@ for (const composed of [false, true]) test(`Chief starts a two-repository Operat
     if (operationId && text.includes(question)) return { tool: "list_goals", args: {} };
     return "Noted";
   };
-  const endpoint = await startScriptedModel(Array.from({ length: 14 }, () => answer));
+  const endpoint = await startScriptedModel(Array.from({ length: 20 }, () => answer));
   t.after(() => endpoint.close());
   const env = { PATH: rex.env.PATH, TERM: "xterm-256color", PI_OFFLINE: "1", PI_TELEMETRY: "0",
     HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
@@ -497,6 +500,12 @@ for (const composed of [false, true]) test(`Chief starts a two-repository Operat
       return agents.length === 2 && agents.every(agent => agent.state === "stopped");
     }, "Director or Planner did not settle");
     assert.deepEqual((await rex.listBlocks(rexSession)).map(block => block.block_id), [chiefBlock]);
+    operationToAnswer = operation.id;
+    const previousLaunch = daemon.agent(operation.directorId)!.launchNumber;
+    await rex.submitPrompt(rexSession, chiefBlock, userAnswer);
+    await waitFor(() => endpoint.requests.some(request => request.body.includes(question) && request.body.includes(userAnswer) &&
+      request.body.includes(instructions) && !request.body.includes(prompt)), "Director did not resume with its Conversation and the answer");
+    assert.equal(daemon.agent(operation.directorId)!.launchNumber, previousLaunch + 1);
   } finally {
     record.close();
     await daemon.close();

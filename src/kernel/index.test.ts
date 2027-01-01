@@ -1534,6 +1534,20 @@ test("invalid Operation starts are atomic and only the Operation's Director can 
   const notices = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === chief.agentId &&
     effect.message.kind === "operation-notice" ? [effect.message] : []);
   assert.deepEqual(notices.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: escalation.text }]);
+
+  const instruction = { version: 1 as const, kind: "send-operation-instruction" as const, sequence: 2, operationId, text: "Use the first target" };
+  for (const wrong of [director, otherDirector.value, specialist.value]) assert.equal(kernel.applyReport(wrong, instruction).ok, false);
+  assert.equal(kernel.applyReport(chief, { ...instruction, operationId: "unknown" }).ok, false);
+  assert.equal(kernel.applyReport(chief, { ...instruction, text: "x".repeat(16384) }).ok, false);
+  assert.ok(kernel.applyReport(chief, instruction).ok);
+  assert.ok(kernel.applyReport(chief, instruction).ok);
+  const replies = kernel.pendingEffects().flatMap(effect => effect.kind === "send-message" && effect.agentId === director.agentId &&
+    effect.message.kind === "operation-notice" ? [effect.message] : []);
+  assert.deepEqual(replies.map(({ operationId, text }) => ({ operationId, text })), [{ operationId, text: instruction.text }]);
+  record.transaction(tx => { tx.readyGoal(started.value!.goalId); return { ok: true }; });
+  assert.equal(kernel.applyReport(chief, { ...instruction, sequence: 3 }).ok, false);
+  record.transaction(tx => { tx.acceptGoal(started.value!.goalId); return { ok: true }; });
+  assert.equal(kernel.applyReport(chief, { ...instruction, sequence: 3 }).ok, false);
 });
 
 for (const outcome of ["blocked", "failed", "checkout-failed", "multiple-repositories", "large-staffing", "submitted", "replacement"] as const) {

@@ -122,6 +122,15 @@ export function preparePlanningTasks(tx: Tx, options: KernelOptions) {
   return ok(undefined);
 }
 
+export function sendOperationInstruction(tx: Tx, { operationId, text }: Extract<JournalReport, { kind: "send-operation-instruction" }>, options: KernelOptions) {
+  const operation = tx.operation(operationId);
+  if (!operation || operation.state === "ready" || operation.state === "accepted") return reject("invalid-message");
+  const message = { version, kind: "operation-notice", id: options.newId(), goalId: operation.goalId, operationId, text } as const;
+  if (Buffer.byteLength(encode(message)) - 1 > maxFrameBytes) return reject("invalid-message");
+  tx.requestMessage(operation.directorId, validate(messages.operationNotice, message));
+  return ok(undefined);
+}
+
 export function escalateOperation(tx: Tx, identity: LaunchIdentity, { operationId, text }: Extract<JournalReport, { kind: "escalate-operation" }>, options: KernelOptions) {
   const operation = tx.operation(operationId);
   if (operation?.directorId !== identity.agentId) return reject("invalid-message");
